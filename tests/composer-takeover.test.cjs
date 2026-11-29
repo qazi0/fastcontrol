@@ -58,7 +58,7 @@ function makeElement(tag = "div", id = "") {
   return el;
 }
 
-test("Composer places mode, model, and effort in slim composer-bar above composer pill", () => {
+test("Composer places permissions and effort in composer-bar and model beside attach in tools, with 2-line chat header", () => {
   const barIdx = htmlSource.indexOf('id="composer-bar"');
   const formIdx = htmlSource.indexOf('id="composer"');
   const toolsIdx = htmlSource.indexOf('<div class="tools">');
@@ -67,15 +67,17 @@ test("Composer places mode, model, and effort in slim composer-bar above compose
   const barHtml = htmlSource.slice(barIdx, formIdx);
   const toolsHtml = htmlSource.slice(toolsIdx, htmlSource.indexOf("</div>", toolsIdx));
   assert.match(barHtml, /id="perm-chip"/);
-  assert.match(barHtml, /id="model-chip"/);
   assert.match(barHtml, /id="effort-btn"/);
-  assert.doesNotMatch(toolsHtml, /id="perm-chip"|id="model-chip"|id="effort-btn"/);
-  assert.match(toolsHtml, /id="attach"/);
+  assert.doesNotMatch(barHtml, /id="model-chip"/);
+  assert.doesNotMatch(toolsHtml, /id="perm-chip"|id="effort-btn"/);
+  assert.match(toolsHtml, /id="attach"[\s\S]*id="model-chip"/);
   assert.match(toolsHtml, /id="voice"/);
   assert.match(toolsHtml, /id="stop"/);
   assert.match(toolsHtml, /id="send"/);
   assert.match(cssSource, /\.composer-bar\s*\{[^}]*display:\s*flex;/);
   assert.match(cssSource, /\.composer-bar\s+#effort-btn\s*\{\s*margin-left:\s*auto;\s*\}/);
+  assert.match(cssSource, /#t-title\s*\{[^}]*-webkit-line-clamp:\s*2;/);
+  assert.match(cssSource, /\.thread-bar\s+\.h-sub\s*\{[^}]*flex-wrap:\s*wrap;/);
 });
 
 test("RelayWatchService foreground notification uses generic Computers wording and live connected count", () => {

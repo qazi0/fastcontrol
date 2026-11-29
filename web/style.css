@@ -107,17 +107,17 @@ input, textarea { font: inherit; color: inherit; }
 .h-sub > span:not(.h-sub-sep):not(.h-sub-host) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .h-sub-cwd { flex: 0 1 auto; min-width: 36px; }
 .h-sub-branch { flex: 0 2 auto; min-width: 0; color: var(--faint); }
-.h-sub-host { flex: 0 1 auto; min-width: 48px; display: inline-flex; align-items: center; gap: 5px; overflow: hidden; white-space: nowrap; }
+.h-sub-host { flex: none; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .h-sub-host-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .h-sub-sep { flex: none; color: var(--faint); opacity: 0.65; }
 .h-sub .mono { font-family: var(--mono); font-size: 11px; }
 #project .bar, .thread-bar { padding-left: 4px; }
-.thread-bar { min-height: 58px; padding: calc(env(safe-area-inset-top) + 6px) 6px 8px 4px; gap: 2px; box-shadow: inset 0 -1px 0 var(--line); }
+.thread-bar { align-items: flex-start; min-height: 62px; padding: calc(env(safe-area-inset-top) + 8px) 6px 8px 4px; gap: 2px; box-shadow: inset 0 -1px 0 var(--line); }
 .thread-bar .icon-btn { width: 42px; height: 42px; }
-#t-title { display: block; width: 100%; min-height: 0; text-align: left; padding: 1px 0; }
+.thread-bar .h-sub { flex-wrap: wrap; row-gap: 2px; white-space: normal; overflow: visible; }
+#t-title { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; width: 100%; min-height: 0; text-align: left; padding: 1px 0; white-space: normal; overflow: hidden; overflow-wrap: anywhere; }
 .rename-error { min-height: 20px; color: var(--bad); font-size: 13px; }
-.thread-bar.title-expanded { align-items: flex-start; padding-top: calc(env(safe-area-inset-top) + 8px); }
-.thread-bar.title-expanded #t-title { white-space: normal; overflow-wrap: anywhere; }
+.thread-bar.title-expanded #t-title { display: block; -webkit-line-clamp: unset; white-space: normal; overflow-wrap: anywhere; }
 .thread-bar.title-expanded #t-ring, .thread-bar.title-expanded #agents-btn { display: none; }
 .document-head { display: flex; align-items: center; gap: 8px; min-height: 72px; flex: none; padding: 6px 12px 6px 4px; border-bottom: 1px solid var(--line); }
 .document-head h2 { margin: 0; font-size: 17px; }
@@ -487,7 +487,7 @@ textarea, input { caret-color: var(--ink); }
 .eo-dot.in { background: rgba(255, 255, 255, 0.45); }
 .gauge .ico { width: 28px; height: 28px; stroke-width: 2.5; color: var(--ink); }
 .gauge .g-on { stroke: var(--ink); }
-.model-chip { flex: 0 1 auto; min-width: 0; max-width: 100%; padding: 0 12px; overflow: hidden; gap: 6px; font-size: 13px; }
+.model-chip { flex: 0 1 auto; min-width: 0; max-width: 100%; height: 36px; padding: 0 8px; overflow: hidden; gap: 5px; font-size: 13.5px; }
 .model-chip b { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-chip .ico { width: 10px; height: 10px; flex: none; color: var(--ink); }
 .tools .icon-btn { width: 40px; min-width: 40px; height: 40px; }
