@@ -507,14 +507,14 @@ func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 	rec.BrainDir = antigravityBrainDir(geminiDir, primaryDir, rec.ID)
 	rec.TranscriptPath = antigravityTranscriptPath(geminiDir, primaryDir, rec.ID)
 
+	foundTranscript := false
 	for _, dir := range candidates {
 		tPath := antigravityTranscriptPath(geminiDir, dir, rec.ID)
 		if st, err := os.Stat(tPath); err == nil && st.Mode().IsRegular() {
 			rec.TranscriptPath = tPath
 			rec.BrainDir = antigravityBrainDir(geminiDir, dir, rec.ID)
-			if rec.AppDataDir == "" {
-				rec.AppDataDir = dir
-			}
+			rec.AppDataDir = dir
+			foundTranscript = true
 			break
 		}
 		bDir := antigravityBrainDir(geminiDir, dir, rec.ID)
@@ -531,6 +531,16 @@ func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 		cPath := antigravityConvDBPath(geminiDir, dir, rec.ID)
 		if st, err := os.Stat(cPath); err == nil && st.Mode().IsRegular() {
 			rec.ConvDBPath = cPath
+			if !foundTranscript {
+				rec.AppDataDir = dir
+			}
+			break
+		}
+		pbPath := antigravityConversationPBPath(geminiDir, dir, rec.ID)
+		if st, err := os.Stat(pbPath); err == nil && st.Mode().IsRegular() {
+			if !foundTranscript {
+				rec.AppDataDir = dir
+			}
 			break
 		}
 	}
