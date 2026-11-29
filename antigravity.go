@@ -2480,6 +2480,8 @@ type antigravityRun struct {
 	streamThoughtIdx int
 	streamUserIdx    int
 	streamUserRaw    string
+	lastDiskModel    string
+	lastDiskEffort   string
 	optimisticUsers  []string
 	title            string
 	model            string
@@ -2638,8 +2640,17 @@ func (r *antigravityRun) seedFromTranscript(v *antigravityTranscript) {
 	if r.cwd == "" && v.Meta.Cwd != "" {
 		r.cwd = v.Meta.Cwd
 	}
-	if r.model == "" && v.Meta.Model != "" {
-		r.model = v.Meta.Model
+	if v.Meta.Model != "" {
+		r.lastDiskModel = v.Meta.Model
+		if r.model == "" {
+			r.model = v.Meta.Model
+		}
+	}
+	if v.Meta.Effort != "" {
+		r.lastDiskEffort = v.Meta.Effort
+		if r.effort == "" {
+			r.effort = v.Meta.Effort
+		}
 	}
 	if r.ctxUsed == 0 && v.Meta.CtxUsed > 0 {
 		r.ctxUsed = v.Meta.CtxUsed
@@ -2688,9 +2699,19 @@ func (r *antigravityRun) syncExternalDiskState(v *antigravityTranscript, externa
 		r.title = v.Meta.Title
 		changed = true
 	}
-	if v.Meta.Model != "" && r.model == "" {
-		r.model = v.Meta.Model
-		changed = true
+	if v.Meta.Model != "" {
+		if r.model == "" || (r.lastDiskModel != "" && v.Meta.Model != r.lastDiskModel) || (r.lastDiskModel == "" && r.model != v.Meta.Model) {
+			r.model = v.Meta.Model
+			changed = true
+		}
+		r.lastDiskModel = v.Meta.Model
+	}
+	if v.Meta.Effort != "" {
+		if r.effort == "" || (r.lastDiskEffort != "" && v.Meta.Effort != r.lastDiskEffort) || (r.lastDiskEffort == "" && r.effort != v.Meta.Effort) {
+			r.effort = v.Meta.Effort
+			changed = true
+		}
+		r.lastDiskEffort = v.Meta.Effort
 	}
 	if v.Meta.CtxUsed > r.ctxUsed {
 		r.ctxUsed = v.Meta.CtxUsed
@@ -2767,11 +2788,23 @@ func (r *antigravityRun) applySessionState(state *acpSessionState) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if model := strings.TrimSpace(state.CurrentModel()); model != "" {
-		r.model = model
+	var slugEffort string
+	if rawModel := strings.TrimSpace(state.CurrentModel()); rawModel != "" {
+		base, eff := splitAntigravityModelEffortSlug(rawModel)
+		if base == "" {
+			base = rawModel
+		}
+		slugEffort = eff
+		if r.lastDiskModel == "" || r.model == "" {
+			r.model = base
+		}
 	}
 	if thought := strings.TrimSpace(state.CurrentThoughtLevel()); thought != "" {
-		r.effort = thought
+		if r.lastDiskEffort == "" || r.effort == "" {
+			r.effort = thought
+		}
+	} else if slugEffort != "" && (r.lastDiskEffort == "" || r.effort == "") {
+		r.effort = slugEffort
 	}
 	if mode := strings.TrimSpace(state.CurrentMode()); mode != "" && !r.isFullAccessLocked() {
 		r.permissionMode = mode

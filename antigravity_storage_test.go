@@ -471,6 +471,59 @@ func TestAntigravityRunningBlankStatusAndConvDBOwner(t *testing.T) {
 	}
 }
 
+func TestAntigravityTranscriptExtractsModelAndEffortAndSyncsChanges(t *testing.T) {
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "transcript.jsonl")
+	writeTestTranscript(t, tp, []string{
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-29T00:00:00Z","content":"hello"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T00:00:02Z","model":"gemini-4-neon-medium","content":"hi"}`,
+	}, time.Now())
+
+	v, err := readAntigravityTranscriptWithOptions(tp, antigravityTranscriptOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("readAntigravityTranscriptWithOptions: %v", err)
+	}
+	if v.Meta.Model != "gemini-4-neon" || v.Meta.Effort != "medium" {
+		t.Fatalf("expected base model gemini-4-neon and effort medium, got model=%q effort=%q", v.Meta.Model, v.Meta.Effort)
+	}
+
+	run := &antigravityRun{
+		alive:     true,
+		diskDiffs: map[string]string{},
+	}
+	run.seedFromTranscript(v)
+	if run.model != "gemini-4-neon" || run.effort != "medium" {
+		t.Fatalf("seedFromTranscript lost model/effort: model=%q effort=%q", run.model, run.effort)
+	}
+
+	// ACP session load returning default high must not clobber actual disk medium effort.
+	run.applySessionState(&acpSessionState{
+		Models: acpModelsState{CurrentModelID: "gemini-4-neon-high"},
+		ConfigOptions: []acpConfigOption{
+			{ID: "thought_level", CurrentValue: "high"},
+		},
+	})
+	if run.model != "gemini-4-neon" || run.effort != "medium" {
+		t.Fatalf("applySessionState clobbered disk effort: model=%q effort=%q", run.model, run.effort)
+	}
+
+	// Desktop switching to low in a subsequent turn must update live run effort.
+	writeTestTranscript(t, tp, []string{
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-29T00:00:00Z","content":"hello"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T00:00:02Z","model":"gemini-4-neon-medium","content":"hi"}`,
+		`{"step_index":2,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-29T00:01:00Z","content":"next"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-29T00:01:02Z","model":"gemini-4-neon-low","content":"done"}`,
+	}, time.Now())
+	v2, err := readAntigravityTranscriptWithOptions(tp, antigravityTranscriptOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("readAntigravityTranscriptWithOptions v2: %v", err)
+	}
+	changed, _ := run.syncExternalDiskState(v2, false)
+	if !changed || run.effort != "low" || run.model != "gemini-4-neon" {
+		t.Fatalf("syncExternalDiskState did not sync updated effort: changed=%v model=%q effort=%q", changed, run.model, run.effort)
+	}
+}
+
 func TestAntigravityOlderSQLiteSchemaMissingOptionalColumns(t *testing.T) {
 	geminiDir := t.TempDir()
 	dbPath := antigravityDBPath(geminiDir, antigravityAppDirDesktop)
@@ -625,8 +678,8 @@ func TestAntigravityTranscriptSelectiveExpansionAndPagination(t *testing.T) {
 	if fullView.Meta.Title != `My "Quoted" Title` {
 		t.Fatalf("unexpected pbtxt title: %q", fullView.Meta.Title)
 	}
-	if fullView.Meta.Model != "gemini-4-neon-high" {
-		t.Fatalf("unexpected model: %q", fullView.Meta.Model)
+	if fullView.Meta.Model != "gemini-4-neon" || fullView.Meta.Effort != "high" {
+		t.Fatalf("unexpected model/effort: model=%q effort=%q", fullView.Meta.Model, fullView.Meta.Effort)
 	}
 	if fullView.Meta.CtxUsed != 3000 {
 		t.Fatalf("expected CtxUsed=3000 (input+cache_read), got %d", fullView.Meta.CtxUsed)

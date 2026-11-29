@@ -1272,8 +1272,15 @@ func (v *antigravityTranscript) applyHeadMetadata(entry antigravityRawEntry) {
 	}
 	if entry.Type == "PLANNER_RESPONSE" {
 		if entry.Model != "" {
-			v.Model = entry.Model
-			v.Meta.Model = entry.Model
+			base, effort := splitAntigravityModelEffortSlug(entry.Model)
+			if base == "" {
+				base = entry.Model
+			}
+			v.Model = base
+			v.Meta.Model = base
+			if effort != "" {
+				v.Meta.Effort = effort
+			}
 		}
 		if used := entry.InputTokens + entry.CacheReadTokens; used > 0 {
 			v.Meta.CtxUsed = used
@@ -1342,8 +1349,15 @@ func (v *antigravityTranscript) applyEntry(entry antigravityRawEntry) {
 
 	case "PLANNER_RESPONSE":
 		if entry.Model != "" {
-			v.Model = entry.Model
-			v.Meta.Model = entry.Model
+			base, effort := splitAntigravityModelEffortSlug(entry.Model)
+			if base == "" {
+				base = entry.Model
+			}
+			v.Model = base
+			v.Meta.Model = base
+			if effort != "" {
+				v.Meta.Effort = effort
+			}
 		}
 		v.InputTok += entry.InputTokens
 		v.CacheTok += entry.CacheReadTokens
