@@ -1291,13 +1291,16 @@ func (m *AntigravityManager) ensureRun(ctx context.Context, id string) (*antigra
 	supportsResume := daemon.initRes != nil && daemon.initRes.AgentCapabilities.SessionCapabilities.Resume
 	hasPB := antigravityHasConversationPB(m.geminiRoot(), appDir, id)
 	hasConvDir := antigravityConversationsDirExists(m.geminiRoot(), appDir)
+	wantsLoadFallback := func(e error) bool {
+		return isACPMethodNotFound(e) || strings.Contains(strings.ToLower(e.Error()), "session/load")
+	}
 
 	var state *acpSessionState
 	if hasDiskTurns && supportsResume {
 		state, err = client.ResumeSession(ctx, id, cwd)
 		if err != nil {
-			if !isACPMethodNotFound(err) && hasConvDir && !hasPB {
-				// Missing conversations/<id>.pb ghost row: fail fast without 6.9s session/load hang.
+			if !wantsLoadFallback(err) && hasConvDir && !hasPB {
+				// Missing conversations/<id>.pb/.db ghost row: fail fast without 6.9s session/load hang.
 				return nil, err
 			}
 			loaded, loadErr := client.LoadSession(ctx, id, cwd)
@@ -1310,7 +1313,7 @@ func (m *AntigravityManager) ensureRun(ctx context.Context, id string) (*antigra
 		// Ghost row without disk transcript: probe fast via session/resume to avoid 6.9s load hang.
 		state, err = client.ResumeSession(ctx, id, cwd)
 		if err != nil {
-			if !isACPMethodNotFound(err) {
+			if !wantsLoadFallback(err) {
 				return nil, err
 			}
 			loaded, loadErr := client.LoadSession(ctx, id, cwd)

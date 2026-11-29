@@ -374,7 +374,10 @@ func antigravityHasConversationPB(geminiDir, appDataDir, id string) bool {
 	if !antigravityValidAppDataDir(appDataDir) || !antigravityValidConversationID(id) {
 		return false
 	}
-	st, err := os.Stat(antigravityConversationPBPath(geminiDir, appDataDir, id))
+	if st, err := os.Stat(antigravityConversationPBPath(geminiDir, appDataDir, id)); err == nil && st.Mode().IsRegular() {
+		return true
+	}
+	st, err := os.Stat(antigravityConvDBPath(geminiDir, appDataDir, id))
 	return err == nil && st.Mode().IsRegular()
 }
 

@@ -524,6 +524,47 @@ func TestAntigravityTranscriptExtractsModelAndEffortAndSyncsChanges(t *testing.T
 	}
 }
 
+func TestAntigravityDesktopMirroredCLISessionResolvesCLIAppDirAndConvDB(t *testing.T) {
+	geminiDir := t.TempDir()
+	id := "685fa437-0c8a-4f10-9a11-111111111111"
+
+	// Actual transcript and SQLite conversation DB live ONLY in antigravity-cli.
+	writeTestTranscript(t, antigravityTranscriptPath(geminiDir, antigravityAppDirCLI, id), []string{
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-30T00:00:00Z","content":"Use Google image generation"}`,
+	}, time.Now())
+	cliConvDB := antigravityConvDBPath(geminiDir, antigravityAppDirCLI, id)
+	if err := os.MkdirAll(filepath.Dir(cliConvDB), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliConvDB, []byte("sqlite-stub"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Desktop mirrors a stub row with app_data_dir="antigravity" and identical timestamp.
+	ts := "2026-11-30 00:00:05.000000+00:00"
+	createAntigravityTestDB(t, antigravityDBPath(geminiDir, antigravityAppDirDesktop), []antigravityTestRow{
+		{id: id, title: "Use Google image generation", lastMod: ts, status: "CASCADE_RUN_STATUS_IDLE", appDataDir: "antigravity"},
+	})
+	createAntigravityTestDB(t, antigravityDBPath(geminiDir, antigravityAppDirCLI), []antigravityTestRow{
+		{id: id, title: "Use Google image generation", lastMod: ts, status: "CASCADE_RUN_STATUS_IDLE", appDataDir: "antigravity-cli"},
+	})
+
+	records, err := antigravityListRecords(context.Background(), geminiDir, nil)
+	if err != nil {
+		t.Fatalf("antigravityListRecords: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("expected 1 deduplicated record, got %d", len(records))
+	}
+	rec := records[0]
+	if rec.AppDataDir != antigravityAppDirCLI {
+		t.Fatalf("expected resolved AppDataDir=%q, got %q", antigravityAppDirCLI, rec.AppDataDir)
+	}
+	if !antigravityHasConversationPB(geminiDir, rec.AppDataDir, id) {
+		t.Fatalf("expected antigravityHasConversationPB to detect conversations/<id>.db in %q", rec.AppDataDir)
+	}
+}
+
 func TestAntigravityOlderSQLiteSchemaMissingOptionalColumns(t *testing.T) {
 	geminiDir := t.TempDir()
 	dbPath := antigravityDBPath(geminiDir, antigravityAppDirDesktop)
