@@ -158,12 +158,34 @@ input, textarea { font: inherit; color: inherit; }
 .row .s .msg { overflow: hidden; text-overflow: ellipsis; min-width: 0; color: var(--faint); }
 .row .s .err { color: var(--bad); }
 .row .when { font-size: 12px; color: var(--faint); flex: none; font-variant-numeric: tabular-nums; align-self: flex-start; padding-top: 3px; }
+.row-meta { display: flex; flex-direction: column; align-items: flex-end; justify-content: center; gap: 2px; flex: none; max-width: 40%; }
+.row-meta .when { align-self: flex-end; padding-top: 0; }
+.row-model { display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 13px; color: var(--faint); max-width: 100%; overflow: hidden; white-space: nowrap; opacity: 0.85; }
+.row-model span { overflow: hidden; text-overflow: ellipsis; }
+.row-model .agent-ico.xs { width: 10px; height: 10px; fill: currentColor; flex: none; opacity: 0.75; }
 .row .folder { color: var(--faint); }
 .proj .main > .t { display: block; }
 .session-tree-node + .session-tree-node { border-top: 1px solid var(--line); }
 .session-tree-children { margin-left: 22px; border-left: 1px solid var(--line); min-width: 0; }
 .session-tree-children > .session-tree-node > .row { position: relative; padding-left: 14px; }
 .session-tree-children > .session-tree-node > .row::before { content: ''; position: absolute; top: 25px; left: 0; width: 8px; border-top: 1px solid var(--line); }
+.tree-toggle { display: flex; align-items: center; gap: 6px; width: 100%; padding: 6px 16px 10px 22px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.tree-toggle:active { background: var(--raised); }
+.tree-toggle .chev { width: 14px; height: 14px; transition: transform 180ms var(--ease); flex: none; }
+.tree-toggle.open .chev { transform: rotate(90deg); }
+.subsession-row { min-height: 54px; padding-top: 9px; padding-bottom: 9px; gap: 10px; }
+.subsession-row .ico { width: 16px; height: 16px; color: var(--faint); flex: none; }
+.subsession-row .t { font-size: 14px; line-height: 19px; }
+.tree-status { padding: 10px 14px; font-size: 13px; color: var(--muted); }
+.tree-status.err { color: var(--bad); }
+.tree-more { display: block; width: 100%; padding: 10px 14px; text-align: left; font-size: 13px; font-weight: 500; color: var(--muted); border-top: 1px solid var(--line); }
+.sub-sec { display: flex; align-items: baseline; gap: 8px; padding: 14px 4px 6px; font-size: 12px; font-weight: 500; color: var(--faint); letter-spacing: 0.01em; }
+.sub-sec .n { color: var(--faint); font-variant-numeric: tabular-nums; }
+.badge.agent { color: var(--muted); gap: 4px; }
+.badge.agent .agent-ico.xs { width: 12px; height: 12px; fill: currentColor; flex: none; }
+.badge.cli { color: var(--faint); font-size: 11.5px; }
+.badge.match { color: var(--muted); font-size: 11.5px; }
+.badge.err { color: var(--bad); }
 .group-loading { padding: 20px; color: var(--muted); }
 .badge { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; font-size: 12.5px; flex: none; font-variant-numeric: tabular-nums; }
 .badge.run { color: var(--done); }
@@ -340,6 +362,13 @@ pre code { background: none !important; padding: 0 !important; font-size: inheri
 .composer-bar .tool-chip.icon { width: 34px; min-width: 34px; padding: 0; }
 .composer-bar #perm-chip { margin: 0; }
 .composer-bar #perm-chip .ico { width: 18px; height: 18px; }
+.composer-bar .changes-chip { padding: 0 11px; gap: 5px; font-size: 12.5px; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+.composer-bar .changes-chip .ico { width: 14px; height: 14px; color: var(--muted); }
+.diff-pill { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; border-radius: 13px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--line); font-size: 12px; font-weight: 500; color: var(--ink); font-variant-numeric: tabular-nums; }
+.diff-pill:active { background: var(--raised); }
+.diff-pill .ico { width: 13px; height: 13px; color: var(--muted); }
+.diff-add { color: var(--done); font-family: var(--mono); font-size: 11.5px; font-weight: 600; }
+.diff-del { color: var(--bad); font-family: var(--mono); font-size: 11.5px; font-weight: 600; }
 .composer-bar #effort-btn { margin-left: auto; }
 .composer-bar .gauge .ico { width: 22px; height: 22px; stroke-width: 2.3; }
 .composer { position: relative; margin: 6px 12px calc(env(safe-area-inset-bottom) + 12px); padding: 2px 8px 8px 20px; background: var(--raised); border-radius: 28px; flex: none; }

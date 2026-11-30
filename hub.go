@@ -431,6 +431,7 @@ func (h *Hub) handle(c *Client, raw []byte) {
 		Op             string              `json:"op"`
 		ID             string              `json:"id"`
 		Text           string              `json:"text"`
+		Query          string              `json:"query"`
 		ReqID          string              `json:"reqId"`
 		Method         string              `json:"method"`
 		Decision       string              `json:"decision"`
@@ -513,6 +514,28 @@ func (h *Hub) handle(c *Client, raw []byte) {
 		}()
 	case "group":
 		go func() { threads, err := h.organizationGroup(m.ID); ack(err, map[string]any{"threads": threads}) }()
+	case "search":
+		go func() {
+			ts, err := searchCodexThreads(h.db, m.Query, 60)
+			if err != nil {
+				ack(err, nil)
+				return
+			}
+			h.mu.Lock()
+			orgSnap := h.orgState
+			liveByID := make(map[string]ThreadInfo, len(h.threads))
+			for _, t := range h.threads {
+				liveByID[t.ID] = t
+			}
+			h.mu.Unlock()
+			ts = applyThreadOrganization(ts, orgSnap)
+			for i := range ts {
+				if lt, ok := liveByID[ts[i].ID]; ok {
+					ts[i] = lt
+				}
+			}
+			ack(nil, map[string]any{"threads": ts})
+		}()
 	case "project":
 		go func() {
 			ts, err := listProjectThreads(h.db, m.Cwd)

@@ -319,6 +319,11 @@ func readAntigravityDB(ctx context.Context, dbPath, sourceDir string) ([]antigra
 			colExpr("app_data_dir", "''"),
 			colExpr("group_id", "''"),
 		}
+		if cols["raw_summary"] && cols["parent_conversation_id"] && cols["agent_name"] {
+			selects = append(selects, "case when parent_conversation_id = '' and agent_name <> '' then raw_summary else null end as raw_summary")
+		} else {
+			selects = append(selects, "null as raw_summary")
+		}
 
 		query := "select " + strings.Join(selects, ", ") + " from conversation_summaries"
 		if cols["last_modified_time"] {
@@ -338,11 +343,12 @@ func readAntigravityDB(ctx context.Context, dbPath, sourceDir string) ([]antigra
 				id, title, preview, workspaceURIs, status, source, projectID, agentName, parentID, appDataDir, groupID any
 				stepCount, nestingDepth, notFullyIdle, killed                                                          any
 				lastModified, lastUserInput                                                                            any
+				rawSummary                                                                                             []byte
 			)
 			if err := sqlRows.Scan(
 				&id, &title, &preview, &stepCount, &lastModified, &workspaceURIs,
 				&status, &source, &projectID, &agentName, &parentID, &nestingDepth,
-				&notFullyIdle, &killed, &lastUserInput, &appDataDir, &groupID,
+				&notFullyIdle, &killed, &lastUserInput, &appDataDir, &groupID, &rawSummary,
 			); err != nil {
 				return err
 			}
@@ -385,6 +391,11 @@ func readAntigravityDB(ctx context.Context, dbPath, sourceDir string) ([]antigra
 				resolvedAppDir = sourceDir
 			}
 
+			resolvedParentID := strings.TrimSpace(antigravityScanString(parentID))
+			if resolvedParentID == "" && len(rawSummary) > 0 {
+				resolvedParentID = antigravityRawSummaryParentID(rawSummary, convID)
+			}
+
 			rec := antigravityRecord{
 				ID:                   convID,
 				Title:                cleanAntigravityTitle(antigravityScanString(title)),
@@ -400,7 +411,7 @@ func readAntigravityDB(ctx context.Context, dbPath, sourceDir string) ([]antigra
 				Source:               strings.TrimSpace(antigravityScanString(source)),
 				ProjectID:            strings.TrimSpace(antigravityScanString(projectID)),
 				AgentName:            strings.TrimSpace(antigravityScanString(agentName)),
-				ParentConversationID: strings.TrimSpace(antigravityScanString(parentID)),
+				ParentConversationID: resolvedParentID,
 				NestingDepth:         int(antigravityScanInt64(nestingDepth)),
 				NotFullyIdle:         antigravityScanBool(notFullyIdle),
 				Killed:               antigravityScanBool(killed),
@@ -416,6 +427,175 @@ func readAntigravityDB(ctx context.Context, dbPath, sourceDir string) ([]antigra
 		return nil, err
 	}
 	return records, nil
+}
+
+// antigravityRawSummaryParentID extracts the parent or root conversation ID
+// from Antigravity's raw_summary protobuf blob (field 17 -> field 5 or field 6)
+// when the SQL parent_conversation_id column is left empty (e.g. run_workflow
+// self-agent children).
+func antigravityRawSummaryParentID(raw []byte, selfID string) string {
+	readVarint := func(b []byte, pos int) (uint64, int, bool) {
+		var v uint64
+		for shift := uint(0); shift < 64 && pos < len(b); shift += 7 {
+			c := b[pos]
+			pos++
+			v |= uint64(c&0x7f) << shift
+			if c&0x80 == 0 {
+				return v, pos, true
+			}
+		}
+		return 0, pos, false
+	}
+	skipField := func(b []byte, pos int, wtype uint64) (int, bool) {
+		switch wtype {
+		case 0:
+			_, next, ok := readVarint(b, pos)
+			return next, ok
+		case 1:
+			if pos+8 > len(b) {
+				return pos, false
+			}
+			return pos + 8, true
+		case 2:
+			ln, next, ok := readVarint(b, pos)
+			if !ok || next+int(ln) > len(b) {
+				return pos, false
+			}
+			return next + int(ln), true
+		case 5:
+			if pos+4 > len(b) {
+				return pos, false
+			}
+			return pos + 4, true
+		default:
+			return pos, false
+		}
+	}
+	for pos := 0; pos < len(raw); {
+		tag, next, ok := readVarint(raw, pos)
+		if !ok {
+			break
+		}
+		fnum := tag >> 3
+		wtype := tag & 7
+		if fnum == 17 && wtype == 2 {
+			ln, start, ok := readVarint(raw, next)
+			if !ok || start+int(ln) > len(raw) {
+				break
+			}
+			meta := raw[start : start+int(ln)]
+			var directParent, rootConv string
+			for mpos := 0; mpos < len(meta); {
+				mtag, mnext, mok := readVarint(meta, mpos)
+				if !mok {
+					break
+				}
+				mfnum := mtag >> 3
+				mwtype := mtag & 7
+				if (mfnum == 5 || mfnum == 6) && mwtype == 2 {
+					mln, mstart, mok := readVarint(meta, mnext)
+					if !mok || mstart+int(mln) > len(meta) {
+						break
+					}
+					val := strings.TrimSpace(string(meta[mstart : mstart+int(mln)]))
+					if antigravityValidConversationID(val) && val != selfID {
+						if mfnum == 5 {
+							directParent = val
+						} else if rootConv == "" {
+							rootConv = val
+						}
+					}
+					mpos = mstart + int(mln)
+					continue
+				}
+				mpos, mok = skipField(meta, mnext, mwtype)
+				if !mok {
+					break
+				}
+			}
+			if directParent != "" {
+				return directParent
+			}
+			if rootConv != "" {
+				return rootConv
+			}
+			pos = start + int(ln)
+			continue
+		}
+		pos, ok = skipField(raw, next, wtype)
+		if !ok {
+			break
+		}
+	}
+	return ""
+}
+
+// antigravityBuildFTSQuery turns a free-text user search query into a safe
+// SQLite FTS5 prefix-match expression so punctuation never triggers syntax errors.
+func antigravityBuildFTSQuery(q string) string {
+	fields := strings.Fields(q)
+	if len(fields) == 0 {
+		return ""
+	}
+	terms := make([]string, 0, len(fields))
+	for _, f := range fields {
+		clean := strings.TrimSpace(strings.ReplaceAll(f, `"`, ""))
+		if clean == "" {
+			continue
+		}
+		terms = append(terms, `"`+clean+`"*`)
+	}
+	return strings.Join(terms, " ")
+}
+
+// antigravitySearchFTS queries Antigravity's native SQLite FTS5 index across
+// both desktop and CLI summary databases to match terms inside message bodies
+// as well as titles and workspaces.
+func antigravitySearchFTS(ctx context.Context, geminiRoot, q string, limit int) []string {
+	ftsExpr := antigravityBuildFTSQuery(q)
+	if ftsExpr == "" || geminiRoot == "" {
+		return nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 60
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, 16)
+	for _, appDir := range []string{antigravityAppDirDesktop, antigravityAppDirCLI} {
+		dbPath := antigravityDBPath(geminiRoot, appDir)
+		if _, err := os.Stat(dbPath); err != nil {
+			continue
+		}
+		_ = withReadOnlySQLite(ctx, dbPath, func(qctx context.Context, db *sql.DB) error {
+			var tbl string
+			if err := db.QueryRowContext(qctx, `select name from sqlite_master where type='table' and name='conversations_fts' limit 1`).Scan(&tbl); err != nil {
+				return nil
+			}
+			rows, err := db.QueryContext(qctx,
+				`select distinct conversation_id from conversations_fts where conversations_fts match ? order by last_modified_time desc limit ?`,
+				ftsExpr, limit,
+			)
+			if err != nil {
+				return nil
+			}
+			defer rows.Close()
+			var cid sql.NullString
+			for rows.Next() {
+				if rows.Scan(&cid) == nil && cid.String != "" && !seen[cid.String] {
+					seen[cid.String] = true
+					out = append(out, cid.String)
+					if len(out) >= limit {
+						break
+					}
+				}
+			}
+			return nil
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
 }
 
 // mergeAntigravityRecord deduplicates records sharing a conversation_id.
@@ -514,6 +694,10 @@ func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 			rec.TranscriptPath = tPath
 			rec.BrainDir = antigravityBrainDir(geminiDir, dir, rec.ID)
 			rec.AppDataDir = dir
+			if rec.Recency <= 0 && !st.ModTime().IsZero() {
+				rec.Recency = st.ModTime().UnixMilli()
+				rec.Updated = st.ModTime().Unix()
+			}
 			foundTranscript = true
 			break
 		}
@@ -523,6 +707,10 @@ func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 			rec.TranscriptPath = tPath
 			if rec.AppDataDir == "" {
 				rec.AppDataDir = dir
+			}
+			if rec.Recency <= 0 && !st.ModTime().IsZero() {
+				rec.Recency = st.ModTime().UnixMilli()
+				rec.Updated = st.ModTime().Unix()
 			}
 		}
 	}
@@ -534,12 +722,20 @@ func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 			if !foundTranscript {
 				rec.AppDataDir = dir
 			}
+			if rec.Recency <= 0 && !st.ModTime().IsZero() {
+				rec.Recency = st.ModTime().UnixMilli()
+				rec.Updated = st.ModTime().Unix()
+			}
 			break
 		}
 		pbPath := antigravityConversationPBPath(geminiDir, dir, rec.ID)
 		if st, err := os.Stat(pbPath); err == nil && st.Mode().IsRegular() {
 			if !foundTranscript {
 				rec.AppDataDir = dir
+			}
+			if rec.Recency <= 0 && !st.ModTime().IsZero() {
+				rec.Recency = st.ModTime().UnixMilli()
+				rec.Updated = st.ModTime().Unix()
 			}
 			break
 		}

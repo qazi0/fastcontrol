@@ -23,16 +23,18 @@ type ThreadInfo struct {
 	ID           string   `json:"id"`
 	Title        string   `json:"title"`
 	Preview      string   `json:"preview"`
-	Cwd          string   `json:"cwd"`
-	Source       string   `json:"source"`
-	Kind         string   `json:"kind,omitempty"`
-	Recency      int64    `json:"recency"`
-	Rollout      string   `json:"-"`
-	Active       bool     `json:"active"`
-	Live         bool     `json:"live"`
-	Running      bool     `json:"running"`
-	Attention    bool     `json:"attention,omitempty"` // waiting on an approval or a question
-	Subagent     bool     `json:"subagent,omitempty"`
+	Cwd           string   `json:"cwd"`
+	Source        string   `json:"source"`
+	Origin        string   `json:"origin,omitempty"`
+	Kind          string   `json:"kind,omitempty"`
+	Recency       int64    `json:"recency"`
+	Rollout       string   `json:"-"`
+	Active        bool     `json:"active"`
+	Live          bool     `json:"live"`
+	Running       bool     `json:"running"`
+	Attention     bool     `json:"attention,omitempty"` // waiting on an approval or a question
+	Subagent      bool     `json:"subagent,omitempty"`
+	SubagentCount int      `json:"subagentCount,omitempty"`
 	ParentID     string   `json:"parentId,omitempty"`
 	AgentPath    string   `json:"agentPath,omitempty"`
 	AgentName    string   `json:"agentName,omitempty"`
@@ -52,7 +54,7 @@ type ThreadInfo struct {
 	Relation     string   `json:"relation,omitempty"`
 
 	// Settings recorded in the database, used for threads the desktop has not loaded.
-	Model    string `json:"-"`
+	Model    string `json:"model,omitempty"`
 	Effort   string `json:"-"`
 	Approval string `json:"-"`
 	Sandbox  string `json:"-"`
@@ -80,15 +82,224 @@ const threadCols = threadSelect + ` where archived=0 and preview<>''`
 
 const threadQuery = threadCols + ` order by is_pinned desc, recency_at_ms desc limit 400`
 
+const (
+	codexAppThreadWhere = `lower(coalesce(source,'')) not in ('exec','cli') and lower(coalesce(thread_source,'')) <> 'agent_created_thread'`
+	codexCLIThreadWhere = `(lower(coalesce(source,'')) in ('exec','cli') or lower(coalesce(thread_source,'')) = 'agent_created_thread')`
+	maxBroadcastCLI     = 150
+	maxBroadcastCLIProj = 40
+)
+
+func codexThreadOrigin(source, kind string) string {
+	s := strings.ToLower(strings.TrimSpace(source))
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if s == "exec" || s == "cli" || k == "agent_created_thread" {
+		return "cli"
+	}
+	return "app"
+}
+
+func isTempWorkspacePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	if norm == "/tmp" || strings.HasPrefix(norm, "/tmp/") ||
+		norm == "/private/tmp" || strings.HasPrefix(norm, "/private/tmp/") ||
+		norm == "/var/tmp" || strings.HasPrefix(norm, "/var/tmp/") ||
+		strings.HasPrefix(norm, "/var/folders/") ||
+		strings.HasPrefix(norm, "/private/var/folders/") ||
+		strings.Contains(norm, "/appdata/local/temp/") {
+		return true
+	}
+	return false
+}
+
+func capBroadcastThreads(list []ThreadInfo, maxCLI int) []ThreadInfo {
+	if maxCLI < 0 || len(list) <= maxCLI {
+		return list
+	}
+	out := make([]ThreadInfo, 0, len(list))
+	cliKept := 0
+	for _, t := range list {
+		if t.Origin != "cli" || t.Pinned || t.Running || t.Attention || t.Live {
+			out = append(out, t)
+			continue
+		}
+		if cliKept < maxCLI {
+			cliKept++
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func capProjectsByOrigin(ps []Project, maxCLI int) []Project {
+	if maxCLI < 0 || len(ps) <= maxCLI {
+		return ps
+	}
+	out := make([]Project, 0, len(ps))
+	cliKept := 0
+	for _, p := range ps {
+		if p.Origin != "cli" {
+			out = append(out, p)
+			continue
+		}
+		if cliKept < maxCLI {
+			cliKept++
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // sqlQuote quotes a SQLite string literal.
 func sqlQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 
 // listProjectThreads returns every visible thread in one folder, newest first.
 func listProjectThreads(db, cwd string) ([]ThreadInfo, error) {
-	return queryThreads(db, threadCols+` and cwd=`+sqlQuote(cwd)+` order by recency_at_ms desc limit 500`)
+	ts, err := queryThreads(db, threadCols+` and cwd=`+sqlQuote(cwd)+` order by recency_at_ms desc limit 500`)
+	if err != nil {
+		return nil, err
+	}
+	attachCodexSubagentCounts(db, ts)
+	return ts, nil
 }
 
-func listThreads(db string) ([]ThreadInfo, error) { return queryThreads(db, threadQuery) }
+func listThreads(db string) ([]ThreadInfo, error) {
+	appThreads, err := queryThreads(db, threadCols+` and `+codexAppThreadWhere+` order by is_pinned desc, recency_at_ms desc limit 400`)
+	if err != nil {
+		return nil, err
+	}
+	cliThreads, err := queryThreads(db, threadCols+` and `+codexCLIThreadWhere+` order by is_pinned desc, recency_at_ms desc limit 150`)
+	if err != nil {
+		return appThreads, nil
+	}
+	seen := make(map[string]bool, len(appThreads)+len(cliThreads))
+	merged := make([]ThreadInfo, 0, len(appThreads)+len(cliThreads))
+	for _, t := range appThreads {
+		if !seen[t.ID] {
+			seen[t.ID] = true
+			merged = append(merged, t)
+		}
+	}
+	for _, t := range cliThreads {
+		if !seen[t.ID] {
+			seen[t.ID] = true
+			merged = append(merged, t)
+		}
+	}
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].Pinned != merged[j].Pinned {
+			return merged[i].Pinned
+		}
+		if merged[i].Recency != merged[j].Recency {
+			return merged[i].Recency > merged[j].Recency
+		}
+		return merged[i].ID < merged[j].ID
+	})
+	attachCodexSubagentCounts(db, merged)
+	return merged, nil
+}
+
+func attachCodexSubagentCounts(db string, threads []ThreadInfo) {
+	if db == "" || len(threads) == 0 {
+		return
+	}
+	counts := map[string]int{}
+	_ = withReadOnlySQLite(context.Background(), db, func(ctx context.Context, conn *sql.DB) error {
+		rows, err := conn.QueryContext(ctx, `select source from threads where archived=0 and coalesce(thread_source,'') in ('subagent','guardian_review')`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var raw sql.NullString
+		for rows.Next() {
+			if rows.Scan(&raw) != nil || raw.String == "" {
+				continue
+			}
+			var src struct {
+				Subagent struct {
+					Spawn struct {
+						Parent string `json:"parent_thread_id"`
+					} `json:"thread_spawn"`
+				} `json:"subagent"`
+			}
+			if json.Unmarshal([]byte(raw.String), &src) == nil && src.Subagent.Spawn.Parent != "" {
+				counts[src.Subagent.Spawn.Parent]++
+			}
+		}
+		return rows.Err()
+	})
+	if len(counts) == 0 {
+		return
+	}
+	for i := range threads {
+		if !threads[i].Subagent {
+			if n := counts[threads[i].ID]; n > 0 {
+				threads[i].SubagentCount = n
+			}
+		}
+	}
+}
+
+func searchCodexThreads(db, q string, limit int) ([]ThreadInfo, error) {
+	q = strings.TrimSpace(q)
+	if db == "" || q == "" {
+		return []ThreadInfo{}, nil
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 60
+	}
+	pat := "%" + strings.ToLower(q) + "%"
+	var rows []threadQueryRow
+	err := withReadOnlySQLite(context.Background(), db, func(ctx context.Context, conn *sql.DB) error {
+		sqlRows, err := conn.QueryContext(ctx,
+			threadSelect+` where archived=0 and preview<>'' and coalesce(thread_source,'') not in ('subagent','guardian_review')`+
+				` and (lower(coalesce(name,'')) like ? or lower(coalesce(title,'')) like ? or lower(coalesce(first_user_message,'')) like ? or lower(coalesce(preview,'')) like ? or lower(coalesce(cwd,'')) like ?)`+
+				` order by recency_at_ms desc limit ?`,
+			pat, pat, pat, pat, pat, limit,
+		)
+		if err != nil {
+			return err
+		}
+		defer sqlRows.Close()
+		rows = make([]threadQueryRow, 0, 16)
+		for sqlRows.Next() {
+			var (
+				id, title, preview, cwd, source, kind, rollout, branch, model, effort, approval, sandbox sql.NullString
+				recency, pinned                                                                          sql.NullInt64
+			)
+			if err := sqlRows.Scan(
+				&id, &title, &preview, &cwd, &source, &kind,
+				&recency, &rollout, &pinned, &branch, &model, &effort, &approval, &sandbox,
+			); err != nil {
+				return err
+			}
+			rows = append(rows, threadQueryRow{
+				ID: id.String, Title: title.String, Preview: preview.String, Cwd: cwd.String,
+				Source: source.String, Kind: kind.String, Recency: recency.Int64, Rollout: rollout.String,
+				Pinned: int(pinned.Int64), Branch: branch.String, Model: model.String, Effort: effort.String,
+				Approval: approval.String, Sandbox: sandbox.String,
+			})
+		}
+		return sqlRows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := make([]ThreadInfo, 0, len(rows))
+	for _, r := range rows {
+		t := ThreadInfo{
+			ID: r.ID, Title: r.Title, Preview: r.Preview, Cwd: r.Cwd, Source: r.Source,
+			Origin: codexThreadOrigin(r.Source, r.Kind), Kind: r.Kind, Recency: r.Recency,
+			Rollout: r.Rollout, Pinned: r.Pinned != 0, Branch: r.Branch, Model: r.Model,
+			Effort: r.Effort, Approval: r.Approval, Sandbox: dbSandbox(r.Sandbox),
+		}
+		res = append(res, t)
+	}
+	attachCodexSubagentCounts(db, res)
+	return res, nil
+}
 
 type threadQueryRow struct {
 	ID       string
@@ -153,7 +364,7 @@ func queryThreads(db, query string) ([]ThreadInfo, error) {
 	now := time.Now()
 	res := make([]ThreadInfo, 0, len(rows))
 	for _, r := range rows {
-		t := ThreadInfo{ID: r.ID, Title: r.Title, Preview: r.Preview, Cwd: r.Cwd, Source: r.Source, Kind: r.Kind, Recency: r.Recency, Rollout: r.Rollout, Pinned: r.Pinned != 0,
+		t := ThreadInfo{ID: r.ID, Title: r.Title, Preview: r.Preview, Cwd: r.Cwd, Source: r.Source, Origin: codexThreadOrigin(r.Source, r.Kind), Kind: r.Kind, Recency: r.Recency, Rollout: r.Rollout, Pinned: r.Pinned != 0,
 			Branch: r.Branch, Model: r.Model, Effort: r.Effort, Approval: r.Approval}
 		t.Sandbox = dbSandbox(r.Sandbox)
 		t.Subagent = r.Kind == "subagent" || r.Kind == "guardian_review"
@@ -290,27 +501,42 @@ type Project struct {
 	Cwd     string `json:"cwd"`
 	Threads int    `json:"threads"`
 	Recency int64  `json:"recency"`
+	Origin  string `json:"origin,omitempty"`
 }
 
 func listProjects(db string) ([]Project, error) {
 	var ps []Project
 	err := withReadOnlySQLite(context.Background(), db, func(ctx context.Context, conn *sql.DB) error {
-		rows, err := conn.QueryContext(ctx, `select cwd, count(*) as threads, max(recency_at_ms) as recency from threads
+		rows, err := conn.QueryContext(ctx, `select cwd, count(*) as threads, max(recency_at_ms) as recency,
+		 sum(case when `+codexAppThreadWhere+` then 1 else 0 end) as app_threads
+		 from threads
 		 where archived=0 and preview<>'' and coalesce(thread_source,'') not in ('subagent','guardian_review')
-		 group by cwd order by recency desc limit 40`)
+		 group by cwd order by recency desc`)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		ps = make([]Project, 0)
+		var appPs, cliPs []Project
 		for rows.Next() {
 			var cwd sql.NullString
-			var count, recency sql.NullInt64
-			if err := rows.Scan(&cwd, &count, &recency); err != nil {
+			var count, recency, appCount sql.NullInt64
+			if err := rows.Scan(&cwd, &count, &recency, &appCount); err != nil {
 				return err
 			}
-			ps = append(ps, Project{Cwd: cwd.String, Threads: int(count.Int64), Recency: recency.Int64})
+			origin := "cli"
+			if appCount.Int64 > 0 {
+				origin = "app"
+			}
+			p := Project{Cwd: cwd.String, Threads: int(count.Int64), Recency: recency.Int64, Origin: origin}
+			if origin == "app" {
+				if len(appPs) < 40 {
+					appPs = append(appPs, p)
+				}
+			} else if len(cliPs) < maxBroadcastCLIProj {
+				cliPs = append(cliPs, p)
+			}
 		}
+		ps = append(appPs, cliPs...)
 		return rows.Err()
 	})
 	if err != nil {

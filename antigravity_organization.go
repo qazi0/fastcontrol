@@ -346,9 +346,11 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 		group   OrganizationGroup
 		recency int64
 		rootSet map[string]bool
+		hasApp  bool
 	}
 	projectGroups := map[string]*groupAccum{}
 	manualGroups := map[string]*groupAccum{}
+	subagentGroups := antigravityGroupSubagents(records)
 
 	// Count basenames across workspaces so duplicate folder names get disambiguated.
 	baseCounts := map[string]int{}
@@ -381,21 +383,27 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 		if source == "" {
 			source = "antigravity"
 		}
+		origin := "app"
+		if antigravityRecordIsCLI(rec) {
+			origin = "cli"
+		}
 		title := antigravityFirstNonEmpty(rec.Title, rec.AnnotationTitle, clipPlain(rec.Preview, 120))
 		info := ThreadInfo{
-			Provider: "antigravity",
-			ID:       rec.ID,
-			Title:    clipPlain(title, 240),
-			Preview:  clipPlain(rec.Preview, 160),
-			Cwd:      rec.Cwd,
-			Source:   source,
-			Recency:  rec.Recency,
-			Rollout:  rec.TranscriptPath,
-			Active:   rec.Running,
-			Running:  rec.Running,
-			Pinned:   st.Pinned[rec.ID],
-			Model:    pref.Model,
-			Effort:   pref.Effort,
+			Provider:      "antigravity",
+			ID:            rec.ID,
+			Title:         clipPlain(title, 240),
+			Preview:       clipPlain(rec.Preview, 160),
+			Cwd:           rec.Cwd,
+			Source:        source,
+			Origin:        origin,
+			Recency:       rec.Recency,
+			Rollout:       rec.TranscriptPath,
+			Active:        rec.Running,
+			Running:       rec.Running,
+			SubagentCount: len(subagentGroups[rec.ID]),
+			Pinned:        st.Pinned[rec.ID],
+			Model:         pref.Model,
+			Effort:        pref.Effort,
 		}
 		threads = append(threads, info)
 
@@ -430,6 +438,9 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 			if rec.Recency > acc.recency {
 				acc.recency = rec.Recency
 			}
+			if origin != "cli" {
+				acc.hasApp = true
+			}
 			placement.ProjectID = gid
 			placement.GroupIDs = append(placement.GroupIDs, gid)
 		} else if rec.ProjectID != "" && organizationID(rec.ProjectID) {
@@ -448,6 +459,9 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 			}
 			if rec.Recency > acc.recency {
 				acc.recency = rec.Recency
+			}
+			if origin != "cli" {
+				acc.hasApp = true
 			}
 			placement.ProjectID = gid
 			placement.GroupIDs = append(placement.GroupIDs, gid)
@@ -470,6 +484,9 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 			if rec.Recency > acc.recency {
 				acc.recency = rec.Recency
 			}
+			if origin != "cli" {
+				acc.hasApp = true
+			}
 			placement.GroupIDs = append(placement.GroupIDs, gid)
 		}
 
@@ -478,6 +495,11 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 
 	sortedProjects := make([]*groupAccum, 0, len(projectGroups))
 	for _, acc := range projectGroups {
+		if acc.hasApp {
+			acc.group.Origin = "app"
+		} else {
+			acc.group.Origin = "cli"
+		}
 		sortedProjects = append(sortedProjects, acc)
 	}
 	sort.Slice(sortedProjects, func(i, j int) bool {
@@ -486,8 +508,15 @@ func antigravityBuildOrganization(archived bool, state *antigravityState, record
 		}
 		return sortedProjects[i].group.ID < sortedProjects[j].group.ID
 	})
-	for i, acc := range sortedProjects {
-		acc.group.Order = i
+	cliProjKept := 0
+	for _, acc := range sortedProjects {
+		if acc.group.Origin == "cli" {
+			if cliProjKept >= maxBroadcastCLIProj {
+				continue
+			}
+			cliProjKept++
+		}
+		acc.group.Order = len(snap.Groups)
 		snap.Groups = append(snap.Groups, acc.group)
 	}
 
@@ -550,6 +579,7 @@ func antigravityProjects(records []antigravityRecord, state *antigravityState) [
 		st = state.Snapshot()
 	}
 	byCwd := map[string]*Project{}
+	hasApp := map[string]bool{}
 	for _, rec := range records {
 		if antigravityRecordIsSubagent(rec) || st.Archived[rec.ID] || rec.Cwd == "" {
 			continue
@@ -563,9 +593,17 @@ func antigravityProjects(records []antigravityRecord, state *antigravityState) [
 		if rec.Recency > p.Recency {
 			p.Recency = rec.Recency
 		}
+		if !antigravityRecordIsCLI(rec) {
+			hasApp[rec.Cwd] = true
+		}
 	}
 	out := make([]Project, 0, len(byCwd))
-	for _, p := range byCwd {
+	for cwdKey, p := range byCwd {
+		if hasApp[cwdKey] {
+			p.Origin = "app"
+		} else {
+			p.Origin = "cli"
+		}
 		out = append(out, *p)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -574,5 +612,5 @@ func antigravityProjects(records []antigravityRecord, state *antigravityState) [
 		}
 		return out[i].Cwd < out[j].Cwd
 	})
-	return out
+	return capProjectsByOrigin(out, maxBroadcastCLIProj)
 }

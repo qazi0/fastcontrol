@@ -558,7 +558,7 @@ func (m *ClaudeManager) refresh() {
 		if err != nil {
 			continue
 		}
-		info := ThreadInfo{ID: id, Provider: "claude", Title: clipPlain(v.Meta.Title, 120), Preview: clipPlain(v.First, 160), Cwd: v.Meta.Cwd, Model: v.Meta.Model, Effort: v.Meta.Effort, Recency: st.ModTime().UnixMilli(), Branch: v.Meta.Branch, Source: "claude"}
+		info := ThreadInfo{ID: id, Provider: "claude", Title: clipPlain(v.Meta.Title, 120), Preview: clipPlain(v.First, 160), Cwd: v.Meta.Cwd, Model: v.Meta.Model, Effort: v.Meta.Effort, Recency: st.ModTime().UnixMilli(), Branch: v.Meta.Branch, Source: "claude", Origin: claudeThreadOrigin(v.Entrypoint, v.Meta.Cwd, path), SubagentCount: claudeSubagentCount(path, id)}
 		if v.ParentID != "" {
 			info.ParentID, info.Relation = v.ParentID, "fork"
 		}
@@ -642,7 +642,8 @@ func (m *ClaudeManager) refresh() {
 		}
 	}
 	list = applyThreadOrganization(list, organization)
-	b := mustJSON(map[string]any{"t": "threads", "provider": "claude", "threads": list, "groups": organization.Groups})
+	broadcastList := capBroadcastThreads(list, maxBroadcastCLI)
+	b := mustJSON(map[string]any{"t": "threads", "provider": "claude", "threads": broadcastList, "groups": organization.Groups})
 	throttle := m.recencyThrottle()
 	m.mu.Lock()
 	m.lastList = b
@@ -1027,6 +1028,7 @@ func (m *ClaudeManager) projects(c *Client, cwd string) {
 		return
 	}
 	groups := map[string]Project{}
+	hasApp := map[string]bool{}
 	for _, e := range entries {
 		if m.preference(e.Info.ID).Archived {
 			continue
@@ -1037,15 +1039,101 @@ func (m *ClaudeManager) projects(c *Client, cwd string) {
 		if e.Info.Recency > p.Recency {
 			p.Recency = e.Info.Recency
 		}
+		if e.Info.Origin != "cli" {
+			hasApp[p.Cwd] = true
+		}
 		groups[p.Cwd] = p
 	}
 	projects := []Project{}
-	for _, p := range groups {
+	for cwdKey, p := range groups {
+		if hasApp[cwdKey] {
+			p.Origin = "app"
+		} else {
+			p.Origin = "cli"
+		}
 		projects = append(projects, p)
 	}
 	sort.Slice(projects, func(i, j int) bool { return projects[i].Recency > projects[j].Recency })
+	projects = capProjectsByOrigin(projects, maxBroadcastCLIProj)
 	home, _ := os.UserHomeDir()
 	m.emit(c, map[string]any{"t": "projects", "projects": projects, "home": home})
+}
+
+func claudeThreadOrigin(entrypoint, cwd, path string) string {
+	ep := strings.ToLower(strings.TrimSpace(entrypoint))
+	if strings.HasPrefix(ep, "sdk-") || ep == "sdk" || ep == "print" {
+		return "cli"
+	}
+	if isTempWorkspacePath(cwd) {
+		return "cli"
+	}
+	parent := strings.ToLower(filepath.Base(filepath.Dir(path)))
+	if strings.HasPrefix(parent, "-private-var-folders-") ||
+		strings.HasPrefix(parent, "-var-folders-") ||
+		strings.HasPrefix(parent, "-tmp-") ||
+		strings.HasPrefix(parent, "-private-tmp-") {
+		return "cli"
+	}
+	return "app"
+}
+
+func claudeSubagentCount(path, id string) int {
+	subDir := filepath.Join(filepath.Dir(path), id, "subagents")
+	entries, err := os.ReadDir(subDir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *ClaudeManager) search(q string, limit int) []ThreadInfo {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" {
+		return []ThreadInfo{}
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 60
+	}
+	m.mu.Lock()
+	entries := make([]claudeEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		entries = append(entries, e)
+	}
+	orgSnap := m.orgState
+	m.mu.Unlock()
+	hits := make([]ThreadInfo, 0, 16)
+	for _, e := range entries {
+		if m.preference(e.Info.ID).Archived {
+			continue
+		}
+		info := e.Info
+		if p, ok := orgSnap.Placements[info.ID]; ok && p.DisplayTitle != "" {
+			info.DisplayTitle = p.DisplayTitle
+		}
+		if pref := m.preference(info.ID); pref.Title != "" {
+			info.DisplayTitle = pref.Title
+		}
+		hay := strings.ToLower(info.DisplayTitle + " " + info.Title + " " + info.Preview + " " + info.Cwd + " " + info.LastMsg)
+		if strings.Contains(hay, q) {
+			hits = append(hits, info)
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Recency != hits[j].Recency {
+			return hits[i].Recency > hits[j].Recency
+		}
+		return hits[i].ID < hits[j].ID
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits
 }
 
 func (m *ClaudeManager) resolvedModel(value string) string {

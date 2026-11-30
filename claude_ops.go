@@ -201,6 +201,10 @@ func (m *ClaudeManager) handle(c *Client, raw []byte) {
 			threads, err := m.organizationGroup(id)
 			ack(err, map[string]any{"threads": threads})
 		}()
+	case "search":
+		go func() {
+			ack(nil, map[string]any{"threads": m.search(str(v, "query"), 60)})
+		}()
 	case "models":
 		go func() {
 			err := m.discoverModels()

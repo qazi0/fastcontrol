@@ -75,6 +75,13 @@ func (m *AntigravityManager) handle(c *Client, raw []byte) {
 			ack(err, map[string]any{"threads": threads})
 		}()
 
+	case "search":
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			ack(nil, map[string]any{"threads": m.search(ctx, str(v, "query"), 60)})
+		}()
+
 	case "models":
 		go m.handleModels(c)
 
