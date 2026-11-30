@@ -1289,6 +1289,136 @@ func (m *AntigravityManager) effectiveRecordsLocked(dbRecords []antigravityRecor
 	return out
 }
 
+func (m *AntigravityManager) search(ctx context.Context, q string, limit int) []ThreadInfo {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return []ThreadInfo{}
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 60
+	}
+	lq := strings.ToLower(q)
+
+	m.mu.Lock()
+	records := append([]antigravityRecord(nil), m.recordSlice...)
+	runs := make(map[string]*antigravityRun, len(m.runs))
+	for id, run := range m.runs {
+		runs[id] = run
+	}
+	m.mu.Unlock()
+
+	if len(records) == 0 {
+		m.refresh()
+		m.mu.Lock()
+		records = append([]antigravityRecord(nil), m.recordSlice...)
+		m.mu.Unlock()
+	}
+
+	st := emptyAntigravityStateData()
+	if m.state != nil {
+		st = m.state.Snapshot()
+	}
+	subagentGroups := antigravityGroupSubagents(records)
+	byID := make(map[string]antigravityRecord, len(records))
+	for _, rec := range records {
+		byID[rec.ID] = rec
+	}
+
+	// Run FTS5 full-text search across desktop & CLI summary DBs.
+	ftsSet := map[string]bool{}
+	for _, cid := range antigravitySearchFTS(ctx, m.geminiRoot(), q, limit*2) {
+		if rec, ok := byID[cid]; ok {
+			if antigravityRecordIsSubagent(rec) {
+				if rec.ParentConversationID != "" {
+					ftsSet[rec.ParentConversationID] = true
+				}
+			} else {
+				ftsSet[cid] = true
+			}
+		}
+	}
+
+	type scoredHit struct {
+		info       ThreadInfo
+		titleMatch bool
+	}
+	hits := make([]scoredHit, 0, 16)
+	for _, rec := range records {
+		if antigravityRecordIsSubagent(rec) || st.Archived[rec.ID] {
+			continue
+		}
+		displayTitle := st.Titles[rec.ID]
+		title := antigravityFirstNonEmpty(rec.Title, rec.AnnotationTitle, clipPlain(rec.Preview, 120))
+		hay := strings.ToLower(displayTitle + " " + title + " " + rec.Preview + " " + rec.Cwd)
+		metaMatch := strings.Contains(hay, lq)
+		if !metaMatch && !ftsSet[rec.ID] {
+			continue
+		}
+		origin := "app"
+		if antigravityRecordIsCLI(rec) {
+			origin = "cli"
+		}
+		source := rec.Source
+		if source == "" {
+			source = "antigravity"
+		}
+		pref := st.Prefs[rec.ID]
+		info := ThreadInfo{
+			Provider:      "antigravity",
+			ID:            rec.ID,
+			Title:         clipPlain(title, 240),
+			DisplayTitle:  displayTitle,
+			Preview:       clipPlain(rec.Preview, 160),
+			Cwd:           rec.Cwd,
+			Source:        source,
+			Origin:        origin,
+			Recency:       rec.Recency,
+			Active:        rec.Running,
+			Running:       rec.Running,
+			SubagentCount: len(subagentGroups[rec.ID]),
+			Pinned:        st.Pinned[rec.ID],
+			Model:         pref.Model,
+			Effort:        pref.Effort,
+		}
+		if run := runs[rec.ID]; run != nil {
+			rs := run.listState()
+			info.Live = rs.alive
+			info.Running = info.Running || rs.localRunning
+			info.Attention = rs.attention
+			if rs.alive || info.Running {
+				info.Active = true
+			}
+			if rs.turnAt > 0 {
+				info.TurnAt = rs.turnAt
+			}
+			if rs.lastMsg != "" {
+				info.LastMsg = rs.lastMsg
+			}
+			if rs.lastErr != "" {
+				info.LastErr = rs.lastErr
+			}
+		}
+		hits = append(hits, scoredHit{info: info, titleMatch: metaMatch})
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].titleMatch != hits[j].titleMatch {
+			return hits[i].titleMatch
+		}
+		if hits[i].info.Recency != hits[j].info.Recency {
+			return hits[i].info.Recency > hits[j].info.Recency
+		}
+		return hits[i].info.ID < hits[j].info.ID
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	out := make([]ThreadInfo, len(hits))
+	for i, h := range hits {
+		out[i] = h.info
+	}
+	return out
+}
+
 func (m *AntigravityManager) refresh() {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
@@ -1351,10 +1481,11 @@ func (m *AntigravityManager) refresh() {
 		}
 	}
 
+	broadcastList := capBroadcastThreads(list, maxBroadcastCLI)
 	b := mustJSON(map[string]any{
 		"t":        "threads",
 		"provider": "antigravity",
-		"threads":  list,
+		"threads":  broadcastList,
 		"groups":   orgSnap.Groups,
 	})
 	throttle := m.recencyThrottle()

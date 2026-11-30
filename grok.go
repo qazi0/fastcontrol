@@ -1199,6 +1199,100 @@ func (m *GrokManager) effectiveRecordsLocked(diskRecords []grokRecord, runStates
 	return out
 }
 
+func (m *GrokManager) search(q string, limit int) []ThreadInfo {
+	q = strings.ToLower(strings.TrimSpace(q))
+	if q == "" {
+		return []ThreadInfo{}
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 60
+	}
+	m.mu.Lock()
+	records := append([]grokRecord(nil), m.recordSlice...)
+	runs := make(map[string]*grokRun, len(m.runs))
+	for id, run := range m.runs {
+		runs[id] = run
+	}
+	m.mu.Unlock()
+	if len(records) == 0 {
+		m.refresh()
+		m.mu.Lock()
+		records = append([]grokRecord(nil), m.recordSlice...)
+		m.mu.Unlock()
+	}
+	st := emptyGrokStateData()
+	if m.state != nil {
+		st = m.state.Snapshot()
+	}
+	subagentGroups := grokGroupSubagents(records)
+	hits := make([]ThreadInfo, 0, 16)
+	for _, rec := range records {
+		if grokRecordIsSubagent(rec) || st.Archived[rec.ID] {
+			continue
+		}
+		displayTitle := st.Titles[rec.ID]
+		title := grokRecordTitle(rec, "")
+		preview := grokRecordPreview(rec)
+		hay := strings.ToLower(displayTitle + " " + title + " " + preview + " " + rec.Cwd)
+		if !strings.Contains(hay, q) {
+			continue
+		}
+		origin := "app"
+		if strings.EqualFold(rec.SessionKind, "headless") {
+			origin = "cli"
+		}
+		pref := st.Prefs[rec.ID]
+		info := ThreadInfo{
+			Provider:      "grok",
+			ID:            rec.ID,
+			Title:         clipPlain(title, 240),
+			DisplayTitle:  displayTitle,
+			Preview:       clipPlain(preview, 160),
+			Cwd:           rec.Cwd,
+			Source:        "grok",
+			Origin:        origin,
+			Recency:       rec.Recency,
+			Active:        rec.Running || rec.External,
+			Running:       rec.Running,
+			SubagentCount: len(subagentGroups[rec.ID]),
+			TurnAt:        rec.TurnAt,
+			Pinned:        st.Pinned[rec.ID],
+			Branch:        rec.HeadBranch,
+			Model:         grokStorageFirstNonEmpty(pref.Model, rec.Model),
+			Effort:        grokStorageFirstNonEmpty(pref.Effort, rec.ReasoningEffort),
+		}
+		if run := runs[rec.ID]; run != nil {
+			rs := run.listState()
+			info.Live = rs.alive
+			info.Running = info.Running || rs.localRunning
+			info.Attention = rs.attention
+			if rs.alive || info.Running {
+				info.Active = true
+			}
+			if rs.turnAt > 0 {
+				info.TurnAt = rs.turnAt
+			}
+			if rs.lastMsg != "" {
+				info.LastMsg = rs.lastMsg
+			}
+			if rs.lastErr != "" {
+				info.LastErr = rs.lastErr
+			}
+		}
+		hits = append(hits, info)
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].Recency != hits[j].Recency {
+			return hits[i].Recency > hits[j].Recency
+		}
+		return hits[i].ID < hits[j].ID
+	})
+	if len(hits) > limit {
+		hits = hits[:limit]
+	}
+	return hits
+}
+
 func (m *GrokManager) refresh() {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
@@ -1259,10 +1353,11 @@ func (m *GrokManager) refresh() {
 		}
 	}
 
+	broadcastList := capBroadcastThreads(list, maxBroadcastCLI)
 	b := mustJSON(map[string]any{
 		"t":        "threads",
 		"provider": "grok",
-		"threads":  list,
+		"threads":  broadcastList,
 		"groups":   orgSnap.Groups,
 	})
 	throttle := m.recencyThrottle()

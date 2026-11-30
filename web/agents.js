@@ -3,7 +3,17 @@
 const agentLists = new Map();
 let agentView = null, agentListView = null, agentFrame = 0;
 const agentListKey = (server, parent, provider = S.provider) => JSON.stringify([server,provider,parent]);
-const agentLabel = agent => (agent.provider === "claude" || agent.provider === "antigravity" || agent.provider === "grok") ? agent.agentName || agent.title || "Subagent" : base(agent.agentPath) || agent.agentName || agent.title || "Subagent";
+const genericAgentName = name => ["", "self", "worker", "subagent"].includes(String(name || "").trim().toLowerCase());
+const agentLabel = agent => {
+  const clean = v => (typeof cleanThreadText === "function" ? cleanThreadText(v) : String(v || "").trim());
+  const title = clean(agent.displayTitle) || clean(agent.title) || clean(agent.preview);
+  const name = clean(agent.agentName);
+  if (agent.provider === "claude" || agent.provider === "antigravity" || agent.provider === "grok") {
+    if (!genericAgentName(name)) return name || title || "Subagent";
+    return title || name || "Subagent";
+  }
+  return base(agent.agentPath) || (!genericAgentName(name) ? name : "") || title || name || "Subagent";
+};
 const agentStatus = agent => ({running:"Working",queued:"Queued",completed:"Done",failed:"Failed",stopped:"Stopped",saved:"Saved",unavailable:"Output Unavailable"}[agent.agentState] || (agent.lastErr ? "Stopped" : agent.running ? "Working" : "Done"));
 
 async function readAgents(server, parent, force = false, provider = S.provider) {
@@ -22,6 +32,16 @@ async function readAgents(server, parent, force = false, provider = S.provider) 
   })();
   return entry.pending;
 }
+
+window.readSubsessions = (server, parent, force = false, provider = S.provider) => readAgents(server, parent, force, provider);
+window.peekSubsessions = (server, parent, provider = S.provider) => agentLists.get(agentListKey(server, parent, provider)) || null;
+window.openSubsessionFromTree = (server, parent, id, provider = S.provider) => {
+  const entry = agentLists.get(agentListKey(server, parent, provider));
+  const agent = entry?.agents?.find(a => a.id === id);
+  if (agent) openSheet("agent", { server, parent, provider, agent, listOpts: { server, parent, provider } });
+};
+window.subsessionLabel = agentLabel;
+window.subsessionStatus = agentStatus;
 
 window.refreshThreadAgents = async () => {
   const button = $("agents-btn");

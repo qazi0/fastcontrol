@@ -346,8 +346,10 @@ func grokBuildOrganization(archived bool, state *grokState, records []grokRecord
 		group   OrganizationGroup
 		recency int64
 		rootSet map[string]bool
+		hasApp  bool
 	}
 	projectGroups := map[string]*groupAccum{}
+	subagentGroups := grokGroupSubagents(records)
 
 	// Count basenames across workspaces so duplicate folder names get disambiguated.
 	baseCounts := map[string]int{}
@@ -378,22 +380,28 @@ func grokBuildOrganization(archived bool, state *grokState, records []grokRecord
 		pref := st.Prefs[rec.ID]
 		title := grokRecordTitle(rec, "")
 		preview := grokRecordPreview(rec)
+		origin := "app"
+		if strings.EqualFold(rec.SessionKind, "headless") {
+			origin = "cli"
+		}
 		info := ThreadInfo{
-			Provider: "grok",
-			ID:       rec.ID,
-			Title:    clipPlain(title, 240),
-			Preview:  clipPlain(preview, 160),
-			Cwd:      rec.Cwd,
-			Source:   "grok",
-			Recency:  rec.Recency,
-			Rollout:  rec.UpdatesPath,
-			Active:   rec.Running || rec.External,
-			Running:  rec.Running,
-			TurnAt:   rec.TurnAt,
-			Pinned:   st.Pinned[rec.ID],
-			Branch:   rec.HeadBranch,
-			Model:    grokStorageFirstNonEmpty(pref.Model, rec.Model),
-			Effort:   grokStorageFirstNonEmpty(pref.Effort, rec.ReasoningEffort),
+			Provider:      "grok",
+			ID:            rec.ID,
+			Title:         clipPlain(title, 240),
+			Preview:       clipPlain(preview, 160),
+			Cwd:           rec.Cwd,
+			Source:        "grok",
+			Origin:        origin,
+			Recency:       rec.Recency,
+			Rollout:       rec.UpdatesPath,
+			Active:        rec.Running || rec.External,
+			Running:       rec.Running,
+			SubagentCount: len(subagentGroups[rec.ID]),
+			TurnAt:        rec.TurnAt,
+			Pinned:        st.Pinned[rec.ID],
+			Branch:        rec.HeadBranch,
+			Model:         grokStorageFirstNonEmpty(pref.Model, rec.Model),
+			Effort:        grokStorageFirstNonEmpty(pref.Effort, rec.ReasoningEffort),
 		}
 		threads = append(threads, info)
 
@@ -420,6 +428,9 @@ func grokBuildOrganization(archived bool, state *grokState, records []grokRecord
 			if rec.Recency > acc.recency {
 				acc.recency = rec.Recency
 			}
+			if origin != "cli" {
+				acc.hasApp = true
+			}
 			placement.ProjectID = gid
 			placement.GroupIDs = append(placement.GroupIDs, gid)
 		}
@@ -429,6 +440,11 @@ func grokBuildOrganization(archived bool, state *grokState, records []grokRecord
 
 	sortedProjects := make([]*groupAccum, 0, len(projectGroups))
 	for _, acc := range projectGroups {
+		if acc.hasApp {
+			acc.group.Origin = "app"
+		} else {
+			acc.group.Origin = "cli"
+		}
 		sortedProjects = append(sortedProjects, acc)
 	}
 	sort.Slice(sortedProjects, func(i, j int) bool {
@@ -437,8 +453,15 @@ func grokBuildOrganization(archived bool, state *grokState, records []grokRecord
 		}
 		return sortedProjects[i].group.ID < sortedProjects[j].group.ID
 	})
-	for i, acc := range sortedProjects {
-		acc.group.Order = i
+	cliProjKept := 0
+	for _, acc := range sortedProjects {
+		if acc.group.Origin == "cli" {
+			if cliProjKept >= maxBroadcastCLIProj {
+				continue
+			}
+			cliProjKept++
+		}
+		acc.group.Order = len(snap.Groups)
 		snap.Groups = append(snap.Groups, acc.group)
 	}
 
@@ -485,6 +508,7 @@ func grokProjects(records []grokRecord, state *grokState) []Project {
 		st = state.Snapshot()
 	}
 	byCwd := map[string]*Project{}
+	hasApp := map[string]bool{}
 	for _, rec := range records {
 		if grokRecordIsSubagent(rec) || st.Archived[rec.ID] || rec.Cwd == "" {
 			continue
@@ -498,9 +522,17 @@ func grokProjects(records []grokRecord, state *grokState) []Project {
 		if rec.Recency > p.Recency {
 			p.Recency = rec.Recency
 		}
+		if !strings.EqualFold(rec.SessionKind, "headless") {
+			hasApp[rec.Cwd] = true
+		}
 	}
 	out := make([]Project, 0, len(byCwd))
-	for _, p := range byCwd {
+	for cwdKey, p := range byCwd {
+		if hasApp[cwdKey] {
+			p.Origin = "app"
+		} else {
+			p.Origin = "cli"
+		}
 		out = append(out, *p)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -509,5 +541,5 @@ func grokProjects(records []grokRecord, state *grokState) []Project {
 		}
 		return out[i].Cwd < out[j].Cwd
 	})
-	return out
+	return capProjectsByOrigin(out, maxBroadcastCLIProj)
 }

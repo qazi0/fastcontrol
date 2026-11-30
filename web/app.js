@@ -51,18 +51,22 @@ const I = {
 const AGENT_LOGOS = {"openai": "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z", "claude": "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z", "antigravity": "M12 2.5C9.4 7.4 6.2 13.8 3.6 20.2c-.3.8.5 1.5 1.3 1.1 2.7-1.4 4.8-2.2 7.1-2.2s4.4.8 7.1 2.2c.8.4 1.6-.3 1.3-1.1C17.8 13.8 14.6 7.4 12 2.5zm0 5.1l2.7 7.2Q12 13.7 9.3 14.8L12 7.6z", "grok": "M19.2 10.2A8.4 8.4 0 1 1 13.8 4.8L13 7.4A5.7 5.7 0 1 0 16.6 11L19.2 10.2ZM2.5 19.6L19.6 2.5 21.5 4.4 4.4 21.5Z"};
 const PROVIDERS = ["codex", "claude", "antigravity", "grok"];
 function providerName(provider = S.provider) {
+  if (provider === "all") return "All Agents";
   return provider === "claude" ? "Claude Code" : provider === "antigravity" ? "Antigravity" : provider === "grok" ? "Grok" : "Codex";
 }
 function providerShortName(provider = S.provider) {
+  if (provider === "all") return "Agent";
   return provider === "claude" ? "Claude" : provider === "antigravity" ? "Antigravity" : provider === "grok" ? "Grok" : "Codex";
 }
 function providerLogoKey(provider = S.provider) {
   return provider === "claude" ? "claude" : provider === "antigravity" ? "antigravity" : provider === "grok" ? "grok" : "openai";
 }
 function providerLogoSVG(provider = S.provider, cls = "agent-ico") {
+  if (provider === "all") return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zm9 0h7v7h-7zM4 13h7v7H4zm9 0h7v7h-7z"/></svg>`;
   return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true"><path d="${AGENT_LOGOS[providerLogoKey(provider)]}"/></svg>`;
 }
 function providerSupported(provider) {
+  if (provider === "all") return true;
   const connected = [...conns.values()].filter((c) => c.ok && c.helloReceived);
   if (!connected.length) return true;
   return connected.some((c) => (provider === "codex" ? c.capabilities?.codex !== false : !!c.capabilities?.[provider]));
@@ -81,10 +85,13 @@ function syncProviderButtons() {
 
 const savedProvider = store.get("provider", "codex");
 const S = {
-  provider: PROVIDERS.includes(savedProvider) ? savedProvider : "codex",
+  provider: (savedProvider === "all" || PROVIDERS.includes(savedProvider)) ? savedProvider : "codex",
   servers: store.get("servers", []),
   machine: store.get("machine", "all"), // "all" or a server id
   query: "",
+  searchRemote: [],
+  searchPending: false,
+  searchGen: 0,
   view: "home", // home | project | thread
   cwd: "", // project view
   sid: "", id: "", // thread view
@@ -93,7 +100,13 @@ const S = {
   minCards: new Set(), // collapsed approval and question cards
   attach: [], newAttach: [],
   sheet: null,
-  showAllProjects: false, pinnedClosed: store.get("pinnedClosed", false), recentLimit: 40,
+  showAllProjects: false,
+  showAllCliProjects: false,
+  cliOpen: false,
+  cliRecentLimit: 20,
+  projectCliOpen: false,
+  pinnedClosed: store.get("pinnedClosed", false),
+  recentLimit: 40,
 };
 if (!S.servers.length && Native?.getServers) {
   try { S.servers = JSON.parse(Native.getServers()); } catch {}
@@ -416,12 +429,29 @@ class Conn {
   }
   // Project counts come from the whole database, refreshed at most every 30 s.
   refreshProjects(force) {
-    if (force || Date.now() - this.projAt > 30000) { this.projAt = Date.now(); this.send({ op: "projects" }); }
+    if (force || Date.now() - this.projAt > 30000) {
+      this.projAt = Date.now();
+      if (S.provider === "all") {
+        for (const p of PROVIDERS) {
+          if (p === "codex" ? this.capabilities?.codex !== false : !!this.capabilities?.[p]) this.send({ op: "projects", provider: p });
+        }
+      } else {
+        this.send({ op: "projects" });
+      }
+    }
+  }
+  refreshAllProviders() {
+    for (const p of PROVIDERS) {
+      if (p === "codex" ? this.capabilities?.codex !== false : !!this.capabilities?.[p]) {
+        this.send({ op: "threads", provider: p });
+        this.send({ op: "projects", provider: p });
+      }
+    }
   }
   pause() {this.paused=true;this.attempt=(this.attempt || 0)+1;this.rememberSeen();this.dropSockets();}
   close() {this.dead=true;this.attempt=(this.attempt || 0)+1;this.dropSockets();}
   setState(st) {this.state=st; scheduleRender();refreshComputerStatus(this);}
-  send(m) { if (this.ws && this.ws.readyState === 1) { this.ws.send(JSON.stringify({ provider:S.provider, ...m })); return true; } return false; }
+  send(m) { if (this.ws && this.ws.readyState === 1) { this.ws.send(JSON.stringify({ provider: S.provider === "all" ? "codex" : S.provider, ...m })); return true; } return false; }
   call(m, timeout = 30000) {
     return new Promise((res) => {
       const nonce = "n" + ++this.nonce;
@@ -434,12 +464,22 @@ class Conn {
     const provider = m.provider || "codex";
     if (["threads", "projects", "models"].includes(m.t)) {
       const cached = this.byProvider[provider] || (this.byProvider[provider] = {});
-      if (m.t === "threads") { cached.groups=m.groups || [];store.set("groups:"+this.s.id+":"+provider,cached.groups);cached.threads = m.threads || []; store.set("threads:" + this.s.id + ":" + provider, cached.threads.slice(0,200)); }
+      if (m.t === "threads") {
+        cached.groups = m.groups || [];
+        store.set("groups:" + this.s.id + ":" + provider, cached.groups);
+        cached.threads = m.threads || [];
+        const persist = [...cached.threads.filter((t) => !t.subagent && t.origin !== "cli"), ...cached.threads.filter((t) => !t.subagent && t.origin === "cli")].slice(0, 200);
+        store.set("threads:" + this.s.id + ":" + provider, persist);
+      }
       if (m.t === "projects") { cached.projects = m.projects || []; cached.home = m.home; }
       if (m.t === "models") {
         const hasModels = Array.isArray(m.models) && m.models.length > 0;
         if (hasModels) cached.models = m;
         else if (!cached.models?.models?.length) delete cached.models;
+      }
+      if (S.provider === "all") {
+        if (m.t === "threads" || m.t === "projects") scheduleRender();
+        return;
       }
       if (provider !== S.provider) return;
     }
@@ -455,6 +495,7 @@ class Conn {
         this.desktop = m.desktop;
         const caps = m.providers && typeof m.providers === "object" ? m.providers : { codex: true, claude: false, antigravity: false, grok: false };
         this.capabilities = { codex: caps.codex !== false, claude: !!caps.claude, antigravity: !!caps.antigravity, grok: !!caps.grok };
+        if (S.provider === "all") this.refreshAllProviders();
         if (typeof syncProviderButtons === "function") syncProviderButtons();
         if (S.sheet === "providers") S.redraw?.();
         if (S.view === "thread" && S.sid === this.s.id && S.meta && typeof renderMeta === "function") renderMeta();
@@ -517,7 +558,15 @@ class Conn {
         break;
       }
       case "projects": this.projects = m.projects; this.home = m.home; if (S.redraw) S.redraw(); scheduleRender(); break;
-      case "project": if(provider===S.provider){this.byCwd[m.cwd] = m.threads || []; if (S.view === "project" && S.cwd === m.cwd) renderProject();} break;
+      case "project":
+        if (S.provider === "all") {
+          this.byCwd[m.cwd] = (this.byCwd[m.cwd] || []).filter((t) => (t.provider || "codex") !== provider).concat((m.threads || []).map((t) => ({ ...t, provider: t.provider || provider })));
+          if (S.view === "project" && S.cwd === m.cwd) renderProject();
+        } else if (provider === S.provider) {
+          this.byCwd[m.cwd] = m.threads || [];
+          if (S.view === "project" && S.cwd === m.cwd) renderProject();
+        }
+        break;
       case "diff": if (here || (S.diffSource?.server === this.s.id && S.diffSource?.id === m.id)) showDiff(m); break;
     }
   }
@@ -684,6 +733,7 @@ function buzz(ms = 12) {
   if (navigator.vibrate) navigator.vibrate(ms);
 }
 function ago(ms) {
+  if (!ms || ms < 946684800000) return "";
   const s = Math.max(0, (Date.now() - ms) / 1000);
   if (s < 60) return "Now";
   if (s < 3600) return Math.floor(s / 60) + "m";
@@ -753,21 +803,33 @@ window.addEventListener("popstate", (e) => {
   else if (!st.sheet) { navStack = []; leaveThread(); show("home"); renderHome(); }
 });
 function selectProvider(provider, push = true) {
-  if (!PROVIDERS.includes(provider)) return;
+  if (provider !== "all" && !PROVIDERS.includes(provider)) return;
   if (typeof navStack !== "undefined") navStack = [];
   leaveThread();
   S.newDraft = null; S.newAttach = [];
+  S.searchRemote = []; S.searchPending = false; S.searchGen++;
   S.provider = provider; store.set("provider", provider);
   $("provider-switch").innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
-  $("ask").querySelector("span").textContent = "Ask " + providerShortName(provider);
+  $("ask").querySelector("span").textContent = provider === "all" ? "Ask An Agent" : "Ask " + providerShortName(provider);
   syncProviderButtons();
   for (const c of conns.values()) {
-    const cache = c.byProvider[provider] || {};
-    c.threads = cache.threads || store.get("threads:" + c.s.id + ":" + provider, []); c.groups = cache.groups || store.get("groups:" + c.s.id + ":" + provider, []); c.projects = cache.projects || null; c.models = cache.models || null; c.home = cache.home || ""; c.byCwd = {};
-    c.send({ op: "threads" }); c.refreshProjects(true); c.send({ op: "models" });
+    if (provider === "all") {
+      c.threads = []; c.groups = []; c.projects = null; c.models = null; c.byCwd = {};
+      for (const p of PROVIDERS) {
+        const cache = c.byProvider[p] || (c.byProvider[p] = {});
+        if (!cache.threads) cache.threads = store.get("threads:" + c.s.id + ":" + p, []);
+        if (!cache.groups) cache.groups = store.get("groups:" + c.s.id + ":" + p, []);
+      }
+      c.refreshAllProviders();
+    } else {
+      const cache = c.byProvider[provider] || {};
+      c.threads = cache.threads || store.get("threads:" + c.s.id + ":" + provider, []); c.groups = cache.groups || store.get("groups:" + c.s.id + ":" + provider, []); c.projects = cache.projects || null; c.models = cache.models || null; c.home = cache.home || ""; c.byCwd = {};
+      c.send({ op: "threads" }); c.refreshProjects(true); c.send({ op: "models" });
+    }
   }
   if (push) history.pushState({ view: "home", provider }, "");
   show("home"); renderHome();
+  if (S.query) triggerSearch(S.query);
 }
 $('provider-switch').onclick=()=>openSheet('providers');
 $('provider-macs').onclick=()=>openSheet('macs');
@@ -786,31 +848,95 @@ function scheduleRender() {
   });
 }
 
-// All threads visible under the current machine filter, tagged with their server.
+// All threads visible under the current machine and agent filter, tagged with server and provider.
 function allThreads() {
   const out = [];
   for (const [id, c] of conns) {
     if (S.machine !== "all" && S.machine !== id) continue;
-    for (const t of c.threads) if (!t.subagent) { out.push({...t,sid:id,running:!!t.running && c.ok && c.state!=="wait",attention:!!t.attention && c.ok && c.state!=="wait"}); }
+    const live = c.ok && c.state !== "wait";
+    if (S.provider === "all") {
+      for (const p of PROVIDERS) {
+        const list = c.byProvider[p]?.threads || store.get("threads:" + id + ":" + p, []);
+        for (const t of list) if (!t.subagent) {
+          out.push({ ...t, provider: t.provider || p, sid: id, running: !!t.running && live, attention: !!t.attention && live });
+        }
+      }
+    } else {
+      for (const t of c.threads) if (!t.subagent) {
+        out.push({ ...t, provider: t.provider || S.provider, sid: id, running: !!t.running && live, attention: !!t.attention && live });
+      }
+    }
   }
   return out;
 }
-function findThread(sidv, id) {
+function findThread(sidv, id, provider = S.provider) {
   const c = conns.get(sidv);
-  return c && c.threads.find((t) => t.id === id);
+  if (!c) return null;
+  if (provider && provider !== "all") {
+    const fromCache = c.byProvider[provider]?.threads?.find((t) => t.id === id);
+    if (fromCache) return fromCache;
+  }
+  return c.threads.find((t) => t.id === id) || S.searchRemote.find((t) => t.sid === sidv && t.id === id) || null;
 }
 
 // ------------------------------------------------------------------- home --
+
+let searchTimer = 0;
+function threadMatchesQuery(t, q) {
+  if (!q) return true;
+  const hay = `${t.displayTitle || ""} ${t.title || ""} ${t.preview || ""} ${cleanThreadText(t.displayTitle)} ${cleanThreadText(t.title)} ${cleanThreadText(t.preview)} ${t.cwd || ""} ${t.lastMsg || ""}`.toLowerCase();
+  return hay.includes(q);
+}
+function triggerSearch(raw) {
+  const q = String(raw || "").toLowerCase().trim();
+  S.query = q;
+  clearTimeout(searchTimer);
+  const gen = ++S.searchGen;
+  S.searchRemote = [];
+  if (!q || q.length < 2) {
+    S.searchPending = false;
+    renderHome();
+    return;
+  }
+  S.searchPending = true;
+  renderHome();
+  searchTimer = setTimeout(async () => {
+    const reqs = [];
+    const provs = S.provider === "all" ? PROVIDERS : [S.provider];
+    for (const [id, c] of conns) {
+      if (S.machine !== "all" && S.machine !== id) continue;
+      if (!c.ok) continue;
+      for (const p of provs) {
+        if (p !== "codex" && !c.capabilities?.[p]) continue;
+        reqs.push(
+          c.call({ op: "search", query: q, provider: p }, 8000)
+            .then((res) => (res && res.ok && Array.isArray(res.threads)) ? res.threads.map((t) => ({ ...t, provider: t.provider || p, sid: id, running: !!t.running && c.ok && c.state !== "wait", attention: !!t.attention && c.ok && c.state !== "wait" })) : [])
+            .catch(() => [])
+        );
+      }
+    }
+    const batches = await Promise.all(reqs);
+    if (gen !== S.searchGen) return;
+    S.searchRemote = batches.flat().filter((t) => !t.subagent);
+    S.searchPending = false;
+    renderHome();
+  }, 180);
+}
 
 $("search-btn").onclick = () => {
   const r = $("search-row");
   r.classList.toggle("hidden");
   if (!r.classList.contains("hidden")) $("search").focus();
-  else { $("search").value = ""; S.query = ""; renderHome(); }
+  else { $("search").value = ""; triggerSearch(""); }
 };
-$("search").addEventListener("input", (e) => { S.query = e.target.value.toLowerCase().trim(); renderHome(); });
+$("search").addEventListener("input", (e) => triggerSearch(e.target.value));
+$("search").addEventListener("search", (e) => triggerSearch(e.target.value));
+$("search").addEventListener("change", (e) => triggerSearch(e.target.value));
 $("macs-btn").onclick = () => openSheet("macs");
-$("ask").onclick = () => openSheet("new", {});
+$("ask").onclick = () => {
+  if (S.provider === "all") openSheet("providers", { forNew: true });
+  else openSheet("new", {});
+};
 
 function renderMachines() {
   let h = S.servers.length > 1 ? `<button class="chip ${S.machine === "all" ? "on" : ""}" data-m="all">All Computers</button>` : "";
@@ -826,7 +952,8 @@ $("machines").addEventListener("click", (e) => {
   if (!b) return;
   if (b.dataset.m === "+") { openSheet("macs"); return; }
   S.machine = b.dataset.m; store.set("machine", S.machine);
-  renderHome();
+  if (S.query) triggerSearch(S.query);
+  else renderHome();
 });
 
 function cleanThreadText(value) {
@@ -840,39 +967,76 @@ function statusBadge(t) {
   if (t.running) return `<span class="badge run"><span class="dot"></span>${t.turnAt ? `<span data-since="${t.turnAt}">${dur(Date.now() - t.turnAt)}</span>` : "Running"}</span>`;
   return "";
 }
-function threadRow(t, { project = true } = {}) {
+function modelCompanyKey(model, provider) {
+  const s = String(model || "").toLowerCase();
+  if (s.includes("gemini") || s.includes("gemma") || s.includes("antigravity")) return "antigravity";
+  if (s.includes("claude") || s.includes("opus") || s.includes("sonnet") || s.includes("haiku")) return "claude";
+  if (s.includes("grok")) return "grok";
+  if (s.includes("gpt") || s.includes("codex") || /\bo[134]\b/.test(s)) return "codex";
+  return provider && provider !== "all" ? provider : "codex";
+}
+function threadModelBadge(t, prov) {
+  if (!t.model) return "";
+  const c = conns.get(t.sid);
+  const models = c?.byProvider?.[prov]?.models?.models || c?.models?.models || [];
+  const label = typeof modelDisplayName === "function" ? modelDisplayName(t.model, models) : shortModel(t.model);
+  if (!label) return "";
+  const co = modelCompanyKey(t.model, prov);
+  return `<span class="row-model" title="${esc(label)}">${providerLogoSVG(co, "agent-ico xs")}<span>${esc(label)}</span></span>`;
+}
+function threadRow(t, { project = true, showOrigin = false, bodyMatch = false } = {}) {
   const multi = S.servers.length > 1 && S.machine === "all";
+  const allAgents = S.provider === "all";
+  const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
   const bits = [statusBadge(t)];
-  if (project) bits.push(`<span>${esc(base(t.cwd))}</span>`);
+  if (allAgents) bits.push(`<span class="badge agent">${providerLogoSVG(prov, "agent-ico xs")}${esc(providerShortName(prov))}</span>`);
+  if (project && t.cwd) bits.push(`<span>${esc(base(t.cwd))}</span>`);
   if (multi) bits.push(`<span class="badge mac">${esc(serverName(t.sid))}</span>`);
+  if (showOrigin && t.origin === "cli") bits.push('<span class="badge cli">CLI</span>');
+  if (bodyMatch) bits.push('<span class="badge match">In Messages</span>');
   const msg = t.lastErr ? `<span class="msg err">${esc(t.lastErr)}</span>` : t.lastMsg ? `<span class="msg">${esc(t.lastMsg)}</span>` : "";
   const label = cleanThreadText(t.displayTitle) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Untitled";
-  return `<button class="row" data-sid="${t.sid}" data-id="${esc(t.id)}"><div class="main"><div class="t">${esc(label)}</div>` +
-    `<div class="s">${bits.join("")}${msg}</div></div><div class="when">${ago(t.recency)}</div></button>`;
+  const modelHTML = threadModelBadge(t, prov);
+  return `<button class="row" data-sid="${t.sid}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"><div class="main"><div class="t">${esc(label)}</div>` +
+    `<div class="s">${bits.join("")}${msg}</div></div><div class="row-meta"><span class="when">${ago(t.recency)}</span>${modelHTML}</div></button>`;
 }
 function projectsOf(threads, withDB, excluded = new Set()) {
   const by = new Map();
   if (withDB) {
     for (const [id, c] of conns) {
-      if (excluded.has(id) || S.machine !== "all" && S.machine !== id) continue;
-      for (const p of c.projects || []) {
-        const q = by.get(p.cwd) || { cwd: p.cwd, n: 0, recency: 0, running: 0, attention: 0, db: true };
-        q.n += p.threads; q.recency = Math.max(q.recency, p.recency);
-        by.set(p.cwd, q);
+      if (S.machine !== "all" && S.machine !== id) continue;
+      const provs = S.provider === "all" ? PROVIDERS : [S.provider];
+      for (const prov of provs) {
+        if (excluded.has(id + ":" + prov) || excluded.has(id)) continue;
+        const plist = S.provider === "all" ? (c.byProvider[prov]?.projects || []) : (c.projects || []);
+        for (const p of plist) {
+          const q = by.get(p.cwd) || { cwd: p.cwd, n: 0, recency: 0, running: 0, attention: 0, db: true, hasApp: false };
+          q.n += p.threads; q.recency = Math.max(q.recency, p.recency);
+          if (p.origin !== "cli") q.hasApp = true;
+          by.set(p.cwd, q);
+        }
       }
     }
   }
   for (const t of threads) {
-    if(excluded.has(t.sid))continue;
+    const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
+    if (excluded.has(t.sid + ":" + prov) || excluded.has(t.sid)) continue;
     const k = t.cwd || "";
+    if (!k) continue;
     let p = by.get(k);
-    if (!p) { p = { cwd: k, n: 0, recency: 0, running: 0, attention: 0 }; by.set(k, p); }
+    if (!p) { p = { cwd: k, n: 0, recency: 0, running: 0, attention: 0, hasApp: false }; by.set(k, p); }
     if (!p.db) p.n++;
-    p.recency = Math.max(p.recency, t.recency);
+    p.recency = Math.max(p.recency, t.recency || 0);
+    if (t.origin !== "cli") p.hasApp = true;
     if (t.running) p.running++;
     if (t.attention) p.attention++;
   }
-  return [...by.values()].sort((a, b) => b.recency - a.recency);
+  return [...by.values()].map((p) => ({ ...p, origin: p.hasApp ? "app" : "cli" })).sort((a, b) => (b.recency || 0) - (a.recency || 0));
+}
+
+function projectCardHTML(p) {
+  if (p.native) return nativeGroupRow(p.native);
+  return `<button class="row proj" data-cwd="${esc(p.cwd)}">${I.folder}<div class="main"><div class="t">${esc(base(p.cwd) || "Home")}</div><div class="s">${p.attention ? '<span class="badge need"><span class="dot"></span>Needs You</span>' : p.running ? `<span class="badge run"><span class="dot"></span>${p.running} Running</span>` : ""}<span>${p.n} ${p.n === 1 ? "Chat" : "Chats"}</span></div></div><div class="when">${ago(p.recency)}</div></button>`;
 }
 
 function renderHome() {
@@ -886,36 +1050,113 @@ function renderHome() {
   }
   const q = S.query;
   if (q) {
-    const hits = threads.filter((t) => `${cleanThreadText(t.displayTitle)} ${cleanThreadText(t.title)} ${cleanThreadText(t.preview)} ${t.cwd} ${t.lastMsg || ""}`.toLowerCase().includes(q)).sort((a, b) => b.recency - a.recency).slice(0, 80);
-    list.innerHTML = hits.length ? `<div class="sec">Results<span class="n">${hits.length}</span></div><div class="group">${hits.map((t) => threadRow(t)).join("")}</div>` : `<div class="empty"><b>No Matches</b>Nothing in titles, projects or last replies matches.</div>`;
+    const byKey = new Map();
+    for (const t of threads) {
+      if (threadMatchesQuery(t, q)) {
+        const k = t.sid + ":" + (t.provider || S.provider) + ":" + t.id;
+        byKey.set(k, { t, titleHit: true });
+      }
+    }
+    for (const t of S.searchRemote) {
+      const k = t.sid + ":" + (t.provider || S.provider) + ":" + t.id;
+      const titleHit = threadMatchesQuery(t, q);
+      if (!byKey.has(k)) byKey.set(k, { t, titleHit });
+    }
+    const hits = [...byKey.values()].sort((a, b) => (Number(b.titleHit) - Number(a.titleHit)) || ((b.t.recency || 0) - (a.t.recency || 0))).slice(0, 80);
+    if (hits.length) {
+      list.innerHTML = `<div class="sec">Results<span class="n">${hits.length}</span>${S.searchPending ? '<span class="n">Searching...</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit })).join("")}</div>`;
+    } else if (S.searchPending) {
+      list.innerHTML = `<div class="group-loading">${loadingHTML("Searching Sessions")}</div>`;
+    } else {
+      list.innerHTML = `<div class="empty"><b>No Matches</b>Nothing in titles, projects or messages matches.</div>`;
+    }
     return;
   }
   const attention = threads.filter((t) => t.attention);
-  const running = threads.filter((t) => t.running && !t.attention).sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
+  const running = threads.filter((t) => t.running && !t.attention && t.origin !== "cli").sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
+  const cliRunning = threads.filter((t) => t.running && !t.attention && t.origin === "cli").sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
   const pinned = threads.filter((t) => t.pinned);
-  const recent = threads.filter((t) => !t.running && !t.attention).sort((a, b) => b.recency - a.recency);
-  const nativeGroups=window.nativeGroupsFor?.() || [];
-  const nativeProjects=nativeGroups.filter(group=>group.kind==='project');
-  const nativeManual=nativeGroups.filter(group=>group.kind!=='project');
-  const projects = projectsOf(threads,true,new Set(nativeProjects.map(group=>group.server)));
-  const projectCards=[...nativeProjects.map(native=>({native})),...projects];
-  const shownProjects = S.showAllProjects ? projectCards : projectCards.slice(0, 6);
+  const recent = threads.filter((t) => !t.running && !t.attention && t.origin !== "cli").sort((a, b) => (b.recency || 0) - (a.recency || 0));
+  const cliThreads = threads.filter((t) => !t.attention && t.origin === "cli").sort((a, b) => (Number(!!b.running) - Number(!!a.running)) || ((b.recency || 0) - (a.recency || 0)));
+
+  const nativeGroups = window.nativeGroupsFor?.() || [];
+  // Enrich native groups with live thread count, recency, and running/attention stats.
+  const groupStats = new Map();
+  for (const t of threads) {
+    const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
+    for (const gid of t.groupIds || []) {
+      const k = t.sid + ":" + prov + ":" + gid;
+      let st = groupStats.get(k);
+      if (!st) { st = { count: 0, recency: 0, running: 0, attention: 0, hasApp: false }; groupStats.set(k, st); }
+      st.count++;
+      st.recency = Math.max(st.recency, t.recency || 0);
+      if (t.running) st.running++;
+      if (t.attention) st.attention++;
+      if (t.origin !== "cli") st.hasApp = true;
+    }
+  }
+  const enrichedNative = nativeGroups.map((g) => {
+    const prov = g.provider || (S.provider === "all" ? "codex" : S.provider);
+    const st = groupStats.get(g.server + ":" + prov + ":" + g.id);
+    const origin = g.origin || (st ? (st.hasApp ? "app" : "cli") : "app");
+    return {
+      ...g,
+      provider: prov,
+      origin,
+      count: st ? st.count : 0,
+      recency: st ? st.recency : 0,
+      running: st ? st.running : 0,
+      attention: st ? st.attention : 0,
+    };
+  });
+  const nativeProjects = enrichedNative.filter((group) => group.kind === "project");
+  const nativeManual = enrichedNative.filter((group) => group.kind !== "project");
+  const excludedForProjects = new Set(nativeProjects.map((group) => group.server + ":" + group.provider));
+  const projects = projectsOf(threads, true, excludedForProjects);
+  const allProjectCards = [
+    ...nativeProjects.map((native) => ({ native, recency: native.recency || 0, origin: native.origin || "app", order: native.order || 0, name: native.name || "" })),
+    ...projects.map((p) => ({ ...p, recency: p.recency || 0, origin: p.origin || "app", order: 1e9, name: base(p.cwd) || "" })),
+  ].sort((a, b) => (b.recency - a.recency) || (a.order - b.order) || a.name.localeCompare(b.name));
+
+  const userProjectCards = allProjectCards.filter((p) => p.origin !== "cli");
+  const cliProjectCards = allProjectCards.filter((p) => p.origin === "cli");
+  const shownProjects = S.showAllProjects ? userProjectCards : userProjectCards.slice(0, 6);
+  const shownCliProjects = S.showAllCliProjects ? cliProjectCards : cliProjectCards.slice(0, 6);
+
   let h = "";
-  if (attention.length) h += `<div class="sec">Needs You<span class="n">${attention.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(attention,threads) : attention.map(t=>threadRow(t)).join("")}</div>`;
-  if (running.length) h += `<div class="sec">Running<span class="n">${running.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(running,threads) : running.map(t=>threadRow(t)).join("")}</div>`;
-  if(nativeManual.length)h+=`<div class="sec">Groups</div><div class="group">${nativeManual.map(group=>nativeGroupRow(group)).join('')}</div>`;
-  if(projectCards.length) {
-    h+=`<div class="sec">Projects<span class="n">${projectCards.length}</span></div><div class="group">`+
-      shownProjects.map(p=>p.native ? nativeGroupRow(p.native) : `<button class="row proj" data-cwd="${esc(p.cwd)}">${I.folder}<div class="main"><div class="t">${esc(base(p.cwd)||'Home')}</div><div class="s">${p.attention ? '<span class="badge need"><span class="dot"></span>Needs You</span>' : p.running ? `<span class="badge run"><span class="dot"></span>${p.running} Running</span>` : ''}<span>${p.n} ${p.n===1?'Chat':'Chats'}</span></div></div><div class="when">${ago(p.recency)}</div></button>`).join('')+
-      (projectCards.length>6 ? `<button class="show-more" data-x="projects">${S.showAllProjects ? 'Show Fewer' : `Show All ${projectCards.length} Projects`}</button>` : '')+'</div>';
+  if (attention.length) h += `<div class="sec">Needs You<span class="n">${attention.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(attention, threads) : attention.map((t) => threadRow(t)).join("")}</div>`;
+  if (running.length) h += `<div class="sec">Running<span class="n">${running.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(running, threads) : running.map((t) => threadRow(t)).join("")}</div>`;
+  if (nativeManual.length) h += `<div class="sec">Groups</div><div class="group">${nativeManual.map((group) => nativeGroupRow(group)).join("")}</div>`;
+  if (userProjectCards.length) {
+    h += `<div class="sec">Projects<span class="n">${userProjectCards.length}</span></div><div class="group">` +
+      shownProjects.map(projectCardHTML).join("") +
+      (userProjectCards.length > 6 ? `<button class="show-more" data-x="projects">${S.showAllProjects ? "Show Fewer" : `Show All ${userProjectCards.length} Projects`}</button>` : "") + "</div>";
   }
   if (pinned.length) {
     h += `<button class="sec ${S.pinnedClosed ? "closed" : ""}" data-x="pinned">Pinned<span class="n">${pinned.length}</span>${I.down}</button>`;
     if (!S.pinnedClosed) h += `<div class="group">${pinned.map((t) => threadRow(t)).join("")}</div>`;
   }
   if (recent.length) {
-    h += `<div class="sec">Recent<span class="n">${recent.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(recent.slice(0,S.recentLimit),threads) : recent.slice(0,S.recentLimit).map(t=>threadRow(t)).join("")}` +
+    h += `<div class="sec">Recent<span class="n">${recent.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(recent.slice(0, S.recentLimit), threads) : recent.slice(0, S.recentLimit).map((t) => threadRow(t)).join("")}` +
       (recent.length > S.recentLimit ? `<button class="show-more" data-x="recent">Show More</button>` : "") + "</div>";
+  }
+  if (cliThreads.length || cliProjectCards.length) {
+    const cliSummaryParts = [];
+    if (cliThreads.length) cliSummaryParts.push(`${cliThreads.length} ${cliThreads.length === 1 ? "Chat" : "Chats"}`);
+    if (cliProjectCards.length) cliSummaryParts.push(`${cliProjectCards.length} ${cliProjectCards.length === 1 ? "Project" : "Projects"}`);
+    const cliRunBadge = cliRunning.length ? `<span class="badge run"><span class="dot"></span>${cliRunning.length} Running</span>` : "";
+    h += `<button type="button" class="sec ${S.cliOpen ? "" : "closed"}" data-x="cli">CLI And Automated<span class="n">${cliSummaryParts.join(", ")}</span>${cliRunBadge}${I.down}</button>`;
+    if (S.cliOpen) {
+      if (cliProjectCards.length) {
+        h += `<div class="sub-sec">CLI Projects<span class="n">${cliProjectCards.length}</span></div><div class="group">` +
+          shownCliProjects.map(projectCardHTML).join("") +
+          (cliProjectCards.length > 6 ? `<button class="show-more" data-x="cli-projects">${S.showAllCliProjects ? "Show Fewer" : `Show All ${cliProjectCards.length} Projects`}</button>` : "") + "</div>";
+      }
+      if (cliThreads.length) {
+        h += `<div class="sub-sec">CLI Chats<span class="n">${cliThreads.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(cliThreads.slice(0, S.cliRecentLimit), threads) : cliThreads.slice(0, S.cliRecentLimit).map((t) => threadRow(t)).join("")}` +
+          (cliThreads.length > S.cliRecentLimit ? `<button class="show-more" data-x="cli-recent">Show More</button>` : "") + "</div>";
+      }
+    }
   }
   if (!threads.length) {
     const c = [...conns.values()].find((c) => S.machine === "all" || c.s.id === S.machine);
@@ -929,15 +1170,19 @@ $("home-list").addEventListener("click", (e) => {
     try { Native?.scanPairingQr?.(); } catch {}
     return;
   }
-  const native=e.target.closest('[data-native-group]');
-  if(native){if(typeof pushNavSnapshot==="function")pushNavSnapshot();openNativeGroup(native.dataset.server,native.dataset.nativeGroup,true);return;}
+  if (window.handleTreeInteraction?.(e, renderHome)) return;
+  const native = e.target.closest("[data-native-group]");
+  if (native) { if (typeof pushNavSnapshot === "function") pushNavSnapshot(); openNativeGroup(native.dataset.server, native.dataset.nativeGroup, true, native.dataset.groupProvider); return; }
   const r = e.target.closest("[data-id]");
-  if (r) { openThread(r.dataset.sid, r.dataset.id, true); return; }
+  if (r) { openThread(r.dataset.sid, r.dataset.id, true, r.dataset.provider); return; }
   const p = e.target.closest("[data-cwd]");
   if (p) { openProject(p.dataset.cwd, true); return; }
   const x = e.target.closest("[data-x]");
   if (!x) return;
   if (x.dataset.x === "projects") S.showAllProjects = !S.showAllProjects;
+  if (x.dataset.x === "cli-projects") S.showAllCliProjects = !S.showAllCliProjects;
+  if (x.dataset.x === "cli") S.cliOpen = !S.cliOpen;
+  if (x.dataset.x === "cli-recent") S.cliRecentLimit += 40;
   if (x.dataset.x === "pinned") { S.pinnedClosed = !S.pinnedClosed; store.set("pinnedClosed", S.pinnedClosed); }
   if (x.dataset.x === "recent") S.recentLimit += 60;
   renderHome();
@@ -949,10 +1194,20 @@ setInterval(() => { if (S.view !== "thread" && document.visibilityState === "vis
 function openProject(cwd, push) {
   if (push && typeof pushNavSnapshot === "function") pushNavSnapshot();
   S.group=null;
+  S.projectCliOpen = false;
   if (push) history.pushState({ view: "project", cwd, provider:S.provider }, "");
   S.cwd = cwd;
   $("p-search").value = "";
-  for (const [id, c] of conns) if (S.machine === "all" || S.machine === id) c.send({ op: "project", cwd });
+  for (const [id, c] of conns) {
+    if (S.machine !== "all" && S.machine !== id) continue;
+    if (S.provider === "all") {
+      for (const p of PROVIDERS) {
+        if (p === "codex" ? c.capabilities?.codex !== false : !!c.capabilities?.[p]) c.send({ op: "project", cwd, provider: p });
+      }
+    } else {
+      c.send({ op: "project", cwd });
+    }
+  }
   show("project");
   renderProject();
   $("project-list").scrollTop = 0;
@@ -960,26 +1215,53 @@ function openProject(cwd, push) {
 function renderProject() {
   if(S.group && window.renderNativeProject){renderNativeProject();return;}
   // Full list from the database when it has arrived, with live state from the recent list.
-  const byId = new Map(allThreads().filter((t) => t.cwd === S.cwd).map((t) => [t.sid + t.id, t]));
+  const byId = new Map(allThreads().filter((t) => t.cwd === S.cwd).map((t) => [t.sid + ":" + (t.provider || S.provider) + ":" + t.id, t]));
   for (const [id, c] of conns) {
     if (S.machine !== "all" && S.machine !== id) continue;
-    for (const t of c.byCwd[S.cwd] || []) if (!t.subagent && !byId.has(id + t.id)) { t.sid = id; byId.set(id + t.id, t); }
+    for (const t of c.byCwd[S.cwd] || []) {
+      const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
+      const k = id + ":" + prov + ":" + t.id;
+      if (!t.subagent && !byId.has(k)) byId.set(k, { ...t, sid: id, provider: prov });
+    }
   }
-  const threads = [...byId.values()].sort((a, b) => b.recency - a.recency);
+  const threads = [...byId.values()].sort((a, b) => (b.recency || 0) - (a.recency || 0));
   const sids = [...new Set(threads.map((t) => t.sid))];
   $("p-title").textContent = base(S.cwd) || "Home";
   $("p-sub").innerHTML = sids.map((s) => { const c = conns.get(s); return `<span><span class="dot ${computerDotClass(c)}"></span> ${esc(serverName(s))}</span>`; }).join("") + `<span class="mono">${esc(S.cwd)}</span>`;
   const q = $("p-search").value.toLowerCase().trim();
-  const rows = q ? threads.filter((t) => `${cleanThreadText(t.displayTitle)} ${cleanThreadText(t.title)} ${cleanThreadText(t.preview)} ${t.lastMsg || ""}`.toLowerCase().includes(q)) : threads;
-  $("project-list").innerHTML = rows.length ? `<div class="sec">Chats<span class="n">${rows.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(rows,threads,{project:false}) : rows.map(t=>threadRow(t,{project:false})).join("")}</div>`
-    : `<div class="empty"><b>No Chats Here</b>Start one with New Chat.</div>`;
+  const rows = q ? threads.filter((t) => threadMatchesQuery(t, q)) : threads;
+  if (!rows.length) {
+    $("project-list").innerHTML = `<div class="empty"><b>No Chats Here</b>Start one with New Chat.</div>`;
+    return;
+  }
+  const userRows = rows.filter((t) => t.origin !== "cli");
+  const cliRows = rows.filter((t) => t.origin === "cli");
+  let html = "";
+  if (!q && userRows.length && cliRows.length) {
+    html += `<div class="sec">Chats<span class="n">${userRows.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(userRows, threads, { project: false }) : userRows.map((t) => threadRow(t, { project: false })).join("")}</div>`;
+    const cliRun = cliRows.filter((t) => t.running).length;
+    const runBadge = cliRun ? `<span class="badge run"><span class="dot"></span>${cliRun} Running</span>` : "";
+    html += `<button type="button" class="sec ${S.projectCliOpen ? "" : "closed"}" data-x="proj-cli">CLI And Automated<span class="n">${cliRows.length}</span>${runBadge}${I.down}</button>`;
+    if (S.projectCliOpen) html += `<div class="group">${window.sessionTreeRows ? sessionTreeRows(cliRows, threads, { project: false }) : cliRows.map((t) => threadRow(t, { project: false })).join("")}</div>`;
+  } else {
+    html += `<div class="sec">Chats<span class="n">${rows.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(rows, threads, { project: false }) : rows.map((t) => threadRow(t, { project: false })).join("")}</div>`;
+  }
+  $("project-list").innerHTML = html;
 }
 $("p-search").addEventListener("input", renderProject);
 $("project-list").addEventListener("click", (e) => {
+  if (window.handleTreeInteraction?.(e, renderProject)) return;
+  const x = e.target.closest("[data-x]");
+  if (x && x.dataset.x === "proj-cli") { S.projectCliOpen = !S.projectCliOpen; renderProject(); return; }
   const r = e.target.closest("[data-id]");
-  if (r) openThread(r.dataset.sid, r.dataset.id, true);
+  if (r) openThread(r.dataset.sid, r.dataset.id, true, r.dataset.provider);
 });
 $("p-new").onclick = () => {
+  if (S.provider === "all") {
+    const sidHint = S.group ? S.group.server : allThreads().find((x) => x.cwd === S.cwd)?.sid;
+    openSheet("providers", { forNew: true, cwd: S.cwd, sid: sidHint });
+    return;
+  }
   if(S.group){openSheet('new',{cwd:S.cwd,sid:S.group.server});return;}
   const t = allThreads().find((x) => x.cwd === S.cwd);
   openSheet("new", { cwd: S.cwd, sid: t ? t.sid : undefined });
@@ -987,9 +1269,31 @@ $("p-new").onclick = () => {
 
 // ----------------------------------------------------------------- thread --
 
-function openThread(sidv, id, push) {
+function activateConcreteProvider(provider) {
+  if (!PROVIDERS.includes(provider)) return;
+  S.provider = provider;
+  $("provider-switch").innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
+  $("ask").querySelector("span").textContent = "Ask " + providerShortName(provider);
+  for (const c of conns.values()) {
+    const cache = c.byProvider[provider] || {};
+    c.threads = cache.threads || store.get("threads:" + c.s.id + ":" + provider, []);
+    c.groups = cache.groups || store.get("groups:" + c.s.id + ":" + provider, []);
+    c.projects = cache.projects || null;
+    c.models = cache.models || null;
+    c.home = cache.home || "";
+    if (!c.models) c.send({ op: "models", provider });
+  }
+}
+
+function openThread(sidv, id, push, threadProvider) {
   if (!conns.has(sidv)) { toast("That Computer Is No Longer Paired"); return; }
   if (push && typeof pushNavSnapshot === "function") pushNavSnapshot();
+  if (S.provider === "all") {
+    const resolved = PROVIDERS.includes(threadProvider) ? threadProvider : (findThread(sidv, id)?.provider || "codex");
+    activateConcreteProvider(resolved);
+  } else if (threadProvider && PROVIDERS.includes(threadProvider) && threadProvider !== S.provider) {
+    activateConcreteProvider(threadProvider);
+  }
   if (push) history.pushState({ view: "thread", sid: sidv, id, provider:S.provider }, "");
   if (S.view === "thread" && (S.sid !== sidv || S.id !== id)) leaveThread();
   if (S.id !== id) { S.open = new Set(); S.minCards = new Set(); S.attach = []; renderAttachments(); }
@@ -1229,6 +1533,7 @@ function flushTurns() {
     }
   }
   if (cardsChanged) { renderCards(); renderStatus(); }
+  if (typeof renderChangesChip === "function") renderChangesChip();
   if (place) restoreReadingPlace(feed, place);
   else if (S.stick) feed.scrollTop = feed.scrollHeight;
 }
@@ -1429,6 +1734,7 @@ function transcriptClick(e) {
   if (d) { const root = d.closest(".agent-feed"); requestDiff(d.dataset.diff, root ? {server:root.dataset.server,id:root.dataset.thread,cwd:root.dataset.cwd} : null); }
 }
 feed.addEventListener("click", transcriptClick);
+if ($("changes-chip")) $("changes-chip").onclick = () => { if (S.id) requestDiff($("changes-chip").dataset.diff || "", null); };
 
 const firstLine = (s) => String(s || "").split("\n")[0];
 const stepFilePath = (f) => (/^[A-Z?]\s+/.test(String(f || "")) ? String(f).slice(2) : String(f || ""));
@@ -1530,12 +1836,79 @@ function turnHTML(t, animate = false) {
   if (!running && t.durationMs) foot.push(`<span>Worked For ${dur(t.durationMs)}</span>`);
   if (t.status === "interrupted") foot.push('<span class="err">Stopped</span>');
   if (t.status === "failed" || t.error) foot.push(`<span class="err">${esc(t.error || "Failed")}</span>`);
-  if (t.hasDiff) foot.push(`<button class="link-btn" data-diff="${esc(t.originalKey || t.key)}">View Changes</button>`);
+  if (t.hasDiff) foot.push(diffPillHTML(t.originalKey || t.key, turnDiffStats(t)));
   if (foot.length) out += `<div class="foot">${foot.join("")}</div>`;
   return out;
 }
 
 function outputLines(text) { return text.split("\n").map(line => `<span class="output-line">${esc(line) || " "}</span>`).join(""); }
+
+function turnDiffStats(t) {
+  const files = new Set();
+  let add = 0, del = 0;
+  for (const it of t?.items || []) {
+    if (it.k !== "file") continue;
+    for (const f of String(it.title || "").split("\n")) {
+      const p = stepFilePath(f);
+      if (p) files.add(p);
+    }
+    for (const l of String(it.body || "").split("\n")) {
+      if (l.startsWith("+") && !l.startsWith("+++")) add++;
+      else if (l.startsWith("-") && !l.startsWith("---")) del++;
+    }
+  }
+  return { files: files.size, add, del, hasAny: !!t?.hasDiff || files.size > 0 };
+}
+function sessionDiffStats(turns) {
+  const files = new Set();
+  let add = 0, del = 0, latestKey = "", hasAny = false;
+  for (const t of turns || []) {
+    let turnHadFile = false;
+    for (const it of t.items || []) {
+      if (it.k !== "file") continue;
+      turnHadFile = true;
+      for (const f of String(it.title || "").split("\n")) {
+        const p = stepFilePath(f);
+        if (p) files.add(p);
+      }
+      for (const l of String(it.body || "").split("\n")) {
+        if (l.startsWith("+") && !l.startsWith("+++")) add++;
+        else if (l.startsWith("-") && !l.startsWith("---")) del++;
+      }
+    }
+    if (t.hasDiff || turnHadFile) {
+      hasAny = true;
+      latestKey = t.originalKey || t.key;
+    }
+  }
+  return { files: files.size, add, del, latestKey, hasAny };
+}
+function renderChangesChip() {
+  const chip = $("changes-chip");
+  if (!chip) return;
+  const st = sessionDiffStats(S.turns);
+  if (!st.hasAny) {
+    chip.classList.add("hidden");
+    chip.dataset.diff = "";
+    return;
+  }
+  chip.dataset.diff = st.latestKey || "";
+  if (st.files > 0) {
+    const counts = (st.add || st.del) ? `<span class="diff-add">+${st.add}</span><span class="diff-del">-${st.del}</span>` : "";
+    chip.innerHTML = `${I.diff}<span>${st.files} ${st.files === 1 ? "File" : "Files"}</span>${counts}`;
+  } else {
+    chip.innerHTML = `${I.diff}<span>Changes</span>`;
+  }
+  chip.classList.remove("hidden");
+}
+
+function diffPillHTML(key, st) {
+  if (st.files > 0) {
+    const counts = (st.add || st.del) ? `<span class="diff-add">+${st.add}</span><span class="diff-del">-${st.del}</span>` : "";
+    return `<button type="button" class="diff-pill" data-diff="${esc(key)}">${I.diff}<span>${st.files} ${st.files === 1 ? "File" : "Files"}</span>${counts}</button>`;
+  }
+  return `<button type="button" class="diff-pill" data-diff="${esc(key)}">${I.diff}<span>Changes</span></button>`;
+}
 
 function diffLines(text) {
   return text.split("\n").map((l) => {
@@ -2348,6 +2721,7 @@ function renderComposer() {
   const effortVal = hasDefaultEffort ? (m.effort || "") : m.effort;
   const lvl = Math.max(0, efforts.indexOf(effortVal));
   $("effort-btn").innerHTML = gauge(efforts.length > 1 ? lvl / (efforts.length - 1) : 1);
+  if (typeof renderChangesChip === "function") renderChangesChip();
   $("effort-btn").setAttribute("aria-label", "Intelligence: " + (m.effort ? effortName(m.effort) : hasDefaultEffort ? "Default" : "Unknown"));
   if (!mm && conn() && !conn().models?.models?.length && !conn().models?.error) conn().send({ op: "models" });
 }
@@ -3247,18 +3621,28 @@ const SHEETS = {
   };
  },
  providers(sh) {
+  const opts = arguments[1] || {};
+  const forNew = !!opts?.forNew;
   const draw = () => {
     const list = availableProviders();
-    sh.innerHTML = '<div class="grip"></div><h2>Choose Agent</h2>' +
-      list.map((provider) => mi(provider, providerLogoSVG(provider), providerName(provider), providerSupported(provider) ? "" : "Unavailable On Connected Computers", S.provider === provider ? I.check : "")).join("");
+    const allRow = forNew ? "" : mi("all", providerLogoSVG("all"), "All Agents", "Show All Agents Across Computers", S.provider === "all" ? I.check : "");
+    sh.innerHTML = `<div class="grip"></div><h2>${forNew ? "Start Chat With" : "Choose Agent"}</h2>` +
+      allRow +
+      list.map((provider) => mi(provider, providerLogoSVG(provider), providerName(provider), providerSupported(provider) ? "" : "Unavailable On Connected Computers", !forNew && S.provider === provider ? I.check : "")).join("");
   };
   S.redraw = draw;
   draw();
   sh.onclick = (event) => {
     const button = event.target.closest("[data-act]");
     if (!button) return;
+    const chosen = button.dataset.act;
     closeSheet(true);
-    selectProvider(button.dataset.act, false);
+    if (forNew) {
+      activateConcreteProvider(chosen);
+      openSheet("new", { cwd: opts.cwd, sid: opts.sid });
+      return;
+    }
+    selectProvider(chosen, false);
     history.replaceState({ view: "home", provider: S.provider }, "");
   };
  },

@@ -29,11 +29,12 @@ type OrganizationSnapshot struct {
 }
 
 type OrganizationGroup struct {
-	ID    string   `json:"id"`
-	Name  string   `json:"name"`
-	Kind  string   `json:"kind"`
-	Order int      `json:"order"`
-	Roots []string `json:"roots,omitempty"`
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Kind   string   `json:"kind"`
+	Order  int      `json:"order"`
+	Roots  []string `json:"roots,omitempty"`
+	Origin string   `json:"origin,omitempty"`
 }
 
 type SessionPlacement struct {

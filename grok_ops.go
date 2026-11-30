@@ -74,6 +74,11 @@ func (m *GrokManager) handle(c *Client, raw []byte) {
 			ack(err, map[string]any{"threads": threads})
 		}()
 
+	case "search":
+		go func() {
+			ack(nil, map[string]any{"threads": m.search(str(v, "query"), 60)})
+		}()
+
 	case "models":
 		go m.handleModels(c)
 

@@ -9,9 +9,17 @@ import (
 )
 
 // antigravityRecordIsSubagent reports whether a summary record represents a
-// delegated subagent rather than a top-level user conversation.
+// delegated subagent or workflow child rather than a top-level user conversation.
 func antigravityRecordIsSubagent(rec antigravityRecord) bool {
-	return rec.ParentConversationID != "" || rec.NestingDepth > 0
+	return rec.ParentConversationID != "" || rec.NestingDepth > 0 || rec.AgentName != ""
+}
+
+// antigravityRecordIsCLI reports whether a conversation originated from the
+// Antigravity CLI (including automated -p runs) rather than Antigravity Desktop.
+func antigravityRecordIsCLI(rec antigravityRecord) bool {
+	return strings.EqualFold(rec.Source, "CORTEX_TRAJECTORY_SOURCE_CLI") ||
+		rec.AppDataDir == antigravityAppDirCLI ||
+		rec.ProjectID == "default-cli-project"
 }
 
 // antigravityGroupSubagents groups all subagent rows by their parent
@@ -52,7 +60,25 @@ func antigravityAgentState(rec antigravityRecord, running bool) string {
 	}
 }
 
+func antigravityGenericAgentName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "self", "worker", "subagent":
+		return true
+	default:
+		return false
+	}
+}
+
 func antigravityRecordTitle(rec antigravityRecord, fallback string) string {
+	if antigravityGenericAgentName(rec.AgentName) {
+		return antigravityFirstNonEmpty(
+			rec.Title,
+			rec.AnnotationTitle,
+			clipPlain(rec.Preview, 120),
+			rec.AgentName,
+			fallback,
+		)
+	}
 	return antigravityFirstNonEmpty(
 		rec.Title,
 		rec.AnnotationTitle,
@@ -80,7 +106,12 @@ func antigravityListAgents(records []antigravityRecord, parentID string, liveChe
 		if liveCheck != nil && liveCheck(rec.ID) {
 			running = true
 		}
-		agentName := antigravityFirstNonEmpty(rec.AgentName, rec.Title, rec.AnnotationTitle, "Subagent")
+		var agentName string
+		if antigravityGenericAgentName(rec.AgentName) {
+			agentName = antigravityFirstNonEmpty(rec.Title, rec.AnnotationTitle, clipPlain(rec.Preview, 120), rec.AgentName, "Subagent")
+		} else {
+			agentName = antigravityFirstNonEmpty(rec.AgentName, rec.Title, rec.AnnotationTitle, clipPlain(rec.Preview, 120), "Subagent")
+		}
 		title := antigravityRecordTitle(rec, "Subagent")
 		state := antigravityAgentState(rec, running)
 		source := rec.Source

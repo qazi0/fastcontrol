@@ -178,6 +178,17 @@ func grokRecordIsSubagent(rec grokRecord) bool {
 		strings.TrimSpace(rec.ParentSessionID) != ""
 }
 
+func grokGroupSubagents(records []grokRecord) map[string][]grokRecord {
+	grouped := map[string][]grokRecord{}
+	for _, rec := range records {
+		if !grokRecordIsSubagent(rec) || rec.ParentSessionID == "" || rec.ParentSessionID == rec.ID {
+			continue
+		}
+		grouped[rec.ParentSessionID] = append(grouped[rec.ParentSessionID], rec)
+	}
+	return grouped
+}
+
 func grokRecordTitle(rec grokRecord, fallback string) string {
 	return grokStorageFirstNonEmpty(
 		rec.Title,

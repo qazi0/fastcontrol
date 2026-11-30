@@ -12,15 +12,16 @@ import (
 )
 
 type claudeTranscript struct {
-	Meta     Meta
-	Turns    []Turn
-	First    string
-	ParentID string
-	More     bool
-	Diffs    map[string]string
-	cur      int
-	tools    map[string][2]int
-	agent    bool
+	Meta       Meta
+	Turns      []Turn
+	First      string
+	ParentID   string
+	Entrypoint string
+	More       bool
+	Diffs      map[string]string
+	cur        int
+	tools      map[string][2]int
+	agent      bool
 }
 
 func newClaudeTranscript() *claudeTranscript {
@@ -96,6 +97,9 @@ func (v *claudeTranscript) apply(r map[string]any) {
 	}
 	if parent := str(mapValue(r["forkedFrom"]), "sessionId"); parent != "" && parent != str(r, "sessionId") {
 		v.ParentID = parent
+	}
+	if ep := str(r, "entrypoint"); ep != "" && v.Entrypoint == "" {
+		v.Entrypoint = ep
 	}
 	if cwd := str(r, "cwd"); cwd != "" {
 		v.Meta.Cwd = cwd
