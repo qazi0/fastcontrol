@@ -931,3 +931,32 @@ func TestClaudeRefreshBroadcastThrottling(t *testing.T) {
 		t.Fatalf("archived session still present in broadcast")
 	}
 }
+
+func TestClaudeRecencyUsesLastMessageNotFileMtime(t *testing.T) {
+	dir := t.TempDir()
+	projectsDir := filepath.Join(dir, "projects")
+	id := uuid()
+	msgTime := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	fileTime := time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC)
+	writeClaudeSessionJSONL(t, projectsDir, "proj", id, []map[string]any{
+		{"type": "user", "uuid": "u1", "sessionId": id, "cwd": "/tmp/proj", "timestamp": msgTime.Format(time.RFC3339Nano), "message": map[string]any{"content": "Hello"}},
+		{"type": "assistant", "uuid": "a1", "sessionId": id, "timestamp": msgTime.Add(2 * time.Minute).Format(time.RFC3339Nano), "message": map[string]any{"id": "m1", "model": "claude-haiku-5-5", "content": []any{map[string]any{"type": "text", "text": "Hi"}}}},
+	}, fileTime)
+
+	h := NewHub(NewIPCClient(""), "")
+	h.organization = nil
+	m := newClaudeManager(h)
+	m.root = projectsDir
+	m.sessionsDir = filepath.Join(dir, "sessions")
+	m.preferencesPath = filepath.Join(dir, "prefs.json")
+	m.bin = ""
+	m.refresh()
+
+	m.mu.Lock()
+	entry := m.entries[id]
+	m.mu.Unlock()
+	want := msgTime.UnixMilli()
+	if entry.Info.Recency != want {
+		t.Fatalf("recency = %d, want last turn %d (file mtime would be %d)", entry.Info.Recency, want, fileTime.UnixMilli())
+	}
+}

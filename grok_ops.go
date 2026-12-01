@@ -1220,6 +1220,9 @@ func (m *GrokManager) ensureRun(ctx context.Context, id string) (*grokRun, error
 	run.mu.Lock()
 	run.loading = true
 	run.externalRunning = rec.Running
+	if rec.Recency > 0 {
+		run.recency = rec.Recency
+	}
 	if run.title == "" {
 		run.title = grokRecordTitle(rec, "")
 	}

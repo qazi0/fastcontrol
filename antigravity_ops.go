@@ -1265,6 +1265,9 @@ func (m *AntigravityManager) ensureRun(ctx context.Context, id string) (*antigra
 	run.mu.Lock()
 	run.loading = true
 	run.externalRunning = rec.Running
+	if rec.Recency > 0 {
+		run.recency = rec.Recency
+	}
 	if run.title == "" {
 		run.title = antigravityFirstNonEmpty(rec.Title, rec.AnnotationTitle, clipPlain(rec.Preview, 120))
 	}

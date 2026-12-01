@@ -43,6 +43,20 @@ func claudeTime(s string) int64 {
 	}
 	return t.UnixMilli()
 }
+
+func claudeRecencyMs(v *claudeTranscript, modTime time.Time) int64 {
+	if v != nil {
+		for i := len(v.Turns) - 1; i >= 0; i-- {
+			if v.Turns[i].StartedAt > 0 {
+				return v.Turns[i].StartedAt
+			}
+		}
+	}
+	if !modTime.IsZero() {
+		return modTime.UnixMilli()
+	}
+	return 0
+}
 func claudeText(v any) string {
 	if s, ok := v.(string); ok {
 		return s
