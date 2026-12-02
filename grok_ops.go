@@ -121,10 +121,12 @@ func (m *GrokManager) handle(c *Client, raw []byte) {
 		go m.handleNew(v, ack)
 
 	case "send":
-		go m.handleSend(id, str(v, "text"), stringArray(v["images"]), ack)
+		takeover, _ := v["takeover"].(bool)
+		go m.handleSend(id, str(v, "text"), stringArray(v["images"]), takeover, ack)
 
 	case "compact":
-		go m.handleCompact(id, ack)
+		takeover, _ := v["takeover"].(bool)
+		go m.handleCompact(id, takeover, ack)
 
 	case "stop":
 		go m.handleStop(id, ack)
@@ -1193,6 +1195,9 @@ func (m *GrokManager) ensureRun(ctx context.Context, id string) (*grokRun, error
 	if !exists {
 		return nil, errors.New("Grok Session Not Found")
 	}
+	if _, held := m.externalHolder(id); held {
+		return nil, errors.New("This Session Is Open In A Terminal On The Computer. Use Take Over First")
+	}
 	if err := m.requireACP(); err != nil {
 		return nil, err
 	}
@@ -1468,13 +1473,58 @@ func applyGrokModeNotifications(client *grokACPClient, sid, prevMode, nextMode s
 	)
 }
 
-func (m *GrokManager) handleSend(id, text string, images []string, ack func(error, map[string]any)) {
+// externalHolder reports the live terminal process that has session id open.
+// The Grok TUI keeps its agent in-process, so fastcontrol cannot send into it.
+func (m *GrokManager) externalHolder(id string) (grokActiveSession, bool) {
+	active, ok := grokReadActiveSessions(m.grokRoot())[id]
+	return active, ok
+}
+
+// releaseExternal stops the terminal session holding id so fastcontrol can
+// continue the same conversation without two agents editing the same files.
+func (m *GrokManager) releaseExternal(ctx context.Context, id string) error {
+	active, ok := m.externalHolder(id)
+	if !ok {
+		return nil
+	}
+	stop := m.stopExternalFn
+	if stop == nil {
+		stop = signalExternalPID
+	}
+	if err := stop(active.PID); err != nil {
+		return errors.New("Could Not Close The Terminal Session")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, held := m.externalHolder(id); !held {
+			m.refresh()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("The Terminal Session Is Still Closing. Try Again")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (m *GrokManager) handleSend(id, text string, images []string, takeover bool, ack func(error, map[string]any)) {
 	blocks, err := buildGrokPromptBlocks(text, images)
 	if err != nil {
 		ack(err, nil)
 		return
 	}
 	ctx, cancel := context.WithTimeout(m.baseContext(), defaultGrokCallTimeout)
+	if takeover {
+		if err = m.releaseExternal(ctx, id); err != nil {
+			cancel()
+			ack(err, nil)
+			return
+		}
+	}
 	run, err := m.ensureRun(ctx, id)
 	cancel()
 	if err != nil {
@@ -1485,9 +1535,15 @@ func (m *GrokManager) handleSend(id, text string, images []string, ack func(erro
 	ack(err, map[string]any{"queued": queued})
 }
 
-func (m *GrokManager) handleCompact(id string, ack func(error, map[string]any)) {
+func (m *GrokManager) handleCompact(id string, takeover bool, ack func(error, map[string]any)) {
 	ctx, cancel := context.WithTimeout(m.baseContext(), defaultGrokCallTimeout)
 	defer cancel()
+	if takeover {
+		if err := m.releaseExternal(ctx, id); err != nil {
+			ack(err, nil)
+			return
+		}
+	}
 	run, err := m.ensureRun(ctx, id)
 	if err != nil {
 		ack(err, nil)
@@ -1525,7 +1581,10 @@ func (m *GrokManager) handleStop(id string, ack func(error, map[string]any)) {
 
 func (m *GrokManager) handleWake(c *Client, id string, ack func(error, map[string]any)) {
 	ctx, cancel := context.WithTimeout(m.baseContext(), defaultGrokCallTimeout)
-	_, err := m.ensureRun(ctx, id)
+	err := m.releaseExternal(ctx, id)
+	if err == nil {
+		_, err = m.ensureRun(ctx, id)
+	}
 	cancel()
 	if err == nil {
 		err = m.emitCurrentOpen(c, id, false)

@@ -185,7 +185,8 @@ test("Claude external mode hides Managed On Computer banner and handles idle vs 
   // Confirming the sheet sends with takeover: true.
   const sh = makeElement("div", "sheet");
   ctx.TAKEOVER_SHEET.takeover(sh, openedSheet.opts);
-  assert.match(sh.innerHTML, /Take Over Active Run\?/);
+  assert.match(sh.innerHTML, /Continue Here\?/);
+  assert.match(sh.innerHTML, /closes that terminal session/);
   assert.match(sh.innerHTML, /m5p/);
   await openedSheet.opts.onConfirm();
   assert.equal(calls.length, 1);
