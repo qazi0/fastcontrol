@@ -3167,6 +3167,15 @@ func (r *antigravityRun) drainDispatch(client *acpClient) {
 	}
 }
 
+func antigravityStatusUpdateKind(kind string) bool {
+	switch kind {
+	case "usage_update", "available_commands_update", "session_info_update", "current_mode_update", "config_option_update", "config_options_update":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *antigravityRun) onUpdate(u acpSessionUpdate) {
 	if u.Kind == antigravityDrainBarrierKind {
 		r.mu.Lock()
@@ -3192,7 +3201,7 @@ func (r *antigravityRun) onUpdate(u acpSessionUpdate) {
 		return
 	}
 	r.lastActivity = now
-	if !r.loading {
+	if !r.loading && !antigravityStatusUpdateKind(u.Kind) {
 		r.recency = nowMs
 	}
 

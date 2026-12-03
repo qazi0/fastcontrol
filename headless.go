@@ -544,9 +544,8 @@ func (a *HeadlessCodex) listThreads() ([]ThreadInfo, error) {
 		if id == "" {
 			continue
 		}
-		updated, _ := num(t, "updatedAt")
 		title := firstNonEmpty(str(t, "name"), str(t, "preview"), "New Chat")
-		info := ThreadInfo{ID: id, Title: clipPlain(title, 100), Preview: clipPlain(str(t, "preview"), 160), Cwd: str(t, "cwd"), Rollout: str(t, "path"), Source: "codex", Recency: updated * 1000, Model: str(t, "model"), Effort: str(t, "reasoningEffort")}
+		info := ThreadInfo{ID: id, Title: clipPlain(title, 100), Preview: clipPlain(str(t, "preview"), 160), Cwd: str(t, "cwd"), Rollout: str(t, "path"), Source: "codex", Recency: headlessThreadRecencyMs(t), Model: str(t, "model"), Effort: str(t, "reasoningEffort")}
 		status, _ := t["status"].(map[string]any)
 		info.Running = str(status, "type") == "active"
 		list = append(list, info)
@@ -557,11 +556,32 @@ func (a *HeadlessCodex) listThreads() ([]ThreadInfo, error) {
 		if seen[id] {
 			continue
 		}
-		list = append(list, ThreadInfo{ID: id, Title: firstNonEmpty(str(thread, "name"), str(thread, "preview"), "New Chat"), Cwd: str(thread, "cwd"), Rollout: str(thread, "path"), Source: "codex", Recency: time.Now().UnixMilli()})
+		list = append(list, ThreadInfo{ID: id, Title: firstNonEmpty(str(thread, "name"), str(thread, "preview"), "New Chat"), Cwd: str(thread, "cwd"), Rollout: str(thread, "path"), Source: "codex", Recency: headlessThreadRecencyMs(thread)})
 	}
 	a.mu.Unlock()
 	return list, nil
 }
+
+// headlessThreadRecencyMs is the last-turn time in milliseconds.
+// Codex recencyAt advances only when a turn starts. updatedAt moves on any
+// persisted mutation, including token accounting, so it is only a fallback.
+func headlessThreadRecencyMs(t map[string]any) int64 {
+	if v, ok := num(t, "recencyAt"); ok && v > 0 {
+		return unixSecondsOrMillis(v)
+	}
+	if v, ok := num(t, "updatedAt"); ok && v > 0 {
+		return unixSecondsOrMillis(v)
+	}
+	return 0
+}
+
+func unixSecondsOrMillis(v int64) int64 {
+	if v >= 1_000_000_000_000 {
+		return v
+	}
+	return v * 1000
+}
+
 func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 	var m struct {
 		Op, ID, Text, Cwd, Model, Effort, ApprovalPolicy, Sandbox, Reviewer, ReqID, Method, Decision, Nonce string

@@ -120,3 +120,21 @@ func TestHeadlessStopRetriesCodexStartupRace(t *testing.T) {
 		t.Fatalf("interrupt attempts: %d", attempts)
 	}
 }
+
+func TestHeadlessThreadRecencyPrefersRecencyAt(t *testing.T) {
+	got := headlessThreadRecencyMs(map[string]any{"updatedAt": float64(1_700_000_000), "recencyAt": float64(1_600_000_000)})
+	if got != 1_600_000_000_000 {
+		t.Fatalf("recencyAt seconds: got %d, want 1600000000000", got)
+	}
+	got = headlessThreadRecencyMs(map[string]any{"updatedAt": float64(1_700_000_000)})
+	if got != 1_700_000_000_000 {
+		t.Fatalf("updatedAt fallback: got %d, want 1700000000000", got)
+	}
+	got = headlessThreadRecencyMs(map[string]any{"recencyAt": float64(1_600_000_000_000)})
+	if got != 1_600_000_000_000 {
+		t.Fatalf("recencyAt millis: got %d, want 1600000000000", got)
+	}
+	if got := headlessThreadRecencyMs(map[string]any{"name": "New Chat"}); got != 0 {
+		t.Fatalf("missing timestamps: got %d, want 0", got)
+	}
+}

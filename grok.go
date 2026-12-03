@@ -3059,6 +3059,15 @@ func grokSessionNotificationRaw(n grokSessionNotification) json.RawMessage {
 	return mustJSON(payload)
 }
 
+func grokStatusUpdateKind(kind string) bool {
+	switch kind {
+	case "usage_update", "available_commands_update", "session_info_update", "current_mode_update", "config_option_update", "config_options_update", "model_changed":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *grokRun) onUpdate(u grokSessionUpdate) {
 	now := r.manager.nowTime()
 	nowMs := now.UnixMilli()
@@ -3077,7 +3086,7 @@ func (r *grokRun) onUpdate(u grokSessionUpdate) {
 		return
 	}
 	r.lastActivity = now
-	if !r.loading {
+	if !r.loading && !grokStatusUpdateKind(u.Kind) {
 		r.recency = nowMs
 	}
 	if r.transcript == nil {
@@ -3197,7 +3206,7 @@ func (r *grokRun) onExtUpdate(u grokExtSessionUpdate) {
 		return
 	}
 	r.lastActivity = now
-	if !r.loading {
+	if !r.loading && !grokStatusUpdateKind(u.Kind) {
 		r.recency = nowMs
 	}
 	if r.transcript == nil {
@@ -3242,7 +3251,7 @@ func (r *grokRun) onSessionNotification(n grokSessionNotification) {
 		return
 	}
 	r.lastActivity = now
-	if !r.loading {
+	if !r.loading && !grokStatusUpdateKind(n.Kind) {
 		r.recency = nowMs
 	}
 	if r.transcript == nil {

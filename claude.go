@@ -558,7 +558,7 @@ func (m *ClaudeManager) refresh() {
 		if err != nil {
 			continue
 		}
-		info := ThreadInfo{ID: id, Provider: "claude", Title: clipPlain(v.Meta.Title, 120), Preview: clipPlain(v.First, 160), Cwd: v.Meta.Cwd, Model: v.Meta.Model, Effort: v.Meta.Effort, Recency: st.ModTime().UnixMilli(), Branch: v.Meta.Branch, Source: "claude", Origin: claudeThreadOrigin(v.Entrypoint, v.Meta.Cwd, path), SubagentCount: claudeSubagentCount(path, id)}
+		info := ThreadInfo{ID: id, Provider: "claude", Title: clipPlain(v.Meta.Title, 120), Preview: clipPlain(v.First, 160), Cwd: v.Meta.Cwd, Model: v.Meta.Model, Effort: v.Meta.Effort, Recency: claudeRecencyMs(v, st.ModTime()), Branch: v.Meta.Branch, Source: "claude", Origin: claudeThreadOrigin(v.Entrypoint, v.Meta.Cwd, path), SubagentCount: claudeSubagentCount(path, id)}
 		if v.ParentID != "" {
 			info.ParentID, info.Relation = v.ParentID, "fork"
 		}
