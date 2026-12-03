@@ -1118,10 +1118,11 @@ function renderHome() {
     ...projects.map((p) => ({ ...p, recency: p.recency || 0, origin: p.origin || "app", order: 1e9, name: base(p.cwd) || "" })),
   ].sort((a, b) => (b.recency - a.recency) || (a.order - b.order) || a.name.localeCompare(b.name));
 
+  const HOME_PROJECTS_LIMIT = 3;
   const userProjectCards = allProjectCards.filter((p) => p.origin !== "cli");
   const cliProjectCards = allProjectCards.filter((p) => p.origin === "cli");
-  const shownProjects = S.showAllProjects ? userProjectCards : userProjectCards.slice(0, 6);
-  const shownCliProjects = S.showAllCliProjects ? cliProjectCards : cliProjectCards.slice(0, 6);
+  const shownProjects = S.showAllProjects ? userProjectCards : userProjectCards.slice(0, HOME_PROJECTS_LIMIT);
+  const shownCliProjects = S.showAllCliProjects ? cliProjectCards : cliProjectCards.slice(0, HOME_PROJECTS_LIMIT);
 
   let h = "";
   if (attention.length) h += `<div class="sec">Needs You<span class="n">${attention.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(attention, threads) : attention.map((t) => threadRow(t)).join("")}</div>`;
@@ -1130,7 +1131,7 @@ function renderHome() {
   if (userProjectCards.length) {
     h += `<div class="sec">Projects<span class="n">${userProjectCards.length}</span></div><div class="group">` +
       shownProjects.map(projectCardHTML).join("") +
-      (userProjectCards.length > 6 ? `<button class="show-more" data-x="projects">${S.showAllProjects ? "Show Fewer" : `Show All ${userProjectCards.length} Projects`}</button>` : "") + "</div>";
+      (userProjectCards.length > HOME_PROJECTS_LIMIT ? `<button class="show-more" data-x="projects">${S.showAllProjects ? "Show Fewer" : `Show All ${userProjectCards.length} Projects`}</button>` : "") + "</div>";
   }
   if (pinned.length) {
     h += `<button class="sec ${S.pinnedClosed ? "closed" : ""}" data-x="pinned">Pinned<span class="n">${pinned.length}</span>${I.down}</button>`;
@@ -1150,7 +1151,7 @@ function renderHome() {
       if (cliProjectCards.length) {
         h += `<div class="sub-sec">CLI Projects<span class="n">${cliProjectCards.length}</span></div><div class="group">` +
           shownCliProjects.map(projectCardHTML).join("") +
-          (cliProjectCards.length > 6 ? `<button class="show-more" data-x="cli-projects">${S.showAllCliProjects ? "Show Fewer" : `Show All ${cliProjectCards.length} Projects`}</button>` : "") + "</div>";
+          (cliProjectCards.length > HOME_PROJECTS_LIMIT ? `<button class="show-more" data-x="cli-projects">${S.showAllCliProjects ? "Show Fewer" : `Show All ${cliProjectCards.length} Projects`}</button>` : "") + "</div>";
       }
       if (cliThreads.length) {
         h += `<div class="sub-sec">CLI Chats<span class="n">${cliThreads.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(cliThreads.slice(0, S.cliRecentLimit), threads) : cliThreads.slice(0, S.cliRecentLimit).map((t) => threadRow(t)).join("")}` +
