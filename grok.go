@@ -241,6 +241,7 @@ type GrokManager struct {
 	modelsCacheTTL           time.Duration
 	pollInterval             time.Duration
 	workPollInterval         time.Duration
+	stopExternalFn           func(pid int) error
 
 	mu               sync.Mutex
 	records          map[string]grokRecord

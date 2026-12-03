@@ -972,6 +972,12 @@ func TestGrokManagerOpenWarmColdExternalAndGenerationSwitching(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var stoppedPIDs []int
+	h.mgr.stopExternalFn = func(pid int) error {
+		stoppedPIDs = append(stoppedPIDs, pid)
+		return os.WriteFile(filepath.Join(h.grokHome, "active_sessions.json"), []byte("[]"), 0o600)
+	}
+
 	coldGate := make(chan struct{})
 	var resumeCount atomic.Int32
 	var loadCount atomic.Int32
@@ -1063,7 +1069,16 @@ func TestGrokManagerOpenWarmColdExternalAndGenerationSwitching(t *testing.T) {
 		t.Fatalf("open on external TUI session must not fight TUI, resumes=%d", extResumeCount.Load())
 	}
 
-	// Explicit wake ("Take Over") attaches live and transitions to Mode == "live".
+	// A plain send must not resume next to the terminal that still owns the session.
+	h.send(h.client, map[string]any{"op": "send", "id": "sess-ext", "text": "hi", "nonce": "send-ext"})
+	if ack := waitAck(t, h.client, "send-ext"); ack["ok"] != false || !strings.Contains(str(ack, "msg"), "Take Over") {
+		t.Fatalf("send without takeover escaped terminal guard: %+v", ack)
+	}
+	if extResumeCount.Load() != 0 || len(stoppedPIDs) != 0 {
+		t.Fatalf("refused send touched the terminal: resumes=%d stops=%v", extResumeCount.Load(), stoppedPIDs)
+	}
+
+	// Explicit wake ("Take Over") closes the terminal session, then attaches live.
 	h.send(h.client, map[string]any{"op": "wake", "id": "sess-ext", "nonce": "wake-ext"})
 	takeOverFrame := waitFrame(t, h.client, 3*time.Second, func(m map[string]any) bool {
 		return str(m, "t") == "open" && str(m, "id") == "sess-ext"
@@ -1074,6 +1089,9 @@ func TestGrokManagerOpenWarmColdExternalAndGenerationSwitching(t *testing.T) {
 	waitAck(t, h.client, "wake-ext")
 	if extResumeCount.Load() != 1 {
 		t.Fatalf("expected 1 resume on wake takeover, got %d", extResumeCount.Load())
+	}
+	if len(stoppedPIDs) != 1 || stoppedPIDs[0] != os.Getpid() {
+		t.Fatalf("wake takeover must stop the terminal process once, stops=%v", stoppedPIDs)
 	}
 
 	// 3. Cold open (>openFastWait): frame 1 is tail+connecting, then upgrades to live via LoadSession fallback.

@@ -3767,10 +3767,10 @@ const SHEETS = {
 
   takeover(sh, opts = {}) {
     const computer = opts.computer || "Your Computer";
-    sh.innerHTML = `<div class="grip"></div><h2>Take Over Active Run?</h2>` +
-      `<div class="app-update-body"><p>This chat is currently running in a terminal on ${esc(computer)}.</p>` +
-      `<p class="hint">Continuing here will stop that terminal run and resume the chat in fastcontrol.</p></div>` +
-      `<div class="sheet-actions"><button type="button" class="btn" data-takeover-cancel>Cancel</button><span class="grow"></span><button type="button" class="btn primary" data-takeover-confirm>Continue Here</button></div>`;
+    sh.innerHTML = `<div class="grip"></div><h2>Continue Here?</h2>` +
+      `<div class="app-update-body"><p>This chat is open in a terminal on ${esc(computer)}, and a terminal can't receive messages from fastcontrol.</p>` +
+      `<p class="hint">Continuing here closes that terminal session and resumes the same chat in fastcontrol, so only one copy edits your files. Any turn still running there is stopped.</p></div>` +
+      `<div class="sheet-actions"><button type="button" class="btn" data-takeover-cancel>Cancel</button><span class="grow"></span><button type="button" class="btn primary" data-takeover-confirm>Close Terminal And Continue</button></div>`;
     sh.onclick = (e) => {
       if (e.target.closest("[data-takeover-cancel]")) { closeSheet(); return; }
       if (e.target.closest("[data-takeover-confirm]")) {

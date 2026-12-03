@@ -164,6 +164,6 @@ keyPassword=YOUR_PASSWORD
 
 Keep the signing key, tokens and recordings out of Git. A pairing token grants control of the sessions available through its relay.
 
-On Mac and Windows, the Codex adapter uses the desktop app's local IPC protocol, which can change with app updates. Linux uses the CLI app-server protocol. Claude Code uses native transcripts and the installed CLI. External Claude sessions open for viewing; Take Over stops the existing process before resuming it through fastcontrol. Archive preserves the native transcript.
+On Mac and Windows, the Codex adapter uses the desktop app's local IPC protocol, which can change with app updates. Linux uses the CLI app-server protocol. Claude Code uses native transcripts and the installed CLI. External Claude and Grok sessions open for viewing. Neither CLI accepts prompts from another process while it runs in a terminal, so sending from fastcontrol closes only that session's terminal process and resumes the same chat there. Codex uses live delivery when the desktop app owns the thread. Archive preserves the native transcript.
 
 [Release downloads](https://github.com/qazi0/fastcontrol/releases) include the relay, speech runtime and Android APK. Dependency licences are in `licenses/`. Ubuntu fonts, whisper.cpp, Whisper and the provider marks retain their respective licences and trademarks.
