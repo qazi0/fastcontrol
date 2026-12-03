@@ -11,6 +11,7 @@ const orgSource = fs.readFileSync(path.join(root, "web/organization.js"), "utf8"
 const agentsSource = fs.readFileSync(path.join(root, "web/agents.js"), "utf8");
 
 test("Home separates user vs collapsed CLI And Automated, supports All Agents, descending projects, and collapsible subsessions", () => {
+  assert.match(appSource, /const HOME_PROJECTS_LIMIT = 3;/);
   assert.match(appSource, /if \(provider === "all"\) return "All Agents";/);
   assert.match(appSource, /CLI And Automated/);
   assert.match(appSource, /op:\s*"search"/);
