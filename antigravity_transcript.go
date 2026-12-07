@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -31,7 +32,11 @@ const (
 	antigravityFullTranscriptMaxScan = 32 << 20
 	antigravityAnnotationMaxBytes    = 64 << 10
 	antigravityStaleRunningGrace     = 2 * time.Minute
+	antigravityStaleProbeMaxAge      = 24 * time.Hour
 	antigravityConvStepStatusRunning = 2
+	antigravityTranscriptCacheMax    = 64
+	antigravityPathCacheMax          = 50000
+	antigravityAnnotationCacheMax    = 50000
 )
 
 // antigravityNow and antigravityOwners allow deterministic tests without
@@ -182,6 +187,62 @@ func antigravityLoadRecords(ctx context.Context, liveCheck func(string) bool) ([
 	return antigravityListRecords(ctx, antigravityGeminiDir(""), liveCheck)
 }
 
+type antigravityFileStamp struct {
+	exists  bool
+	size    int64
+	modNano int64
+}
+
+func statAntigravityFile(path string) antigravityFileStamp {
+	if path == "" {
+		return antigravityFileStamp{}
+	}
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return antigravityFileStamp{}
+	}
+	return antigravityFileStamp{
+		exists:  true,
+		size:    st.Size(),
+		modNano: st.ModTime().UnixNano(),
+	}
+}
+
+type antigravityDBPairStamp struct {
+	db  antigravityFileStamp
+	wal antigravityFileStamp
+}
+
+type antigravityDBListCacheKey struct {
+	desktop antigravityDBPairStamp
+	cli     antigravityDBPairStamp
+}
+
+type antigravityDBListCacheEntry struct {
+	key     antigravityDBListCacheKey
+	records []antigravityRecord
+}
+
+var (
+	antigravityListCacheMu sync.Mutex
+	antigravityListCache   = map[string]*antigravityDBListCacheEntry{}
+)
+
+func antigravityCurrentDBListStamp(geminiDir string) antigravityDBListCacheKey {
+	desktopDB := antigravityDBPath(geminiDir, antigravityAppDirDesktop)
+	cliDB := antigravityDBPath(geminiDir, antigravityAppDirCLI)
+	return antigravityDBListCacheKey{
+		desktop: antigravityDBPairStamp{
+			db:  statAntigravityFile(desktopDB),
+			wal: statAntigravityFile(desktopDB + "-wal"),
+		},
+		cli: antigravityDBPairStamp{
+			db:  statAntigravityFile(cliDB),
+			wal: statAntigravityFile(cliDB + "-wal"),
+		},
+	}
+}
+
 // antigravityListRecords reads conversation_summaries.db from both
 // <geminiDir>/antigravity and <geminiDir>/antigravity-cli (when present),
 // deduplicates by conversation_id, resolves brain/transcript/annotation paths,
@@ -192,6 +253,55 @@ func antigravityListRecords(ctx context.Context, geminiDir string, liveCheck fun
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	stampKey := antigravityCurrentDBListStamp(geminiDir)
+
+	antigravityListCacheMu.Lock()
+	cached := antigravityListCache[geminiDir]
+	var cachedRecords []antigravityRecord
+	cacheHit := cached != nil && cached.key == stampKey
+	if cacheHit {
+		cachedRecords = append([]antigravityRecord(nil), cached.records...)
+	}
+	antigravityListCacheMu.Unlock()
+
+	if cacheHit {
+		// DB and WAL files are unchanged; skip SQLite reads, path resolution,
+		// and full stale-guard scans. Re-verify only currently-known running
+		// records and liveCheck overrides.
+		runningIdx := make([]int, 0, 4)
+		runningSubset := make([]antigravityRecord, 0, 4)
+		for i := range cachedRecords {
+			if liveCheck != nil && liveCheck(cachedRecords[i].ID) {
+				cachedRecords[i].Running = true
+				continue
+			}
+			if cachedRecords[i].Running {
+				runningIdx = append(runningIdx, i)
+				runningSubset = append(runningSubset, cachedRecords[i])
+			}
+		}
+		if len(runningSubset) > 0 {
+			antigravityApplyStaleGuard(runningSubset, liveCheck, antigravityNow(), antigravityOwners)
+			flipped := false
+			for j, idx := range runningIdx {
+				if cachedRecords[idx].Running != runningSubset[j].Running {
+					cachedRecords[idx].Running = runningSubset[j].Running
+					flipped = true
+				}
+			}
+			if flipped {
+				antigravityListCacheMu.Lock()
+				if cur := antigravityListCache[geminiDir]; cur != nil && cur.key == stampKey && len(cur.records) == len(cachedRecords) {
+					for j, idx := range runningIdx {
+						cur.records[idx].Running = runningSubset[j].Running
+					}
+				}
+				antigravityListCacheMu.Unlock()
+			}
+		}
+		return cachedRecords, nil
 	}
 
 	byID := make(map[string]antigravityRecord, 32)
@@ -248,6 +358,20 @@ func antigravityListRecords(ctx context.Context, geminiDir string, liveCheck fun
 	if len(records) == 0 && firstErr != nil {
 		return nil, firstErr
 	}
+
+	if firstErr == nil {
+		snapshot := append([]antigravityRecord(nil), records...)
+		antigravityListCacheMu.Lock()
+		if len(antigravityListCache) > 16 {
+			antigravityListCache = map[string]*antigravityDBListCacheEntry{}
+		}
+		antigravityListCache[geminiDir] = &antigravityDBListCacheEntry{
+			key:     stampKey,
+			records: snapshot,
+		}
+		antigravityListCacheMu.Unlock()
+	}
+
 	return records, nil
 }
 
@@ -662,10 +786,63 @@ func antigravityConvDBPath(geminiDir, appDataDir, convID string) string {
 	return filepath.Join(geminiDir, appDataDir, "conversations", convID+".db")
 }
 
+type antigravityPathCacheKey struct {
+	geminiDir   string
+	id          string
+	appDataDir  string
+	sourceDBDir string
+	recency     int64
+}
+
+type antigravityPathCacheEntry struct {
+	brainDir        string
+	transcriptPath  string
+	convDBPath      string
+	appDataDir      string
+	annPath         string
+	annotationTitle string
+}
+
+var (
+	antigravityPathCacheMu sync.Mutex
+	antigravityPathCache   = map[antigravityPathCacheKey]antigravityPathCacheEntry{}
+)
+
 func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 	if rec == nil || !antigravityValidConversationID(rec.ID) {
 		return
 	}
+
+	var cacheKey antigravityPathCacheKey
+	canCache := rec.Recency > 0
+	if canCache {
+		cacheKey = antigravityPathCacheKey{
+			geminiDir:   geminiDir,
+			id:          rec.ID,
+			appDataDir:  rec.AppDataDir,
+			sourceDBDir: rec.SourceDBDir,
+			recency:     rec.Recency,
+		}
+		antigravityPathCacheMu.Lock()
+		entry, ok := antigravityPathCache[cacheKey]
+		antigravityPathCacheMu.Unlock()
+		if ok {
+			rec.BrainDir = entry.brainDir
+			rec.TranscriptPath = entry.transcriptPath
+			rec.ConvDBPath = entry.convDBPath
+			rec.AppDataDir = entry.appDataDir
+			title := entry.annotationTitle
+			if entry.annPath != "" {
+				title = readAntigravityAnnotationTitle(entry.annPath)
+			}
+			rec.AnnotationTitle = title
+			if rec.Title == "" && title != "" {
+				rec.Title = title
+			}
+			return
+		}
+	}
+
 	candidates := make([]string, 0, 3)
 	addDir := func(d string) {
 		if !antigravityValidAppDataDir(d) {
@@ -741,15 +918,33 @@ func antigravityResolveRecordPaths(geminiDir string, rec *antigravityRecord) {
 		}
 	}
 
+	resolvedAnnPath := ""
 	for _, dir := range candidates {
 		annPath := antigravityAnnotationPath(geminiDir, dir, rec.ID)
 		if title := readAntigravityAnnotationTitle(annPath); title != "" {
+			resolvedAnnPath = annPath
 			rec.AnnotationTitle = title
 			if rec.Title == "" {
 				rec.Title = title
 			}
 			break
 		}
+	}
+
+	if canCache {
+		antigravityPathCacheMu.Lock()
+		if len(antigravityPathCache) >= antigravityPathCacheMax {
+			antigravityPathCache = map[antigravityPathCacheKey]antigravityPathCacheEntry{}
+		}
+		antigravityPathCache[cacheKey] = antigravityPathCacheEntry{
+			brainDir:        rec.BrainDir,
+			transcriptPath:  rec.TranscriptPath,
+			convDBPath:      rec.ConvDBPath,
+			appDataDir:      rec.AppDataDir,
+			annPath:         resolvedAnnPath,
+			annotationTitle: rec.AnnotationTitle,
+		}
+		antigravityPathCacheMu.Unlock()
 	}
 }
 
@@ -782,6 +977,33 @@ func antigravityConvDBHasRunningStep(convDBPath string) bool {
 	return found
 }
 
+func antigravityOwnerAliveStrict(owners *rolloutOwnerCache, path string, info os.FileInfo) (alive bool, known bool) {
+	if owners == nil || path == "" || info == nil {
+		return false, false
+	}
+	owners.mu.Lock()
+	entry := owners.entries[path]
+	owners.mu.Unlock()
+	if !sameRolloutFile(entry.file, info) || !entry.known {
+		return false, false
+	}
+	return entry.alive, true
+}
+
+func antigravityConvDBRecentlyModified(convDBPath string, now time.Time, window time.Duration) bool {
+	if convDBPath == "" {
+		return false
+	}
+	for _, p := range []string{convDBPath, convDBPath + "-wal"} {
+		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
+			if now.Sub(st.ModTime()) <= window {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // antigravityApplyStaleGuard sets Running on each record while preventing
 // abandoned CASCADE_RUN_STATUS_RUNNING or not_fully_idle rows from remaining
 // stuck running when their transcript is untouched and has no live owner.
@@ -810,6 +1032,11 @@ func antigravityApplyStaleGuard(records []antigravityRecord, liveCheck func(stri
 		dbRunning := antigravityRecordIsDBRunning(*rec)
 		blankCandidate := !dbRunning && antigravityRecordIsBlankStatusCandidate(*rec)
 		if !dbRunning && !blankCandidate {
+			rec.Running = false
+			continue
+		}
+		// Never probe ancient (>24h) rows; prevents fail-open cascades on historical conversations.
+		if rec.Recency <= 0 || now.Sub(time.UnixMilli(rec.Recency)) > antigravityStaleProbeMaxAge {
 			rec.Running = false
 			continue
 		}
@@ -872,12 +1099,22 @@ func antigravityApplyStaleGuard(records []antigravityRecord, liveCheck func(stri
 	owners.refresh(staleFiles)
 	for _, p := range probes {
 		rec := &records[p.idx]
-		transcriptAlive := p.transcriptPath != "" && owners.running(p.transcriptPath, staleFiles[p.transcriptPath])
-		convAlive := p.convDBPath != "" && owners.running(p.convDBPath, staleFiles[p.convDBPath])
 		if p.blankCandidate {
+			// For blank-status candidates, do NOT fail-open when lsof is unknown/timed out
+			// unless conversations/<id>.db or -wal was modified within the last 2 minutes.
+			convAlive, convKnown := antigravityOwnerAliveStrict(owners, p.convDBPath, staleFiles[p.convDBPath])
+			if !convKnown && p.convDBPath != "" {
+				convAlive = antigravityConvDBRecentlyModified(p.convDBPath, now, antigravityStaleRunningGrace)
+			}
+			transcriptAlive, transcriptKnown := antigravityOwnerAliveStrict(owners, p.transcriptPath, staleFiles[p.transcriptPath])
+			if !transcriptKnown {
+				transcriptAlive = false
+			}
 			rec.Running = (convAlive && antigravityConvDBHasRunningStep(p.convDBPath)) ||
 				(transcriptAlive && p.convDBPath == "")
 		} else {
+			transcriptAlive := p.transcriptPath != "" && owners.running(p.transcriptPath, staleFiles[p.transcriptPath])
+			convAlive := p.convDBPath != "" && owners.running(p.convDBPath, staleFiles[p.convDBPath])
 			rec.Running = transcriptAlive || convAlive
 		}
 	}
@@ -1163,6 +1400,46 @@ func readAntigravityTranscriptForRecord(geminiDir string, rec antigravityRecord,
 	return view, nil
 }
 
+type antigravityTranscriptCacheKey struct {
+	path      string
+	size      int64
+	modNano   int64
+	fullPath  string
+	fullSize  int64
+	fullMod   int64
+	annPath   string
+	annSize   int64
+	annMod    int64
+	limit     int
+	tailBytes int64
+	brainDir  string
+	cwd       string
+	title     string
+}
+
+var (
+	antigravityTranscriptCacheMu    sync.Mutex
+	antigravityTranscriptCache      = map[antigravityTranscriptCacheKey]*antigravityTranscript{}
+	antigravityTranscriptCacheOrder []antigravityTranscriptCacheKey
+)
+
+func cloneAntigravityTranscript(src *antigravityTranscript) *antigravityTranscript {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Turns != nil {
+		cp.Turns = append([]Turn(nil), src.Turns...)
+	}
+	if src.Diffs != nil {
+		cp.Diffs = make(map[string]string, len(src.Diffs))
+		for k, v := range src.Diffs {
+			cp.Diffs[k] = v
+		}
+	}
+	return &cp
+}
+
 func readAntigravityTranscriptWithOptions(path string, opts antigravityTranscriptOptions) (*antigravityTranscript, error) {
 	limit := opts.Limit
 	if limit <= 0 {
@@ -1180,12 +1457,51 @@ func readAntigravityTranscriptWithOptions(path string, opts antigravityTranscrip
 		}
 	}
 
+	fullPath := opts.FullPath
+	if fullPath == "" {
+		fullPath = filepath.Join(filepath.Dir(path), "transcript_full.jsonl")
+	}
+
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("Antigravity Transcript Is Not A Regular File")
+	}
+	fullStamp := statAntigravityFile(fullPath)
+	annStamp := statAntigravityFile(opts.AnnotationPath)
+
+	cacheKey := antigravityTranscriptCacheKey{
+		path:      path,
+		size:      st.Size(),
+		modNano:   st.ModTime().UnixNano(),
+		fullPath:  fullPath,
+		fullSize:  fullStamp.size,
+		fullMod:   fullStamp.modNano,
+		annPath:   opts.AnnotationPath,
+		annSize:   annStamp.size,
+		annMod:    annStamp.modNano,
+		limit:     limit,
+		tailBytes: tailBytes,
+		brainDir:  opts.BrainDir,
+		cwd:       opts.Cwd,
+		title:     opts.Title,
+	}
+
+	antigravityTranscriptCacheMu.Lock()
+	if cached, ok := antigravityTranscriptCache[cacheKey]; ok {
+		antigravityTranscriptCacheMu.Unlock()
+		return cloneAntigravityTranscript(cached), nil
+	}
+	antigravityTranscriptCacheMu.Unlock()
+
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	st, err := f.Stat()
+	st, err = f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -1256,10 +1572,6 @@ func readAntigravityTranscriptWithOptions(path string, opts antigravityTranscrip
 		v.More = true
 	}
 
-	fullPath := opts.FullPath
-	if fullPath == "" {
-		fullPath = filepath.Join(filepath.Dir(path), "transcript_full.jsonl")
-	}
 	antigravityExpandTruncatedEntries(rawEntries, fullPath, opts.BrainDir, start == 0)
 
 	for _, entry := range rawEntries {
@@ -1287,6 +1599,19 @@ func readAntigravityTranscriptWithOptions(path string, opts antigravityTranscrip
 	if v.Meta.Title == "" {
 		v.Meta.Title = v.First
 	}
+	cacheKey.size = st.Size()
+	cacheKey.modNano = st.ModTime().UnixNano()
+	antigravityTranscriptCacheMu.Lock()
+	if _, exists := antigravityTranscriptCache[cacheKey]; !exists {
+		if len(antigravityTranscriptCacheOrder) >= antigravityTranscriptCacheMax {
+			evict := antigravityTranscriptCacheOrder[0]
+			antigravityTranscriptCacheOrder = antigravityTranscriptCacheOrder[1:]
+			delete(antigravityTranscriptCache, evict)
+		}
+		antigravityTranscriptCacheOrder = append(antigravityTranscriptCacheOrder, cacheKey)
+	}
+	antigravityTranscriptCache[cacheKey] = cloneAntigravityTranscript(v)
+	antigravityTranscriptCacheMu.Unlock()
 	return v, nil
 }
 
@@ -1922,6 +2247,17 @@ func antigravityFirstNonEmpty(values ...string) string {
 
 // ---- annotation (.pbtxt) title reader ----
 
+type antigravityAnnotationCacheEntry struct {
+	size    int64
+	modNano int64
+	title   string
+}
+
+var (
+	antigravityAnnotationCacheMu sync.Mutex
+	antigravityAnnotationCache   = map[string]antigravityAnnotationCacheEntry{}
+)
+
 func readAntigravityAnnotationTitle(path string) string {
 	if path == "" {
 		return ""
@@ -1930,11 +2266,33 @@ func readAntigravityAnnotationTitle(path string) string {
 	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > antigravityAnnotationMaxBytes {
 		return ""
 	}
+	size := st.Size()
+	modNano := st.ModTime().UnixNano()
+
+	antigravityAnnotationCacheMu.Lock()
+	if cached, ok := antigravityAnnotationCache[path]; ok && cached.size == size && cached.modNano == modNano {
+		antigravityAnnotationCacheMu.Unlock()
+		return cached.title
+	}
+	antigravityAnnotationCacheMu.Unlock()
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
-	return parseAntigravityPbtxtTitle(data)
+	title := parseAntigravityPbtxtTitle(data)
+
+	antigravityAnnotationCacheMu.Lock()
+	if len(antigravityAnnotationCache) >= antigravityAnnotationCacheMax {
+		antigravityAnnotationCache = map[string]antigravityAnnotationCacheEntry{}
+	}
+	antigravityAnnotationCache[path] = antigravityAnnotationCacheEntry{
+		size:    size,
+		modNano: modNano,
+		title:   title,
+	}
+	antigravityAnnotationCacheMu.Unlock()
+	return title
 }
 
 // parseAntigravityPbtxtTitle extracts a top-level `title: "..."` string value
