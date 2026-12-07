@@ -166,12 +166,14 @@ func listProjectThreads(db, cwd string) ([]ThreadInfo, error) {
 }
 
 func listThreads(db string) ([]ThreadInfo, error) {
-	appThreads, err := queryThreads(db, threadCols+` and `+codexAppThreadWhere+` order by is_pinned desc, recency_at_ms desc limit 400`)
+	appThreads, err := queryThreadsRaw(db, threadCols+` and `+codexAppThreadWhere+` order by is_pinned desc, recency_at_ms desc limit 400`)
 	if err != nil {
 		return nil, err
 	}
-	cliThreads, err := queryThreads(db, threadCols+` and `+codexCLIThreadWhere+` order by is_pinned desc, recency_at_ms desc limit 150`)
+	cliThreads, err := queryThreadsRaw(db, threadCols+` and `+codexCLIThreadWhere+` order by is_pinned desc, recency_at_ms desc limit 150`)
 	if err != nil {
+		confirmThreadActivity(appThreads)
+		attachCodexSubagentCounts(db, appThreads)
 		return appThreads, nil
 	}
 	seen := make(map[string]bool, len(appThreads)+len(cliThreads))
@@ -197,6 +199,7 @@ func listThreads(db string) ([]ThreadInfo, error) {
 		}
 		return merged[i].ID < merged[j].ID
 	})
+	confirmThreadActivity(merged)
 	attachCodexSubagentCounts(db, merged)
 	return merged, nil
 }
@@ -319,6 +322,15 @@ type threadQueryRow struct {
 }
 
 func queryThreads(db, query string) ([]ThreadInfo, error) {
+	res, err := queryThreadsRaw(db, query)
+	if err != nil {
+		return nil, err
+	}
+	confirmThreadActivity(res)
+	return res, nil
+}
+
+func queryThreadsRaw(db, query string) ([]ThreadInfo, error) {
 	var rows []threadQueryRow
 	err := withReadOnlySQLite(context.Background(), db, func(ctx context.Context, conn *sql.DB) error {
 		sqlRows, err := conn.QueryContext(ctx, query)
@@ -391,7 +403,6 @@ func queryThreads(db, query string) ([]ThreadInfo, error) {
 		}
 		res = append(res, t)
 	}
-	confirmThreadActivity(res)
 	return res, nil
 }
 

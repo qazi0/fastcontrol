@@ -252,3 +252,91 @@ func TestIPCClientRunDeduplicatesErrorsAndRecovers(t *testing.T) {
 		t.Fatalf("log[4]: %s", gotLogs[4])
 	}
 }
+
+func TestIPCClientDormancyBlocksDialAndDisconnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	gate := NewActivityGate(10 * time.Millisecond)
+	var attempts atomic.Int32
+	connectedCh := make(chan struct{}, 1)
+	disconnectedCh := make(chan struct{}, 1)
+
+	client := NewIPCClient("test-ipc")
+	client.SetActivity(gate)
+	client.initialBackoff = 2 * time.Millisecond
+	client.maxBackoff = 10 * time.Millisecond
+	client.logf = func(string, ...any) {}
+	client.OnReset = func() {
+		select {
+		case disconnectedCh <- struct{}{}:
+		default:
+		}
+	}
+	client.dial = func(string) (net.Conn, error) {
+		attempts.Add(1)
+		cConn, sConn := net.Pipe()
+		release := make(chan struct{})
+		go func() {
+			serveFakeDesktopIPC(t, sConn, "desktop-dormant", release)
+		}()
+		go func() {
+			<-ctx.Done()
+			close(release)
+		}()
+		select {
+		case connectedCh <- struct{}{}:
+		default:
+		}
+		return cConn, nil
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.run(ctx)
+	}()
+
+	// While dormant, IPCClient must not dial at all.
+	time.Sleep(30 * time.Millisecond)
+	if n := attempts.Load(); n != 0 {
+		t.Fatalf("expected 0 dial attempts while dormant, got %d", n)
+	}
+
+	// Waking the gate triggers an immediate dial and connect.
+	gate.AddForeground(1)
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IPCClient did not dial after gate woke")
+	}
+
+	// Wait until clientID is established.
+	deadline := time.Now().Add(2 * time.Second)
+	for client.ClientID() == "" && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if client.ClientID() != "desktop-dormant" {
+		t.Fatalf("expected desktop-dormant, got %q", client.ClientID())
+	}
+
+	// Returning to dormancy disconnects the idle IPC socket and does not redial.
+	gate.AddForeground(-1)
+	select {
+	case <-disconnectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IPCClient did not disconnect on dormancy")
+	}
+	afterDisconnect := attempts.Load()
+	time.Sleep(30 * time.Millisecond)
+	if n := attempts.Load(); n != afterDisconnect {
+		t.Fatalf("expected no redials while dormant, attempts grew %d -> %d", afterDisconnect, n)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IPCClient.run did not exit")
+	}
+}

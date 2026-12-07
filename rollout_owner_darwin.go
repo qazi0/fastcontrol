@@ -12,6 +12,9 @@ import (
 )
 
 func platformRolloutOwners(paths []string) map[string]rolloutOwnerEvidence {
+	if len(paths) == 0 {
+		return map[string]rolloutOwnerEvidence{}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	aliases := map[string][]string{}

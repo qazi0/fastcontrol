@@ -545,3 +545,29 @@ func TestSanitizeLocalHostLabelAndTailscaleMagicDNS(t *testing.T) {
 		}
 	}
 }
+
+func TestReconcileCachesHostnamesWhenAddressesUnchanged(t *testing.T) {
+	var calls int
+	n := newRelayListeners(&http.Server{}, 8787, nil, nil, nil)
+	n.hostnames = func(hasLAN, hasTailscale bool) relayHostnames {
+		calls++
+		return relayHostnames{Local: "test-host.local"}
+	}
+	n.listen = func(network, address string) (net.Listener, error) {
+		return net.Listen("tcp", "127.0.0.1:0")
+	}
+	n.reconcile([]string{"127.0.0.1", "192.168.1.10"})
+	n.reconcile([]string{"127.0.0.1", "192.168.1.10"})
+	n.reconcile([]string{"127.0.0.1", "192.168.1.10"})
+	if calls != 1 {
+		t.Fatalf("expected hostnames resolver called once for unchanged addresses, got %d", calls)
+	}
+	// Changing interface IPs triggers a fresh hostname lookup.
+	n.reconcile([]string{"127.0.0.1", "192.168.1.11"})
+	if calls != 2 {
+		t.Fatalf("expected hostnames resolver called again on IP change, got %d", calls)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n.run(ctx, func() []string { return nil }, time.Hour)
+}

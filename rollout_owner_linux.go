@@ -9,6 +9,9 @@ import (
 
 func platformRolloutOwners(paths []string) map[string]rolloutOwnerEvidence {
 	result := map[string]rolloutOwnerEvidence{}
+	if len(paths) == 0 {
+		return result
+	}
 	processes, err := os.ReadDir("/proc")
 	if err != nil {
 		return result

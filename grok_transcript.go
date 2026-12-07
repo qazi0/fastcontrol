@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -23,8 +24,12 @@ const (
 	grokMaxTailBytes        = 32 << 20
 	grokMaxLineBytes        = 16 << 20
 	grokHeadScanBytes       = 64 << 10
-	grokEventsTailBytes     = 256 << 10
-	grokSmallJSONMaxBytes   = 2 << 20
+	grokEventsSmallTailBytes = 32 << 10
+	grokEventsTailBytes      = 256 << 10
+	grokEventsRecentMaxAge   = 24 * time.Hour
+	grokSessionCacheMax      = 8192
+	grokEventsTailCacheMax   = 8192
+	grokSmallJSONMaxBytes    = 2 << 20
 	grokCwdFileMaxBytes     = 8 << 10
 	grokModelsCacheMaxBytes = 8 << 20
 	grokConfigTOMLMaxBytes  = 1 << 20
@@ -505,16 +510,113 @@ func grokReadSignalsFile(path string) (grokSignalsWire, bool) {
 	return w, true
 }
 
+type grokFileStamp struct {
+	exists  bool
+	size    int64
+	modNano int64
+}
+
+func statGrokFile(path string) grokFileStamp {
+	if path == "" {
+		return grokFileStamp{}
+	}
+	st, ok := grokStatRegular(path)
+	if !ok {
+		return grokFileStamp{}
+	}
+	return grokFileStamp{
+		exists:  true,
+		size:    st.Size(),
+		modNano: st.ModTime().UnixNano(),
+	}
+}
+
+func statGrokDir(path string) grokFileStamp {
+	if path == "" {
+		return grokFileStamp{}
+	}
+	st, err := os.Stat(path)
+	if err != nil || !st.IsDir() {
+		return grokFileStamp{}
+	}
+	return grokFileStamp{
+		exists:  true,
+		modNano: st.ModTime().UnixNano(),
+	}
+}
+
+type grokSessionCacheStamp struct {
+	encodedCwd  string
+	dirID       string
+	fallbackCwd string
+	summary     grokFileStamp
+	signals     grokFileStamp
+	events      grokFileStamp
+	updates     grokFileStamp
+	subagents   grokFileStamp
+}
+
+type grokSessionCacheEntry struct {
+	stamp grokSessionCacheStamp
+	ok    bool
+	rec   grokRecord
+}
+
+var (
+	grokSessionCacheMu sync.Mutex
+	grokSessionCache   = map[string]grokSessionCacheEntry{}
+)
+
 func grokLoadOneRecord(sessionDir, encodedCwd, dirID, fallbackCwd string) (grokRecord, bool) {
 	summaryPath := filepath.Join(sessionDir, "summary.json")
 	updatesPath := filepath.Join(sessionDir, "updates.jsonl")
 	eventsPath := filepath.Join(sessionDir, "events.jsonl")
 	signalsPath := filepath.Join(sessionDir, "signals.json")
+	subagentsDir := filepath.Join(sessionDir, "subagents")
 
-	summary, hasSummary := grokReadSummaryFile(summaryPath)
+	summaryStamp := statGrokFile(summaryPath)
+	signalsStamp := statGrokFile(signalsPath)
 	updatesStat, hasUpdates := grokStatRegular(updatesPath)
 	eventsStat, hasEvents := grokStatRegular(eventsPath)
+	var updatesStamp, eventsStamp grokFileStamp
+	if hasUpdates {
+		updatesStamp = grokFileStamp{exists: true, size: updatesStat.Size(), modNano: updatesStat.ModTime().UnixNano()}
+	}
+	if hasEvents {
+		eventsStamp = grokFileStamp{exists: true, size: eventsStat.Size(), modNano: eventsStat.ModTime().UnixNano()}
+	}
+	subagentsStamp := statGrokDir(subagentsDir)
+
+	stamp := grokSessionCacheStamp{
+		encodedCwd:  encodedCwd,
+		dirID:       dirID,
+		fallbackCwd: fallbackCwd,
+		summary:     summaryStamp,
+		signals:     signalsStamp,
+		events:      eventsStamp,
+		updates:     updatesStamp,
+		subagents:   subagentsStamp,
+	}
+
+	grokSessionCacheMu.Lock()
+	if cached, hit := grokSessionCache[sessionDir]; hit && cached.stamp == stamp {
+		grokSessionCacheMu.Unlock()
+		return cached.rec, cached.ok
+	}
+	grokSessionCacheMu.Unlock()
+
+	var summary grokSummaryWire
+	hasSummary := false
+	if summaryStamp.exists {
+		summary, hasSummary = grokReadSummaryFile(summaryPath)
+	}
 	if !hasSummary && !hasUpdates && !hasEvents {
+		grokSessionCacheMu.Lock()
+		if len(grokSessionCache) >= grokSessionCacheMax {
+			grokSessionCache = map[string]grokSessionCacheEntry{}
+		}
+		grokSessionCache[sessionDir] = grokSessionCacheEntry{stamp: stamp, ok: false}
+		grokSessionCacheMu.Unlock()
 		return grokRecord{}, false
 	}
 
@@ -608,10 +710,18 @@ func grokLoadOneRecord(sessionDir, encodedCwd, dirID, fallbackCwd string) (grokR
 		HasSummary:      hasSummary,
 	}
 
-	if sig, ok := grokReadSignalsFile(signalsPath); ok {
-		rec.CtxUsed = sig.used()
-		rec.CtxMax = sig.window()
+	if signalsStamp.exists {
+		if sig, ok := grokReadSignalsFile(signalsPath); ok {
+			rec.CtxUsed = sig.used()
+			rec.CtxMax = sig.window()
+		}
 	}
+	grokSessionCacheMu.Lock()
+	if len(grokSessionCache) >= grokSessionCacheMax {
+		grokSessionCache = map[string]grokSessionCacheEntry{}
+	}
+	grokSessionCache[sessionDir] = grokSessionCacheEntry{stamp: stamp, ok: true, rec: rec}
+	grokSessionCacheMu.Unlock()
 	return rec, true
 }
 
@@ -770,32 +880,22 @@ type grokEventsTailState struct {
 	turnAtMs       int64
 }
 
-// grokInspectEventsTail inspects the tail of <sessionDir>/events.jsonl for an
-// unpaired turn_started without a subsequent turn_ended.
-func grokInspectEventsTail(eventsPath string) grokEventsTailState {
-	st, ok := grokStatRegular(eventsPath)
-	if !ok || st.Size() == 0 {
-		return grokEventsTailState{}
-	}
-	f, err := os.Open(eventsPath)
-	if err != nil {
-		return grokEventsTailState{}
-	}
-	defer f.Close()
+type grokEventsTailCacheEntry struct {
+	size    int64
+	modNano int64
+	state   grokEventsTailState
+}
 
-	start := st.Size() - grokEventsTailBytes
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, st.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
-		return grokEventsTailState{}
-	}
+var (
+	grokEventsTailCacheMu sync.Mutex
+	grokEventsTailCache   = map[string]grokEventsTailCacheEntry{}
+)
+
+func grokScanEventsTailBuf(buf []byte, trimmedFirstLine bool) (grokEventsTailState, bool) {
 	lines := bytes.Split(buf, []byte{'\n'})
-	if start > 0 && len(lines) > 0 {
+	if trimmedFirstLine && len(lines) > 0 {
 		lines = lines[1:]
 	}
-
 	var state grokEventsTailState
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := bytes.TrimSpace(lines[i])
@@ -808,15 +908,76 @@ func grokInspectEventsTail(eventsPath string) grokEventsTailState {
 			state.hasTurnStarted = true
 			state.inFlight = true
 			state.turnAtMs = tsMs
-			return state
+			return state, true
 		case "turn_ended", "turn_completed", "turn_cancelled", "turn_canceled", "turn_failed", "turn_aborted":
 			state.inFlight = false
 			if state.turnAtMs == 0 && tsMs > 0 {
 				state.turnAtMs = tsMs
 			}
-			return state
+			return state, true
 		}
 	}
+	return state, false
+}
+
+// grokInspectEventsTail inspects the tail of <sessionDir>/events.jsonl for an
+// unpaired turn_started without a subsequent turn_ended.
+func grokInspectEventsTail(eventsPath string) grokEventsTailState {
+	st, ok := grokStatRegular(eventsPath)
+	if !ok || st.Size() == 0 {
+		return grokEventsTailState{}
+	}
+	size := st.Size()
+	modNano := st.ModTime().UnixNano()
+
+	grokEventsTailCacheMu.Lock()
+	if cached, hit := grokEventsTailCache[eventsPath]; hit && cached.size == size && cached.modNano == modNano {
+		grokEventsTailCacheMu.Unlock()
+		return cached.state
+	}
+	grokEventsTailCacheMu.Unlock()
+
+	f, err := os.Open(eventsPath)
+	if err != nil {
+		return grokEventsTailState{}
+	}
+	defer f.Close()
+
+	// Read a small 32KB tail first; only expand to 256KB if no turn lifecycle
+	// event was found and the file has more bytes.
+	readWindow := func(window int64) (grokEventsTailState, bool, bool) {
+		start := size - window
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, size-start)
+		if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+			return grokEventsTailState{}, false, false
+		}
+		state, found := grokScanEventsTailBuf(buf, start > 0)
+		return state, found, true
+	}
+
+	state, found, okRead := readWindow(grokEventsSmallTailBytes)
+	if !okRead {
+		return grokEventsTailState{}
+	}
+	if !found && size > grokEventsSmallTailBytes {
+		if expanded, _, okExp := readWindow(grokEventsTailBytes); okExp {
+			state = expanded
+		}
+	}
+
+	grokEventsTailCacheMu.Lock()
+	if len(grokEventsTailCache) >= grokEventsTailCacheMax {
+		grokEventsTailCache = map[string]grokEventsTailCacheEntry{}
+	}
+	grokEventsTailCache[eventsPath] = grokEventsTailCacheEntry{
+		size:    size,
+		modNano: modNano,
+		state:   state,
+	}
+	grokEventsTailCacheMu.Unlock()
 	return state
 }
 
@@ -899,6 +1060,14 @@ func grokApplyRunningGuard(records []grokRecord, liveCheck func(string) bool, no
 		if liveCheck != nil && liveCheck(rec.ID) {
 			rec.Running = true
 			continue
+		}
+
+		if !rec.External {
+			evStat, hasEv := grokStatRegular(rec.EventsPath)
+			if !hasEv || (now.Sub(evStat.ModTime()) > grokEventsRecentMaxAge && (rec.Recency <= 0 || now.Sub(time.UnixMilli(rec.Recency)) > grokEventsRecentMaxAge)) {
+				rec.Running = false
+				continue
+			}
 		}
 
 		ev := grokInspectEventsTail(rec.EventsPath)

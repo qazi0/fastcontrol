@@ -31,22 +31,31 @@ type relayHostnames struct {
 	MagicDNS string // e.g. "blakberrisigma.tail1000c2.ts.net"
 }
 
+const (
+	relayHostnameCacheTTL = 10 * time.Minute
+	dormantNetworkCheck   = 3 * time.Minute
+)
+
 // Only the reconciliation loop owns these maps. HTTP workers consume immutable
 // address snapshots through Hub.mu; certificate handshakes use relayTLS.mu.
 type relayListeners struct {
-	server     *http.Server
-	port       int
-	tls        *tls.Config
-	identity   *relayTLS
-	listeners  map[string]net.Listener
-	failures   map[string]string
-	exits      chan listenerExit
-	stopped    chan struct{}
-	publish    func([]string)
-	listen     func(string, string) (net.Listener, error)
-	hostnames  func(hasLAN, hasTailscale bool) relayHostnames
-	lastHosts  relayHostnames
-	onLANState func(active bool, ips []net.IP)
+	server        *http.Server
+	port          int
+	tls           *tls.Config
+	identity      *relayTLS
+	activity      *ActivityGate
+	listeners     map[string]net.Listener
+	failures      map[string]string
+	exits         chan listenerExit
+	stopped       chan struct{}
+	publish       func([]string)
+	listen        func(string, string) (net.Listener, error)
+	hostnames     func(hasLAN, hasTailscale bool) relayHostnames
+	lastNames     []string
+	lastHosts     relayHostnames
+	lastHostsAt   time.Time
+	hostsResolved bool
+	onLANState    func(active bool, ips []net.IP)
 }
 
 func newRelayListeners(server *http.Server, port int, config *tls.Config, identity *relayTLS, publish func([]string)) *relayListeners {
@@ -68,8 +77,18 @@ func (n *relayListeners) reconcile(addresses []string) {
 	wantedLAN, wantedTS := listenerKinds(names)
 	var hosts relayHostnames
 	if n.hostnames != nil && (wantedLAN || wantedTS) {
-		hosts = sanitizeRelayHostnames(n.hostnames(wantedLAN, wantedTS))
+		if !n.hostsResolved || !slices.Equal(n.lastNames, names) || time.Since(n.lastHostsAt) >= relayHostnameCacheTTL {
+			hosts = sanitizeRelayHostnames(n.hostnames(wantedLAN, wantedTS))
+			n.lastHostsAt = time.Now()
+			n.hostsResolved = true
+		} else {
+			hosts = n.lastHosts
+		}
+	} else {
+		n.hostsResolved = false
+		n.lastHostsAt = time.Time{}
 	}
+	n.lastNames = append(n.lastNames[:0], names...)
 
 	if n.identity != nil {
 		if err := n.identity.setNames(relayCertNames(names, hosts)); err != nil {
@@ -453,7 +472,7 @@ func newSystemHostnameResolver() func(hasLAN, hasTailscale bool) relayHostnames 
 		mu.Lock()
 		defer mu.Unlock()
 		now := time.Now()
-		if !fetchedAt.IsZero() && hasLAN == lastLAN && hasTailscale == lastTS && now.Sub(fetchedAt) < 30*time.Second {
+		if !fetchedAt.IsZero() && hasLAN == lastLAN && hasTailscale == lastTS && now.Sub(fetchedAt) < relayHostnameCacheTTL {
 			return cached
 		}
 		var next relayHostnames
@@ -478,8 +497,26 @@ func (n *relayListeners) scheme(address string) string {
 }
 
 func (n *relayListeners) run(ctx context.Context, resolve func() []string, every time.Duration) {
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
+	nextInterval := func() time.Duration {
+		if n.activity != nil && !n.activity.IsActive() && dormantNetworkCheck > every {
+			return dormantNetworkCheck
+		}
+		return every
+	}
+	var wakeCh chan struct{}
+	if n.activity != nil {
+		wakeCh = make(chan struct{}, 1)
+		n.activity.OnStateChange(func(active bool) {
+			if active {
+				select {
+				case wakeCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
+	timer := time.NewTimer(nextInterval())
+	defer timer.Stop()
 	defer close(n.stopped)
 	defer func() {
 		for _, listener := range n.listeners {
@@ -495,8 +532,18 @@ func (n *relayListeners) run(ctx context.Context, resolve func() []string, every
 				delete(n.listeners, exit.address)
 			}
 			n.publishState()
-		case <-ticker.C:
+		case <-wakeCh:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			n.reconcile(resolve())
+			timer.Reset(nextInterval())
+		case <-timer.C:
+			n.reconcile(resolve())
+			timer.Reset(nextInterval())
 		}
 	}
 }
