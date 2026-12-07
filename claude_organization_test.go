@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/journal"
@@ -152,6 +153,10 @@ func TestOrganizationClaudeDesktopGroupsAndFullChildren(t *testing.T) {
 func TestOrganizationClaudeScopeDeletionAndFreshEmptyState(t *testing.T) {
 	home, db := organizationClaudeFixture(t)
 	reader := NewOrganizationReader(home)
+	clock := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	origNow := claudeOrgNow
+	claudeOrgNow = func() time.Time { return clock }
+	t.Cleanup(func() { claudeOrgNow = origNow })
 	put := func(sections []any) {
 		organizationSidebar(t, db, map[string]any{"state": map[string]any{
 			"codeSidebarByScope":  map[string]any{organizationTestScope: map[string]any{"sections": sections}, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb": map[string]any{"sections": []any{map[string]any{"id": "other-account", "name": "Wrong scope", "kind": "manual", "members": []string{"code:session_" + organizationTestChild}}}}},
@@ -164,6 +169,7 @@ func TestOrganizationClaudeScopeDeletionAndFreshEmptyState(t *testing.T) {
 		t.Fatalf("scope filtering: %+v %v", s, err)
 	}
 	put([]any{})
+	clock = clock.Add(claudeOrgSidebarDebounce + time.Second)
 	s, err = reader.Claude([]string{organizationTestParent, organizationTestChild})
 	if err != nil || len(s.Groups) != 0 || len(s.Placements[organizationTestChild].GroupIDs) != 0 {
 		t.Fatalf("deleted groups survived refresh: %+v %v", s, err)
