@@ -187,7 +187,12 @@ SHEETS.agent = async (sh, opts) => {
 
 setInterval(()=>{
   if (document.hidden || S.view !== "thread") return;
-  window.refreshThreadAgents();
-  if (agentView) dirtyAgentViewer();
-  if (S.sheet === "agents" && agentListView) refreshAgentList(agentListView);
+  const cached = S.sid && S.id ? agentLists.get(agentListKey(S.sid, S.id, S.provider)) : null;
+  const subagentCount = cached?.agents?.length || 0;
+  const hasRunningSubagent = !!cached?.agents?.some(a => a.running);
+  const sheetCached = S.sheet === "agents" && agentListView ? agentLists.get(agentListKey(agentListView.server, agentListView.parent, agentListView.provider)) : null;
+  const sheetRunning = S.sheet === "agents" && !!agentListView && (!!S.meta?.running || !!sheetCached?.agents?.some(a => a.running));
+  if (S.meta?.running || subagentCount > 0 || hasRunningSubagent) window.refreshThreadAgents();
+  if (agentView && (agentView.meta?.running || S.meta?.running)) dirtyAgentViewer();
+  if (sheetRunning) refreshAgentList(agentListView);
 },4000);

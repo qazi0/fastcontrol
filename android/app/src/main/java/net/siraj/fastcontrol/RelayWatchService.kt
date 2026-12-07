@@ -38,15 +38,31 @@ class RelayWatchService : Service() {
         const val CH_TURNS = "turns"
         const val CH_ATTENTION = "attention"
 
+        const val EXTRA_SERVER_IDS = "server_ids"
+
         internal const val STAGGER_MS = 300L
         internal const val CONNECT_TIMEOUT_SEC = 5L
         internal const val RACE_MIN_DEADLINE_MS = 5_500L
         internal const val RACE_MAX_DEADLINE_MS = 10_000L
         internal const val PROBE_TIMEOUT_MS = 3_500L
+        internal const val IDLE_GRACE_MS = 30_000L
+        internal const val DISCOVERY_BURST_MS = 20_000L
 
         @Volatile private var instance: RelayWatchService? = null
 
         val isRunning: Boolean get() = instance != null
+
+        fun watchIntent(ctx: Context, serverIds: Collection<String>): Intent =
+            Intent(ctx, RelayWatchService::class.java)
+                .putStringArrayListExtra(EXTRA_SERVER_IDS, ArrayList(serverIds.filter { it.isNotBlank() }.distinct()))
+
+        /** Adds newly active server IDs to the running turn-scoped watch service. */
+        fun updateWatchedServers(serverIds: Collection<String>) {
+            val svc = instance ?: return
+            val ids = serverIds.filter { it.isNotBlank() }.distinct()
+            if (ids.isEmpty()) return
+            svc.main.post { svc.addWatchedServers(ids) }
+        }
 
         /** Must be called on the main thread. */
         fun reloadIfRunning() {
@@ -186,8 +202,11 @@ class RelayWatchService : Service() {
         .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
         .build()
     private val conns = LinkedHashMap<String, Conn>()
+    private val watchedServerIds = LinkedHashSet<String>()
     private lateinit var nm: NotificationManager
     private var networkMonitor: NetworkMonitor? = null
+    private var discoveryActive = false
+    private val stopDiscoveryBurst = Runnable { stopDiscovery() }
 
     private val discoveryListener: (DiscoveredRelay) -> Unit = { discovery ->
         main.post { onRelayDiscovered(discovery) }
@@ -204,8 +223,6 @@ class RelayWatchService : Service() {
         networkMonitor = NetworkMonitor(this, tag = TAG) { event ->
             onNetworkEvent(event)
         }.also { it.start() }
-
-        RelayDiscovery.acquire(this, "watch", discoveryListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -219,26 +236,82 @@ class RelayWatchService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val incoming = intent?.getStringArrayListExtra(EXTRA_SERVER_IDS)
+        if (incoming != null) {
+            for (id in incoming) {
+                if (id.isNotBlank()) watchedServerIds += id
+            }
+        }
+        if (watchedServerIds.isEmpty()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         reload()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         instance = null
-        RelayDiscovery.release("watch")
+        stopDiscovery()
         networkMonitor?.stop()
         networkMonitor = null
         conns.values.forEach { it.close() }
         conns.clear()
+        watchedServerIds.clear()
         client.connectionPool.evictAll()
         main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
+    private fun startDiscoveryBurst() {
+        if (conns.values.none { !it.connected }) return
+        if (!discoveryActive) {
+            discoveryActive = true
+            RelayDiscovery.acquire(this, "watch", discoveryListener)
+        }
+        main.removeCallbacks(stopDiscoveryBurst)
+        main.postDelayed(stopDiscoveryBurst, DISCOVERY_BURST_MS)
+    }
+
+    private fun stopDiscovery() {
+        main.removeCallbacks(stopDiscoveryBurst)
+        if (discoveryActive) {
+            discoveryActive = false
+            RelayDiscovery.release("watch")
+        }
+    }
+
+    private fun updateDiscoveryState() {
+        if (conns.isEmpty() || conns.values.all { it.connected }) {
+            stopDiscovery()
+        }
+    }
+
+    private fun addWatchedServers(ids: List<String>) {
+        var added = false
+        for (id in ids) {
+            if (watchedServerIds.add(id)) added = true
+        }
+        if (added) reload()
+    }
+
+    private fun onServerIdleExpired(serverId: String) {
+        watchedServerIds.remove(serverId)
+        conns.remove(serverId)?.close()
+        updateDiscoveryState()
+        if (conns.isEmpty()) {
+            Log.i(TAG, "all watched servers idle, stopping RelayWatchService")
+            stopSelf()
+            return
+        }
+        updateForeground()
+    }
+
     private fun onNetworkEvent(event: NetworkEvent) {
         Log.i(TAG, "network change (${event.reason}, online=${event.online}, wifi=${event.wifi}, vpn=${event.vpn})")
         client.connectionPool.evictAll()
-        if (event.lanChanged && event.online) {
+        if (event.lanChanged && event.online && conns.values.any { !it.connected }) {
+            startDiscoveryBurst()
             RelayDiscovery.restart(this)
         }
         if (event.online) {
@@ -267,13 +340,14 @@ class RelayWatchService : Service() {
         conns.values.forEach { it.onNetworkChange() }
     }
 
-    /** Re-reads the server list and reconciles watch connections without breaking healthy ones. */
+    /** Re-reads the server list and reconciles turn-scoped watch connections without breaking healthy ones. */
     private fun reload() {
         val latest = Store.servers(this)
         val latestById = LinkedHashMap<String, Server>(latest.size)
         for (s in latest) {
-            if (!latestById.containsKey(s.id)) latestById[s.id] = s
+            if (s.id in watchedServerIds && !latestById.containsKey(s.id)) latestById[s.id] = s
         }
+        watchedServerIds.retainAll(latestById.keys)
 
         val removed = conns.keys.filter { it !in latestById }
         for (id in removed) {
@@ -294,6 +368,16 @@ class RelayWatchService : Service() {
             } else {
                 existing.updateServer(s)
             }
+        }
+        if (conns.isEmpty()) {
+            stopDiscovery()
+            stopSelf()
+            return
+        }
+        if (conns.values.any { !it.connected }) {
+            startDiscoveryBurst()
+        } else {
+            stopDiscovery()
         }
         updateForeground()
     }
@@ -401,6 +485,8 @@ class RelayWatchService : Service() {
         private var backoffMs = 1000L
         private var closed = false
         private var generation = 0
+        private var runningCount = -1
+        private var idleGraceScheduled = false
 
         private var raceCandidates: List<String> = emptyList()
         private var nextLaunchIndex = 0
@@ -412,6 +498,7 @@ class RelayWatchService : Service() {
         private val stagger = Runnable { launchNextCandidate() }
         private val raceDeadline = Runnable { onRaceTimedOut() }
         private val probeTimeout = Runnable { onProbeTimedOut() }
+        private val idleGrace = Runnable { onIdleGraceExpired() }
 
         fun connect(preferredUrl: String? = null) {
             if (closed) return
@@ -478,6 +565,7 @@ class RelayWatchService : Service() {
                             cancelLosers(winner = webSocket)
                             webSocket.send("""{"op":"events","on":true}""")
                             Log.i(TAG, "connected to ${server.name} via $base")
+                            updateDiscoveryState()
                             updateForeground()
                         }
                     }
@@ -488,6 +576,7 @@ class RelayWatchService : Service() {
                         }
                         val interested = text.contains("\"t\":\"event\"") ||
                             text.contains("\"t\":\"hello\"") ||
+                            text.contains("\"t\":\"activity\"") ||
                             text.contains("\"t\":\"network\"") ||
                             text.contains("\"t\":\"pong\"")
                         if (!interested) return
@@ -499,13 +588,24 @@ class RelayWatchService : Service() {
                             "hello" -> {
                                 Log.i(TAG, "hello from ${server.name}")
                                 val hb = msg.optBoolean("heartbeat", false)
+                                val running = if (msg.has("running")) msg.optInt("running", -1) else -1
                                 val addrs = extractAddresses(msg)
                                 val host = msg.optString("host")
                                 main.post {
                                     if (gen == generation && ws === webSocket) {
                                         clearProbe()
                                         heartbeatSupported = hb
+                                        if (running >= 0) updateRunning(running)
                                         onAddressesUpdated(addrs, host)
+                                    }
+                                }
+                            }
+                            "activity" -> {
+                                val running = msg.optInt("running", -1)
+                                main.post {
+                                    if (gen == generation && ws === webSocket && running >= 0) {
+                                        clearProbe()
+                                        updateRunning(running)
                                     }
                                 }
                             }
@@ -522,6 +622,12 @@ class RelayWatchService : Service() {
                                 if (gen == generation && ws === webSocket) {
                                     clearProbe()
                                     onEvent(server, msg)
+                                    val kind = msg.optString("kind").trim().lowercase()
+                                    if (kind == "started") {
+                                        cancelIdleGrace()
+                                    } else if (runningCount < 0 && (kind == "completed" || kind == "failed")) {
+                                        scheduleIdleGrace()
+                                    }
                                 }
                             }
                         }
@@ -595,6 +701,7 @@ class RelayWatchService : Service() {
             generation++
             cancelTimers()
             cancelRacingSockets()
+            startDiscoveryBurst()
             scheduleBackoffRetry("timeout")
         }
 
@@ -602,7 +709,35 @@ class RelayWatchService : Service() {
             if (closed || ws != null) return
             cancelTimers()
             cancelRacingSockets()
+            startDiscoveryBurst()
             scheduleBackoffRetry(why)
+        }
+
+        private fun updateRunning(count: Int) {
+            runningCount = count
+            if (count > 0) {
+                cancelIdleGrace()
+            } else {
+                scheduleIdleGrace()
+            }
+        }
+
+        private fun scheduleIdleGrace() {
+            if (closed || idleGraceScheduled) return
+            idleGraceScheduled = true
+            main.postDelayed(idleGrace, IDLE_GRACE_MS)
+        }
+
+        private fun cancelIdleGrace() {
+            idleGraceScheduled = false
+            main.removeCallbacks(idleGrace)
+        }
+
+        private fun onIdleGraceExpired() {
+            idleGraceScheduled = false
+            if (closed) return
+            Log.i(TAG, "idle grace expired for ${server.name}, closing watch socket")
+            onServerIdleExpired(server.id)
         }
 
         private fun scheduleBackoffRetry(why: String) {
@@ -706,6 +841,7 @@ class RelayWatchService : Service() {
             closed = true
             generation++
             cancelTimers()
+            cancelIdleGrace()
             val active = ws
             ws = null
             activeBase = null

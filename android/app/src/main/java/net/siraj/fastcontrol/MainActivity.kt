@@ -15,6 +15,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -40,6 +42,7 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
@@ -93,6 +96,8 @@ class MainActivity : Activity() {
         private const val REQ_ATTACHMENTS = 5
         private const val REQ_CAMERA = 6
         private const val REQ_QR_SCAN = 7
+        private const val BACKGROUND_PAUSE_DELAY_MS = 2_500L
+        private const val DISCOVERY_BURST_MS = 20_000L
 
         internal enum class BackAction {
             HANDLED,
@@ -239,6 +244,16 @@ class MainActivity : Activity() {
     @Volatile private var pendingLaunch = ""
     private val backExitTracker = BackExitTracker()
     private var exitToast: Toast? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val backgroundPauseRunnable = Runnable { relayTransport.pauseAll() }
+    private val stopMainDiscoveryRunnable = Runnable { RelayDiscovery.release("main") }
+    @Volatile private var runningWatchServers: List<String> = emptyList()
+
+    private fun startMainDiscoveryBurst() {
+        mainHandler.removeCallbacks(stopMainDiscoveryRunnable)
+        RelayDiscovery.acquire(this, "main", discoveryObserver)
+        mainHandler.postDelayed(stopMainDiscoveryRunnable, DISCOVERY_BURST_MS)
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -313,6 +328,7 @@ class MainActivity : Activity() {
         networkMonitor = NetworkMonitor(this, tag = "MainActivityNet") { event ->
             relayTransport.onNetworkChange()
             if (event.lanChanged && event.online) {
+                startMainDiscoveryBurst()
                 RelayDiscovery.restart(this)
             }
             if (!isDestroyed) {
@@ -327,13 +343,19 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        mainHandler.removeCallbacks(backgroundPauseRunnable)
         networkMonitor?.start()
-        RelayDiscovery.acquire(this, "main", discoveryObserver)
+        startMainDiscoveryBurst()
     }
 
     override fun onStop() {
+        mainHandler.removeCallbacks(stopMainDiscoveryRunnable)
         RelayDiscovery.release("main")
         networkMonitor?.stop()
+        if (!isChangingConfigurations) {
+            mainHandler.removeCallbacks(backgroundPauseRunnable)
+            mainHandler.postDelayed(backgroundPauseRunnable, BACKGROUND_PAUSE_DELAY_MS)
+        }
         super.onStop()
     }
 
@@ -362,14 +384,12 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        mainHandler.removeCallbacks(backgroundPauseRunnable)
         UiState.resumed = true
         resetBackExit()
         AppUpdates.observer = updateObserver
-        // A force stop or app update kills the service; bring it back if the user wants alerts.
-        if (Store.notificationsEnabled(this) && !RelayWatchService.isRunning) {
-            startForegroundService(Intent(this, RelayWatchService::class.java))
-        }
         webView.onResume()
+        webView.evaluateJavascript("window.onAndroidForeground && window.onAndroidForeground()", null)
         VoiceCaptureService.observer = voiceObserver
         ImageUploads.observer = uploadObserver
         webView.evaluateJavascript("window.restoreAttachmentUploads && window.restoreAttachmentUploads()", null)
@@ -389,7 +409,16 @@ class MainActivity : Activity() {
     override fun onPause() {
         UiState.resumed = false
         if (AppUpdates.observer === updateObserver) AppUpdates.observer = null
+        webView.evaluateJavascript("window.onAndroidBackground && window.onAndroidBackground()", null)
         webView.evaluateJavascript("window.pauseChatAudio && window.pauseChatAudio()", null)
+        if (!isChangingConfigurations && Store.notificationsEnabled(this)) {
+            val activeIds = runningWatchServers
+            if (activeIds.isNotEmpty()) {
+                try {
+                    startForegroundService(RelayWatchService.watchIntent(this, activeIds))
+                } catch (_: Exception) {}
+            }
+        }
         if (VoiceCaptureService.observer === voiceObserver) VoiceCaptureService.observer = null
         if (ImageUploads.observer === uploadObserver) ImageUploads.observer = null
         updateVoiceScreenState()
@@ -399,6 +428,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         resetBackExit()
+        mainHandler.removeCallbacks(backgroundPauseRunnable)
+        mainHandler.removeCallbacks(stopMainDiscoveryRunnable)
         RelayDiscovery.release("main")
         networkMonitor?.stop()
         networkMonitor = null
@@ -861,7 +892,11 @@ class MainActivity : Activity() {
             ) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFY)
             }
-            startForegroundService(Intent(this, RelayWatchService::class.java))
+            if (!UiState.resumed && runningWatchServers.isNotEmpty()) {
+                try {
+                    startForegroundService(RelayWatchService.watchIntent(this, runningWatchServers))
+                } catch (_: Exception) {}
+            }
         } else {
             stopService(Intent(this, RelayWatchService::class.java))
         }
@@ -1044,6 +1079,22 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun setNotificationPrefs(json: String?) {
             Store.setNotificationPrefsJson(ctx, json)
+        }
+
+        @JavascriptInterface
+        fun setRunningServers(json: String?) {
+            val ids = try {
+                val arr = JSONArray(json ?: "[]")
+                (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) }.distinct()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            runningWatchServers = ids
+            runOnUiThread {
+                if (RelayWatchService.isRunning) {
+                    RelayWatchService.updateWatchedServers(ids)
+                }
+            }
         }
 
         @JavascriptInterface

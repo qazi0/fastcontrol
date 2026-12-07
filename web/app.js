@@ -84,10 +84,11 @@ function syncProviderButtons() {
 // ------------------------------------------------------------------ state --
 
 const savedProvider = store.get("provider", "codex");
+const savedMachine = store.get("machine", null);
 const S = {
   provider: (savedProvider === "all" || PROVIDERS.includes(savedProvider)) ? savedProvider : "codex",
   servers: store.get("servers", []),
-  machine: store.get("machine", "all"), // "all" or a server id
+  machine: savedMachine, // "all" or a server id
   query: "",
   searchRemote: [],
   searchPending: false,
@@ -110,6 +111,9 @@ const S = {
 };
 if (!S.servers.length && Native?.getServers) {
   try { S.servers = JSON.parse(Native.getServers()); } catch {}
+}
+if (!S.machine || (S.machine !== "all" && !S.servers.some((s) => s.id === S.machine))) {
+  S.machine = S.servers[0]?.id || "all";
 }
 const conns = new Map(); // server id -> Conn
 
@@ -189,7 +193,7 @@ const relaySockets = new Map();
 let relaySocketID = 0;
 class PinnedRelaySocket {
   constructor(server, base) {
-    this.id='relay-'+(++relaySocketID);this.readyState=0;relaySockets.set(this.id,this);
+    this.id='relay-'+(++relaySocketID);this.readyState=0;this.isNative=true;relaySockets.set(this.id,this);
     Native.openRelaySocket(this.id,server.id,base);
   }
   send(text) {if(this.readyState===1)Native.sendRelaySocket(this.id,text);}
@@ -251,6 +255,10 @@ function refreshComputerStatus(connection) {
   if(S.sheet==="connection")S.redraw?.();
 }
 const CONNECT_TIMEOUT_MS = 3500;
+const CANDIDATE_STAGGER_MS = 300;
+const MAX_RECONNECT_BACKOFF_MS = 30000;
+const BROWSER_HEARTBEAT_INTERVAL_MS = 30000;
+const BROWSER_HEARTBEAT_STALE_MS = 65000;
 const AUTH_PROBE_TIMEOUT_MS = 1500;
 const NETWORK_PROBE_TIMEOUT_MS = 3000;
 const MAX_RELAY_ALTS = 8;
@@ -311,34 +319,35 @@ function mergeNativeServers(localServers, nativeServers) {
   return changed;
 }
 class Conn {
-  constructor(server) {
+  constructor(server, autoConnect = true) {
     this.s = server;
     this.ws = null; this.ok = false; this.desktop = false; this.state = "wait";
-    this.helloReceived = false; this.probeTimer = 0;
+    this.helloReceived = false; this.probeTimer = 0; this.staggerTimer = 0;
+    this.authProbed = false; this.runningCount = null;
     this.threads = store.get("threads:" + server.id, []);
     this.backoff = 300; this.timer = 0; this.nonce = 0; this.pending = {};
     this.models = null; this.projects = null; this.home = ""; this.projAt = 0;
     this.base = server.url; // the address that last worked; alternates come from hello
     this.groups=store.get("groups:"+server.id+":"+S.provider,[]);
     this.byCwd = {}; // full thread lists of opened projects
-    this.dead = false;
+    this.dead = false; this.paused = !autoConnect;
     this.candidates = []; this.lastSeen = server.lastSeen || 0; this.heartbeatSupported = false;this.recoveryPeers=[];
     this.byProvider = {};
     this.capabilities = { codex: true, claude: false, antigravity: false, grok: false };
     this.threads = store.get("threads:" + server.id + ":" + S.provider, []);
-    this.connect(true);
+    if (autoConnect) this.connect(true);
   }
-  // connect races every known address of the Mac (the last one that worked,
-  // the paired one, and the Wi-Fi and Tailscale addresses from hello) and
-  // keeps whichever socket opens first.
+  // connect staggers candidate addresses by 300 ms (trying lastWorkingUrl/base first)
+  // and keeps whichever socket opens first.
   dropSockets() {
-    clearTimeout(this.timer);clearTimeout(this.deadline);clearTimeout(this.probeTimer);clearInterval(this.heartbeatTimer);
+    clearTimeout(this.timer);this.timer=0;clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.staggerTimer=0;clearTimeout(this.probeTimer);clearInterval(this.heartbeatTimer);this.heartbeatTimer=0;
     for (const socket of new Set([this.ws,...this.candidates])) if(socket) {socket.onclose=null;socket.onopen=null;socket.onmessage=null;try{socket.close();}catch{}}
     this.candidates=[];this.ws=null;this.ok=false;this.helloReceived=false;
   }
   connect(showWait = false) {
     if(this.dead || this.paused)return;
     const wait = showWait === true || !!(showWait && (showWait.wait || showWait.showWait));
+    if(wait)this.authProbed=false;
     const my=this.attempt=(this.attempt || 0)+1;
     this.dropSockets();
     if(wait)this.setState("wait");
@@ -347,34 +356,51 @@ class Conn {
     const urls=[this.base,this.s.url,...(this.s.alts || [])]
       .map(u=>normalizeRelayOrigin(u,requireHttps))
       .filter((u,i,a)=>u && a.indexOf(u)===i);
-    let winner=null,failed=0;
+    if(!urls.length){this.unreachable(my);return;}
+    let winner=null,failed=0,nextIdx=0;
     this.deadline=setTimeout(()=>{if(my===this.attempt && !winner){this.dropSockets();this.unreachable(my);}},CONNECT_TIMEOUT_MS);
-    for(const u of urls) {
+    const launchNext=()=>{
+      if(winner || my!==this.attempt || this.dead || this.paused || nextIdx>=urls.length)return;
+      const u=urls[nextIdx++];
+      if(nextIdx<urls.length){
+        clearTimeout(this.staggerTimer);
+        this.staggerTimer=setTimeout(launchNext,CANDIDATE_STAGGER_MS);
+      }
       let w;
       try{w=Native?.openRelaySocket && this.s.pin ? new PinnedRelaySocket(this.s,u) : new WebSocket(u.replace(/^http/,"ws")+"/ws?t="+encodeURIComponent(this.s.token));}
-      catch{failed++;continue;}
+      catch{
+        if(!winner && my===this.attempt && ++failed===urls.length){clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.unreachable(my);}
+        else{clearTimeout(this.staggerTimer);launchNext();}
+        return;
+      }
       this.candidates.push(w);
       w.onopen=()=>{
         if(winner || my!==this.attempt || this.dead || this.paused){w.onclose=null;w.close();return;}
-        winner=w;clearTimeout(this.deadline);
+        winner=w;clearTimeout(this.deadline);clearTimeout(this.staggerTimer);
         for(const other of this.candidates)if(other!==w){other.onclose=null;other.onopen=null;try{other.close();}catch{}}
         this.candidates=[];this.base=u;this.attach(w);
       };
-      w.onclose=()=>{if(!winner && my===this.attempt && ++failed===urls.length){clearTimeout(this.deadline);this.unreachable(my);}};
-    }
-    if(failed===urls.length){clearTimeout(this.deadline);this.unreachable(my);}
+      w.onclose=()=>{
+        if(winner || my!==this.attempt)return;
+        if(++failed===urls.length){clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.unreachable(my);}
+        else if(nextIdx<urls.length){clearTimeout(this.staggerTimer);launchNext();}
+      };
+    };
+    launchNext();
   }
   attach(ws) {
     mark("open:" + this.s.id);
-    this.ws = ws; this.ok = false; this.helloReceived = false; this.backoff = 300;
+    this.ws = ws; this.ok = false; this.helloReceived = false; this.backoff = 300; this.authProbed = false;
     this.lastMessage=Date.now();this.heartbeatSupported=false;
     this.deadline=setTimeout(()=>{if(this.ws===ws && !this.helloReceived){this.dropSockets();if(this.state!=="rejected")this.setState("off");this.connect(false);}},10000);
     ws.onmessage = (e) => {if(this.ws!==ws)return;clearTimeout(this.probeTimer);this.lastMessage=Date.now();this.onMessage(JSON.parse(e.data),e.data);};
-    this.heartbeatTimer=setInterval(()=>{
-      if(this.ws!==ws)return;
-      if(this.heartbeatSupported && Date.now()-this.lastMessage>30000){this.connect(false);return;}
-      if(this.heartbeatSupported)this.send({op:"ping"});
-    },10000);
+    if(!ws.isNative){
+      this.heartbeatTimer=setInterval(()=>{
+        if(this.ws!==ws)return;
+        if(this.heartbeatSupported && Date.now()-this.lastMessage>BROWSER_HEARTBEAT_STALE_MS){this.connect(false);return;}
+        if(this.heartbeatSupported)this.send({op:"ping"});
+      },BROWSER_HEARTBEAT_INTERVAL_MS);
+    }
     ws.onclose = () => {
       if(this.ws!==ws)return;
       this.dropSockets();this.rememberSeen();
@@ -383,12 +409,12 @@ class Conn {
       if (this.dead || this.paused) return;
       if (this.state !== "rejected") this.setState("off");
       this.timer = setTimeout(() => this.connect(false), this.backoff);
-      this.backoff = Math.min(this.backoff * 2, 5000);
+      this.backoff = Math.min(this.backoff * 2, MAX_RECONNECT_BACKOFF_MS);
     };
     this.send({ op: "events", on: true });
     this.send({ op: "threads" });
     this.send({ op: "models" });
-    if (Native?.startVoice) { this.speech = null; speechCapability(this); }
+    if (Native?.startVoice) { this.speech = null; this.speechAt = 0; }
     this.refreshProjects(true);
     if (S.view === "project") this.send({ op: "project", cwd: S.cwd });
     if (S.view === "thread" && S.sid === this.s.id) this.send({ op: "open", id: S.id });
@@ -411,8 +437,8 @@ class Conn {
     if(this.dead || this.paused || attempt!==this.attempt)return;
     if(this.state!=="rejected")this.setState("off");
     this.timer=setTimeout(()=>this.connect(false),this.backoff);
-    this.backoff=Math.min(this.backoff*2,5000);
-    this.probeAuth(attempt);
+    this.backoff=Math.min(this.backoff*2,MAX_RECONNECT_BACKOFF_MS);
+    if(!this.authProbed){this.authProbed=true;this.probeAuth(attempt);}
   }
   probeAuth(attempt=this.attempt) {
     if(typeof fetch!=="function")return;
@@ -488,8 +514,9 @@ class Conn {
     if (window.onAgentMessage?.(this, m, provider)) return;
     switch (m.t) {
       case "hello": {
-        clearTimeout(this.deadline);this.ok=true;this.helloReceived=true;
+        clearTimeout(this.deadline);this.ok=true;this.helloReceived=true;this.authProbed=false;
         this.recoveryPeers=Array.isArray(m.recoveryPeers) ? m.recoveryPeers : [];this.heartbeatSupported=!!m.heartbeat;
+        if (typeof m.running === "number") { this.runningCount = m.running; syncNativeWatchServers(); }
         let dirty=false;
         if(m.platform && this.s.platform!==m.platform){this.s.platform=m.platform;dirty=true;}
         this.desktop = m.desktop;
@@ -518,19 +545,29 @@ class Conn {
           refreshComputerStatus(this);
         }
         break;
+      case "activity":
+        if (typeof m.running === "number") { this.runningCount = m.running; syncNativeWatchServers(); }
+        break;
       case "pong": break;
-      case "threads":
+      case "threads": {
         mark("threads:" + this.s.id);
         this.threads = m.threads || [];this.groups=m.groups || [];
         store.set("threads:" + this.s.id, this.threads.filter((t) => !t.subagent).slice(0, 200));
+        if (Array.isArray(this.projects)) {
+          const knownCwds = new Set(this.projects.map((p) => p.cwd));
+          if (this.threads.some((t) => t.cwd && !knownCwds.has(t.cwd))) this.refreshProjects(true);
+        }
+        syncNativeWatchServers();
         scheduleRender();
         break;
+      }
       case "open": if (here) {
         mark("thread:" + m.meta.mode);
         if(S.firstSnapshot && !m.more)S.stick=!S.sheet;
         S.firstSnapshot=false;S.meta = m.meta; S.turns = m.turns; renderThread(m.more);
+        syncNativeWatchServers();
       } break;
-      case "meta": if (here) { S.meta = m.meta; renderMeta(); } break;
+      case "meta": if (here) { S.meta = m.meta; renderMeta(); syncNativeWatchServers(); } break;
       case "turn":
         if (!here) break;
         { const i = S.turns.findIndex((t) => t.key === m.turn.key); if (i >= 0) S.turns[i] = m.turn; else S.turns.push(m.turn); }
@@ -571,33 +608,87 @@ class Conn {
     }
   }
 }
+let appBackgrounded = false;
+function isServerActive(id) {
+  if (S.view === "thread" && S.sid) return id === S.sid;
+  if (S.machine && S.machine !== "all" && conns.has(S.machine)) return id === S.machine;
+  return true;
+}
+function runningServerIds() {
+  const ids = [];
+  for (const [id, c] of conns) {
+    if (c.dead) continue;
+    const active = (S.view === "thread" && S.sid === id && !!S.meta?.running) ||
+      (c.ok && (c.runningCount > 0 || (c.runningCount == null && Array.isArray(c.threads) && c.threads.some((t) => t.running))));
+    if (active) ids.push(id);
+  }
+  return ids;
+}
+function syncNativeWatchServers() {
+  if (!Native?.setRunningServers) return;
+  try { Native.setRunningServers(JSON.stringify(runningServerIds())); } catch {}
+}
+function syncActiveConns(showWait = false) {
+  if (appBackgrounded || document.visibilityState !== "visible") return;
+  for (const [id, c] of conns) {
+    if (c.dead) continue;
+    if (isServerActive(id)) {
+      if (c.paused || (!c.ws && !c.candidates.length && !c.timer)) {
+        c.paused = false;
+        c.backoff = 300;
+        c.connect(showWait);
+      }
+    } else if (!c.paused || c.ws || c.candidates.length || c.timer) {
+      c.pause();
+    }
+  }
+}
 function syncConns() {
   for (const [id, c] of conns) if (!S.servers.some((s) => s.id === id)) { c.close(); conns.delete(id); }
   for (const s of S.servers) {
     const c = conns.get(s.id);
-    if (!c) conns.set(s.id, new Conn(s));
-    else if (c.s.url !== s.url || c.s.token !== s.token || c.s.pin !== s.pin) { if(c.s.token!==s.token || c.s.pin!==s.pin)window.forgetComputerTranscripts?.(s.id);c.close(); conns.set(s.id, new Conn(s)); }
+    if (!c) conns.set(s.id, new Conn(s, false));
+    else if (c.s.url !== s.url || c.s.token !== s.token || c.s.pin !== s.pin) { if(c.s.token!==s.token || c.s.pin!==s.pin)window.forgetComputerTranscripts?.(s.id);c.close(); conns.set(s.id, new Conn(s, false)); }
     else c.s = s;
   }
-  if (S.machine !== "all" && !conns.has(S.machine)) S.machine = "all";
+  if (!S.machine || (S.machine !== "all" && !conns.has(S.machine))) S.machine = S.servers[0]?.id || "all";
+  syncActiveConns(true);
 }
 const conn = () => conns.get(S.sid);
-// Hidden for a while: drop the sockets so a backgrounded page costs nothing
-// (the Android watch service keeps notifications going). Reconnect on return.
+// Drop sockets quickly when backgrounded so idle tabs/apps cost nothing
+// (turn-scoped Android watch service handles active turns). Reconnect active host on return.
 let hiddenTimer = 0;
+function pauseAllConns() {
+  clearTimeout(hiddenTimer);
+  hiddenTimer = 0;
+  appBackgrounded = true;
+  syncNativeWatchServers();
+  for (const c of conns.values()) c.pause();
+}
+function resumeActiveConns() {
+  clearTimeout(hiddenTimer);
+  hiddenTimer = 0;
+  appBackgrounded = false;
+  if (Native) syncNativeDiscoveries();
+  syncActiveConns(false);
+}
+window.onAndroidBackground = pauseAllConns;
+window.onAndroidForeground = resumeActiveConns;
 document.addEventListener("visibilitychange", () => {
   clearTimeout(hiddenTimer);
   if (document.visibilityState !== "visible") {
-    hiddenTimer = setTimeout(() => { for (const c of conns.values()) c.pause(); }, 15000);
+    hiddenTimer = setTimeout(pauseAllConns, 3000);
     return;
   }
-  if (Native) syncNativeDiscoveries();
-  for (const c of conns.values()) if (c.paused || !c.ws || c.ws.readyState > 1) { c.paused = false; c.backoff = 300; c.connect(false); }
+  resumeActiveConns();
 });
+window.addEventListener("pagehide", pauseAllConns);
+document.addEventListener("freeze", pauseAllConns);
 function handleNetworkChange(detail = {}) {
   if (detail && detail.online === false) return;
   for (const c of conns.values()) {
     if (c.dead || c.paused) continue;
+    c.authProbed = false;
     if (!c.ok || !c.ws || c.ws.readyState > 1) {
       c.backoff = 300;
       c.connect(false);
@@ -781,6 +872,7 @@ function show(view) {
   for (const a of pageAnimations) a.cancel();
   pageAnimations = [];
   S.view = view;
+  if (typeof syncActiveConns === "function" && previous !== view) syncActiveConns(false);
   for (const v of ["providers", "home", "project", "thread"]) {
     $(v).classList.toggle("hidden", v !== view);
     $(v).inert = v !== view;
@@ -952,6 +1044,7 @@ $("machines").addEventListener("click", (e) => {
   if (!b) return;
   if (b.dataset.m === "+") { openSheet("macs"); return; }
   S.machine = b.dataset.m; store.set("machine", S.machine);
+  syncActiveConns(false);
   if (S.query) triggerSearch(S.query);
   else renderHome();
 });
@@ -1040,7 +1133,6 @@ function projectCardHTML(p) {
 }
 
 function renderHome() {
-  for (const c of conns.values()) c.refreshProjects(false);
   renderMachines();
   const list = $("home-list");
   const threads = allThreads();
@@ -1310,6 +1402,7 @@ function openThread(sidv, id, push, threadProvider) {
   $("t-title").closest('.thread-bar').classList.remove('title-expanded');
   restoreThreadAttachments();
   show("thread");
+  syncActiveConns(false);
   renderThreadHeader();
   $("t-status").className = "status hidden";
   $("t-ring").innerHTML = "";
@@ -4035,6 +4128,7 @@ const SHEETS = {
         const s = addServer({ url, token, name, custom: !!name, pin, alts });
         Native?.clearRelayPairing?.();
         S.machine = s.id; store.set("machine", s.id);
+        syncActiveConns(false);
         closeSheet(); renderHome();
         toast((existed ? "Updated " : "Paired With ") + (s.name || hostOf(s.url)));
       }
@@ -4064,6 +4158,7 @@ window.onQrScanResult = function (result) {
     const s = addServer({ url, token, name, custom: false, pin, alts });
     S.machine = s.id;
     store.set("machine", s.id);
+    syncActiveConns(false);
     if (S.sheet === "macs") closeSheet();
     renderHome();
     toast((existed ? "Updated " : "Paired With ") + (s.name || hostOf(s.url)));
@@ -4081,6 +4176,7 @@ window.onAndroidIntent = function () {
     const existed = findMatchingServer(it.url, it.token, it.pin || "", alts) >= 0;
     const s = addServer({ url: it.url, token: it.token, name: it.name || "", pin: it.pin || "", alts });
     S.machine = s.id; store.set("machine", s.id);
+    syncActiveConns(false);
     toast((existed ? "Updated " : "Paired With ") + (s.name || hostOf(s.url)));
     if (S.view === "home") renderHome();
   } else if (it.type === "thread" && it.thread) {
