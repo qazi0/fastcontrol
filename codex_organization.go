@@ -1,12 +1,13 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -45,31 +46,14 @@ func (r *OrganizationReader) Codex(db string, localIDs []string) (OrganizationSn
 }
 
 type codexOrganizationThread struct {
-	ID       string `json:"id"`
-	Title    string `json:"display_title"`
-	Project  string `json:"project_id"`
-	Section  string `json:"section_id"`
-	Position int    `json:"position"`
-	Archived int    `json:"archived"`
-	Source   string `json:"source"`
-	Kind     string `json:"thread_source"`
-}
-
-func organizationSQL(db, query string, out any) error {
-	b, err := sqliteJSON(db, query)
-	if err != nil {
-		return errors.New("could not read native Codex organization")
-	}
-	if len(b) > organizationStoreLimit {
-		return errors.New("Codex organization exceeds its size limit")
-	}
-	if len(b) == 0 {
-		b = []byte("[]")
-	}
-	if json.Unmarshal(b, out) != nil {
-		return errors.New("invalid native Codex organization result")
-	}
-	return nil
+	ID       string
+	Title    string
+	Project  string
+	Section  string
+	Position int
+	Archived int
+	Source   string
+	Kind     string
 }
 
 func loadCodexOrganization(db, legacy string, known map[string]bool) (OrganizationSnapshot, error) {
@@ -79,194 +63,290 @@ func loadCodexOrganization(db, legacy string, known map[string]bool) (Organizati
 	nativeGroups := map[string]bool{}
 	if db != "" {
 		if _, err := os.Stat(db); err == nil {
-			var tables []struct {
-				Name string `json:"name"`
-			}
-			if err = organizationSQL(db, `select name from sqlite_master where type='table' and name in ('threads','projects','project_roots','thread_sections','thread_spawn_edges')`, &tables); err != nil {
-				return s, err
-			}
-			has := map[string]bool{}
-			for _, t := range tables {
-				has[t.Name] = true
-			}
-			nativeProjects = has["projects"]
-			if has["projects"] {
-				var projects []struct {
-					ID, Name string
-					Position int
+			err = withReadOnlySQLite(context.Background(), db, func(ctx context.Context, conn *sql.DB) error {
+				has := map[string]bool{}
+				tRows, err := conn.QueryContext(ctx, `select name from sqlite_master where type='table' and name in ('threads','projects','project_roots','thread_sections','thread_spawn_edges')`)
+				if err != nil {
+					return errors.New("could not read native Codex organization")
 				}
-				if err = organizationSQL(db, `select id,name,position from projects order by position,id limit 20001`, &projects); err != nil {
-					return s, err
-				}
-				if len(projects) > organizationRowLimit {
-					return s, errors.New("too many native Codex projects")
-				}
-				for _, p := range projects {
-					if !organizationID(p.ID) {
-						continue
+				for tRows.Next() {
+					var name sql.NullString
+					if err := tRows.Scan(&name); err != nil {
+						tRows.Close()
+						return errors.New("could not read native Codex organization")
 					}
-					id := "codex:project:" + p.ID
-					nativeGroups[id] = true
-					s.Groups = append(s.Groups, OrganizationGroup{ID: id, Name: p.Name, Kind: "project", Order: p.Position})
+					has[name.String] = true
 				}
-			}
-			if has["project_roots"] {
-				var roots []struct {
-					ProjectID string `json:"project_id"`
-					Path      string `json:"path"`
+				if err := tRows.Err(); err != nil {
+					tRows.Close()
+					return errors.New("could not read native Codex organization")
 				}
-				if err = organizationSQL(db, `select project_id,path from project_roots order by project_id,position limit 20001`, &roots); err != nil {
-					return s, err
-				}
-				if len(roots) > organizationRowLimit {
-					return s, errors.New("too many native Codex project roots")
-				}
-				byGroup := map[string][]string{}
-				for _, root := range roots {
-					if root.Path != "" && len(root.Path) < 32768 {
-						byGroup["codex:project:"+root.ProjectID] = append(byGroup["codex:project:"+root.ProjectID], root.Path)
+				tRows.Close()
+
+				nativeProjects = has["projects"]
+				if has["projects"] {
+					pRows, err := conn.QueryContext(ctx, `select id,name,position from projects order by position,id limit 20001`)
+					if err != nil {
+						return errors.New("could not read native Codex organization")
 					}
-				}
-				for i := range s.Groups {
-					s.Groups[i].Roots = byGroup[s.Groups[i].ID]
-				}
-			}
-			if has["thread_sections"] {
-				var sections []struct{ ID, Name string }
-				if err = organizationSQL(db, `select id,name from thread_sections order by id limit 20001`, &sections); err != nil {
-					return s, err
-				}
-				if len(sections) > organizationRowLimit {
-					return s, errors.New("too many native Codex sections")
-				}
-				for i, g := range sections {
-					if organizationID(g.ID) {
-						id := "codex:section:" + g.ID
-						nativeGroups[id] = true
-						s.Groups = append(s.Groups, OrganizationGroup{ID: id, Name: g.Name, Kind: "group", Order: i})
-					}
-				}
-			}
-			if has["threads"] && len(known) > 0 {
-				nativeThreads = true
-				var columns []struct {
-					Name string `json:"name"`
-				}
-				if err = organizationSQL(db, `select name from pragma_table_info('threads')`, &columns); err != nil {
-					return s, err
-				}
-				cols := map[string]bool{}
-				for _, c := range columns {
-					cols[c.Name] = true
-				}
-				col := func(name, fallback string) string {
-					if cols[name] {
-						return name
-					}
-					return fallback
-				}
-				title := []string{}
-				for _, c := range []string{"name", "title"} {
-					if cols[c] {
-						title = append(title, "nullif("+c+",'')")
-					}
-				}
-				title = append(title, "''")
-				selects := []string{"id", "coalesce(" + strings.Join(title, ",") + ") as display_title", col("project_id", "''") + " as project_id", col("thread_section_id", "''") + " as section_id", col("section_position", "0") + " as position", col("archived", "0") + " as archived", col("source", "''") + " as source", col("thread_source", "''") + " as thread_source"}
-				// SQLite coalesce requires at least two arguments on older schemas.
-				if len(title) == 1 {
-					selects[1] = "'' as display_title"
-				}
-				ordered := make([]string, 0, len(known))
-				for id := range known {
-					ordered = append(ordered, id)
-				}
-				sort.Strings(ordered)
-				quoted := make([]string, 0, len(ordered))
-				for _, id := range ordered {
-					quoted = append(quoted, sqlQuote(id))
-				}
-				if len(quoted) > organizationRowLimit {
-					return s, errors.New("too many indexed Codex sessions")
-				}
-				query := "select " + strings.Join(selects, ",") + " from threads where id in (" + strings.Join(quoted, ",") + ") limit 20001"
-				var threads []codexOrganizationThread
-				if err = organizationSQL(db, query, &threads); err != nil {
-					return s, err
-				}
-				for _, t := range threads {
-					if !known[t.ID] {
-						continue
-					}
-					p := SessionPlacement{DisplayTitle: t.Title, Archived: t.Archived != 0, Position: t.Position}
-					project, section := "codex:project:"+t.Project, "codex:section:"+t.Section
-					if !p.Archived && nativeGroups[project] {
-						p.ProjectID = project
-						p.GroupIDs = append(p.GroupIDs, project)
-					}
-					if !p.Archived && nativeGroups[section] {
-						p.GroupIDs = append(p.GroupIDs, section)
-					}
-					var source struct {
-						Fork     string `json:"forked_from_id"`
-						Subagent struct {
-							Spawn struct {
-								Parent string `json:"parent_thread_id"`
-							} `json:"thread_spawn"`
-						} `json:"subagent"`
-					}
-					if json.Unmarshal([]byte(t.Source), &source) == nil {
-						if source.Fork != "" {
-							p.ParentID, p.Relation = source.Fork, "fork"
-						} else if source.Subagent.Spawn.Parent != "" {
-							p.ParentID, p.Relation = source.Subagent.Spawn.Parent, "subagent"
+					count := 0
+					for pRows.Next() {
+						var id, name sql.NullString
+						var pos sql.NullInt64
+						if err := pRows.Scan(&id, &name, &pos); err != nil {
+							pRows.Close()
+							return errors.New("could not read native Codex organization")
 						}
-					}
-					s.Placements[t.ID] = p
-				}
-				if has["thread_spawn_edges"] {
-					var edges []struct {
-						Parent string `json:"parent_thread_id"`
-						Child  string `json:"child_thread_id"`
-					}
-					query = `select parent_thread_id,child_thread_id from thread_spawn_edges where child_thread_id in (` + strings.Join(quoted, ",") + `) limit 20001`
-					if err = organizationSQL(db, query, &edges); err != nil {
-						return s, err
-					}
-					if len(edges) > organizationRowLimit {
-						return s, errors.New("too many Codex parent relations")
-					}
-					parents := map[string]string{}
-					ambiguous := map[string]bool{}
-					for _, edge := range edges {
-						if old := parents[edge.Child]; old != "" && old != edge.Parent {
-							ambiguous[edge.Child] = true
+						count++
+						if count > organizationRowLimit {
+							pRows.Close()
+							return errors.New("too many native Codex projects")
 						}
-						parents[edge.Child] = edge.Parent
-					}
-					kinds := map[string]string{}
-					sources := map[string]string{}
-					for _, t := range threads {
-						kinds[t.ID] = t.Kind
-						sources[t.ID] = t.Source
-					}
-					for id, parent := range parents {
-						p, ok := s.Placements[id]
-						if !ok || p.Relation == "fork" {
+						if !organizationID(id.String) {
 							continue
 						}
-						if ambiguous[id] {
-							p.ParentID, p.Relation = "", ""
-						} else {
-							isSubagent := p.Relation == "subagent"
-							p.ParentID, p.Relation = parent, "delegated"
-							if isSubagent || kinds[id] == "subagent" || kinds[id] == "guardian_review" || !codexFullChild(ThreadInfo{Kind: kinds[id], Source: sources[id]}) {
-								p.Relation = "subagent"
-							}
+						gid := "codex:project:" + id.String
+						nativeGroups[gid] = true
+						s.Groups = append(s.Groups, OrganizationGroup{ID: gid, Name: name.String, Kind: "project", Order: int(pos.Int64)})
+					}
+					if err := pRows.Err(); err != nil {
+						pRows.Close()
+						return errors.New("could not read native Codex organization")
+					}
+					pRows.Close()
+				}
+				if has["project_roots"] {
+					rRows, err := conn.QueryContext(ctx, `select project_id,path from project_roots order by project_id,position limit 20001`)
+					if err != nil {
+						return errors.New("could not read native Codex organization")
+					}
+					byGroup := map[string][]string{}
+					count := 0
+					for rRows.Next() {
+						var projectID, rootPath sql.NullString
+						if err := rRows.Scan(&projectID, &rootPath); err != nil {
+							rRows.Close()
+							return errors.New("could not read native Codex organization")
 						}
-						s.Placements[id] = p
+						count++
+						if count > organizationRowLimit {
+							rRows.Close()
+							return errors.New("too many native Codex project roots")
+						}
+						if rootPath.String != "" && len(rootPath.String) < 32768 {
+							gid := "codex:project:" + projectID.String
+							byGroup[gid] = append(byGroup[gid], rootPath.String)
+						}
+					}
+					if err := rRows.Err(); err != nil {
+						rRows.Close()
+						return errors.New("could not read native Codex organization")
+					}
+					rRows.Close()
+					for i := range s.Groups {
+						s.Groups[i].Roots = byGroup[s.Groups[i].ID]
 					}
 				}
+				if has["thread_sections"] {
+					sRows, err := conn.QueryContext(ctx, `select id,name from thread_sections order by id limit 20001`)
+					if err != nil {
+						return errors.New("could not read native Codex organization")
+					}
+					count := 0
+					for sRows.Next() {
+						var id, name sql.NullString
+						if err := sRows.Scan(&id, &name); err != nil {
+							sRows.Close()
+							return errors.New("could not read native Codex organization")
+						}
+						count++
+						if count > organizationRowLimit {
+							sRows.Close()
+							return errors.New("too many native Codex sections")
+						}
+						if organizationID(id.String) {
+							gid := "codex:section:" + id.String
+							nativeGroups[gid] = true
+							s.Groups = append(s.Groups, OrganizationGroup{ID: gid, Name: name.String, Kind: "group", Order: count - 1})
+						}
+					}
+					if err := sRows.Err(); err != nil {
+						sRows.Close()
+						return errors.New("could not read native Codex organization")
+					}
+					sRows.Close()
+				}
+				if has["threads"] && len(known) > 0 {
+					if len(known) > organizationRowLimit {
+						return errors.New("too many indexed Codex sessions")
+					}
+					nativeThreads = true
+					cRows, err := conn.QueryContext(ctx, `select name from pragma_table_info('threads')`)
+					if err != nil {
+						return errors.New("could not read native Codex organization")
+					}
+					cols := map[string]bool{}
+					for cRows.Next() {
+						var name sql.NullString
+						if err := cRows.Scan(&name); err != nil {
+							cRows.Close()
+							return errors.New("could not read native Codex organization")
+						}
+						cols[name.String] = true
+					}
+					if err := cRows.Err(); err != nil {
+						cRows.Close()
+						return errors.New("could not read native Codex organization")
+					}
+					cRows.Close()
+
+					col := func(name, fallback string) string {
+						if cols[name] {
+							return name
+						}
+						return fallback
+					}
+					title := []string{}
+					for _, c := range []string{"name", "title"} {
+						if cols[c] {
+							title = append(title, "nullif("+c+",'')")
+						}
+					}
+					title = append(title, "''")
+					selects := []string{
+						"id",
+						"coalesce(" + strings.Join(title, ",") + ") as display_title",
+						col("project_id", "''") + " as project_id",
+						col("thread_section_id", "''") + " as section_id",
+						col("section_position", "0") + " as position",
+						col("archived", "0") + " as archived",
+						col("source", "''") + " as source",
+						col("thread_source", "''") + " as thread_source",
+					}
+					// SQLite coalesce requires at least two arguments on older schemas.
+					if len(title) == 1 {
+						selects[1] = "'' as display_title"
+					}
+					query := "select " + strings.Join(selects, ",") + " from threads"
+					thRows, err := conn.QueryContext(ctx, query)
+					if err != nil {
+						return errors.New("could not read native Codex organization")
+					}
+					var threads []codexOrganizationThread
+					for thRows.Next() {
+						var id, displayTitle, projectID, sectionID, sourceRaw, kindRaw sql.NullString
+						var pos, archived sql.NullInt64
+						if err := thRows.Scan(&id, &displayTitle, &projectID, &sectionID, &pos, &archived, &sourceRaw, &kindRaw); err != nil {
+							thRows.Close()
+							return errors.New("could not read native Codex organization")
+						}
+						if !known[id.String] {
+							continue
+						}
+						t := codexOrganizationThread{
+							ID:       id.String,
+							Title:    displayTitle.String,
+							Project:  projectID.String,
+							Section:  sectionID.String,
+							Position: int(pos.Int64),
+							Archived: int(archived.Int64),
+							Source:   sourceRaw.String,
+							Kind:     kindRaw.String,
+						}
+						threads = append(threads, t)
+						p := SessionPlacement{DisplayTitle: t.Title, Archived: t.Archived != 0, Position: t.Position}
+						project, section := "codex:project:"+t.Project, "codex:section:"+t.Section
+						if !p.Archived && nativeGroups[project] {
+							p.ProjectID = project
+							p.GroupIDs = append(p.GroupIDs, project)
+						}
+						if !p.Archived && nativeGroups[section] {
+							p.GroupIDs = append(p.GroupIDs, section)
+						}
+						var source struct {
+							Fork     string `json:"forked_from_id"`
+							Subagent struct {
+								Spawn struct {
+									Parent string `json:"parent_thread_id"`
+								} `json:"thread_spawn"`
+							} `json:"subagent"`
+						}
+						if t.Source != "" && t.Source[0] == '{' && json.Unmarshal([]byte(t.Source), &source) == nil {
+							if source.Fork != "" {
+								p.ParentID, p.Relation = source.Fork, "fork"
+							} else if source.Subagent.Spawn.Parent != "" {
+								p.ParentID, p.Relation = source.Subagent.Spawn.Parent, "subagent"
+							}
+						}
+						s.Placements[t.ID] = p
+					}
+					if err := thRows.Err(); err != nil {
+						thRows.Close()
+						return errors.New("could not read native Codex organization")
+					}
+					thRows.Close()
+
+					if has["thread_spawn_edges"] {
+						eRows, err := conn.QueryContext(ctx, `select parent_thread_id,child_thread_id from thread_spawn_edges`)
+						if err != nil {
+							return errors.New("could not read native Codex organization")
+						}
+						parents := map[string]string{}
+						ambiguous := map[string]bool{}
+						edgeCount := 0
+						for eRows.Next() {
+							var parent, child sql.NullString
+							if err := eRows.Scan(&parent, &child); err != nil {
+								eRows.Close()
+								return errors.New("could not read native Codex organization")
+							}
+							if !known[child.String] {
+								continue
+							}
+							edgeCount++
+							if edgeCount > organizationRowLimit {
+								eRows.Close()
+								return errors.New("too many Codex parent relations")
+							}
+							if old := parents[child.String]; old != "" && old != parent.String {
+								ambiguous[child.String] = true
+							}
+							parents[child.String] = parent.String
+						}
+						if err := eRows.Err(); err != nil {
+							eRows.Close()
+							return errors.New("could not read native Codex organization")
+						}
+						eRows.Close()
+
+						kinds := map[string]string{}
+						sources := map[string]string{}
+						for _, t := range threads {
+							kinds[t.ID] = t.Kind
+							sources[t.ID] = t.Source
+						}
+						for id, parent := range parents {
+							p, ok := s.Placements[id]
+							if !ok || p.Relation == "fork" {
+								continue
+							}
+							if ambiguous[id] {
+								p.ParentID, p.Relation = "", ""
+							} else {
+								isSubagent := p.Relation == "subagent"
+								p.ParentID, p.Relation = parent, "delegated"
+								if isSubagent || kinds[id] == "subagent" || kinds[id] == "guardian_review" || !codexFullChild(ThreadInfo{Kind: kinds[id], Source: sources[id]}) {
+									p.Relation = "subagent"
+								}
+							}
+							s.Placements[id] = p
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return s, err
 			}
 		} else if !os.IsNotExist(err) {
 			return s, fmt.Errorf("inspect Codex organization: %w", err)

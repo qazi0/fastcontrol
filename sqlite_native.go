@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -16,6 +17,8 @@ import (
 
 const (
 	sqliteQueryTimeout         = 5 * time.Second
+	sqliteConnMaxIdleTime      = 20 * time.Second
+	sqlitePoolMaxEntries       = 16
 	sqliteReadOnlyQuery        = "mode=ro&_pragma=busy_timeout(1500)&_pragma=query_only(1)"
 	sqliteImmutableQuery       = "immutable=1&_pragma=query_only(1)"
 	sqliteErrCantOpen          = 14
@@ -27,6 +30,107 @@ const (
 	sqliteErrIOErrShmLock      = 5130 // SQLITE_IOERR_SHMLOCK
 	sqliteErrIOErrShmMap       = 5386 // SQLITE_IOERR_SHMMAP
 )
+
+type sqlitePoolKey struct {
+	path  string
+	query string
+}
+
+type sqlitePoolEntry struct {
+	db       *sql.DB
+	info     os.FileInfo
+	lastUsed time.Time
+}
+
+var (
+	sqlitePoolMu sync.Mutex
+	sqlitePool   = map[sqlitePoolKey]*sqlitePoolEntry{}
+)
+
+func getPooledReadOnlySQLite(absolute, query string, info os.FileInfo) (*sql.DB, error) {
+	key := sqlitePoolKey{path: absolute, query: query}
+	now := time.Now()
+	var toClose []*sql.DB
+
+	sqlitePoolMu.Lock()
+	if entry, ok := sqlitePool[key]; ok {
+		if entry.info != nil && os.SameFile(entry.info, info) {
+			entry.lastUsed = now
+			db := entry.db
+			sqlitePoolMu.Unlock()
+			return db, nil
+		}
+		delete(sqlitePool, key)
+		toClose = append(toClose, entry.db)
+	}
+	sqlitePoolMu.Unlock()
+
+	for _, old := range toClose {
+		_ = old.Close()
+	}
+
+	db, err := sql.Open("sqlite", sqliteFileURI(absolute, query))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(sqliteConnMaxIdleTime)
+
+	var evicted []*sql.DB
+	sqlitePoolMu.Lock()
+	if existing, ok := sqlitePool[key]; ok {
+		if existing.info != nil && os.SameFile(existing.info, info) {
+			existing.lastUsed = now
+			ret := existing.db
+			sqlitePoolMu.Unlock()
+			_ = db.Close()
+			return ret, nil
+		}
+		evicted = append(evicted, existing.db)
+	}
+	sqlitePool[key] = &sqlitePoolEntry{db: db, info: info, lastUsed: now}
+	for len(sqlitePool) > sqlitePoolMaxEntries {
+		var oldestKey sqlitePoolKey
+		var oldestTime time.Time
+		first := true
+		for k, e := range sqlitePool {
+			if k == key {
+				continue
+			}
+			if first || e.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastUsed
+				first = false
+			}
+		}
+		if first {
+			break
+		}
+		evicted = append(evicted, sqlitePool[oldestKey].db)
+		delete(sqlitePool, oldestKey)
+	}
+	sqlitePoolMu.Unlock()
+
+	for _, old := range evicted {
+		_ = old.Close()
+	}
+	return db, nil
+}
+
+func evictPooledReadOnlySQLite(absolute, query string, db *sql.DB) {
+	key := sqlitePoolKey{path: absolute, query: query}
+	var toClose *sql.DB
+	sqlitePoolMu.Lock()
+	if entry, ok := sqlitePool[key]; ok && (db == nil || entry.db == db) {
+		toClose = entry.db
+		delete(sqlitePool, key)
+	}
+	sqlitePoolMu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
 
 func sqliteFileURI(absolute, query string) string {
 	uriPath := filepath.ToSlash(absolute)
@@ -62,15 +166,18 @@ func shouldFallbackImmutable(err error) bool {
 	return false
 }
 
-// withReadOnlySQLite opens path read-only using the pure-Go SQLite driver,
-// runs fn within a bounded timeout, and closes the connection before returning
-// so no file descriptors or WAL locks linger across polls.
+// withReadOnlySQLite runs fn against a pooled read-only pure-Go SQLite
+// connection for path within a bounded timeout. Idle connections close after
+// sqliteConnMaxIdleTime so no file descriptors linger during dormancy.
 func withReadOnlySQLite(ctx context.Context, path string, fn func(context.Context, *sql.DB) error) error {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(absolute); err != nil {
+	info, err := os.Stat(absolute)
+	if err != nil {
+		evictPooledReadOnlySQLite(absolute, sqliteReadOnlyQuery, nil)
+		evictPooledReadOnlySQLite(absolute, sqliteImmutableQuery, nil)
 		return err
 	}
 	if ctx == nil {
@@ -83,13 +190,15 @@ func withReadOnlySQLite(ctx context.Context, path string, fn func(context.Contex
 	}
 
 	run := func(query string) error {
-		db, err := sql.Open("sqlite", sqliteFileURI(absolute, query))
+		db, err := getPooledReadOnlySQLite(absolute, query, info)
 		if err != nil {
 			return err
 		}
-		defer db.Close()
-		db.SetMaxOpenConns(1)
-		return fn(ctx, db)
+		err = fn(ctx, db)
+		if err != nil && shouldFallbackImmutable(err) {
+			evictPooledReadOnlySQLite(absolute, query, db)
+		}
+		return err
 	}
 
 	err = run(sqliteReadOnlyQuery)

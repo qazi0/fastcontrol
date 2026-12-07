@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
 func prepareProcess(cmd *exec.Cmd)                 { cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
@@ -59,14 +61,37 @@ func defaultRouteIP() string {
 	return ""
 }
 
+const hostNameCacheTTL = 10 * time.Minute
+
+var (
+	hostNameMu      sync.Mutex
+	hostNameCached  string
+	hostNameFetched time.Time
+)
+
 func hostName() string {
-	if out, err := exec.Command("/usr/sbin/scutil", "--get", "ComputerName").Output(); err == nil {
-		if n := strings.TrimSpace(string(out)); n != "" {
-			return n
-		}
+	hostNameMu.Lock()
+	if !hostNameFetched.IsZero() && time.Since(hostNameFetched) < hostNameCacheTTL {
+		cached := hostNameCached
+		hostNameMu.Unlock()
+		return cached
 	}
-	h, _ := os.Hostname()
-	return strings.TrimSuffix(h, ".local")
+	hostNameMu.Unlock()
+
+	name := ""
+	if out, err := exec.Command("/usr/sbin/scutil", "--get", "ComputerName").Output(); err == nil {
+		name = strings.TrimSpace(string(out))
+	}
+	if name == "" {
+		h, _ := os.Hostname()
+		name = strings.TrimSuffix(h, ".local")
+	}
+
+	hostNameMu.Lock()
+	hostNameCached = name
+	hostNameFetched = time.Now()
+	hostNameMu.Unlock()
+	return name
 }
 
 func windowsCodexBin() (string, error) { return "", errors.New("Windows Only") }

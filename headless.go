@@ -929,6 +929,9 @@ func (a *HeadlessCodex) sendTurn(id, text string, images []string) error {
 			a.publishLocked(id)
 		}
 		a.mu.Unlock()
+		if s := a.hub.session(id, true); s != nil {
+			s.beginUserTurn()
+		}
 	}
 	return err
 }

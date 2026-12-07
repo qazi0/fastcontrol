@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -14,22 +17,43 @@ func (m *ClaudeManager) requestRefresh() {
 	go func() { defer m.refreshJob.Store(false); m.refresh() }()
 }
 
-func codexOrganizationIDs(db string, fallback []ThreadInfo) []string {
-	var rows []struct {
-		ID string `json:"id"`
+func codexOrganizationStamps(home, db string) ([]organizationStamp, error) {
+	paths := []string{filepath.Join(home, ".codex", ".codex-global-state.json")}
+	if db != "" {
+		paths = append(paths, db, db+"-wal")
 	}
-	if data, err := sqliteJSON(db, `select id from threads where archived=0 and preview<>'' limit 20001`); err == nil && json.Unmarshal(data, &rows) == nil && len(rows) <= organizationRowLimit {
-		ids := make([]string, len(rows))
-		for i := range rows {
-			ids[i] = rows[i].ID
+	return organizationStamps(paths)
+}
+
+func codexOrganizationIDs(db string, fallback []ThreadInfo) []string {
+	var ids []string
+	err := withReadOnlySQLite(context.Background(), db, func(ctx context.Context, conn *sql.DB) error {
+		rows, err := conn.QueryContext(ctx, `select id from threads where archived=0 and preview<>'' limit 20001`)
+		if err != nil {
+			return err
 		}
+		defer rows.Close()
+		ids = make([]string, 0, 256)
+		for rows.Next() {
+			var id sql.NullString
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id.String)
+			if len(ids) > organizationRowLimit {
+				return errors.New("too many indexed Codex sessions")
+			}
+		}
+		return rows.Err()
+	})
+	if err == nil {
 		return ids
 	}
-	ids := make([]string, len(fallback))
+	out := make([]string, len(fallback))
 	for i := range fallback {
-		ids[i] = fallback[i].ID
+		out[i] = fallback[i].ID
 	}
-	return ids
+	return out
 }
 
 func organizationMembers(s OrganizationSnapshot, group string) (map[string]bool, bool) {

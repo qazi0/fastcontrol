@@ -121,3 +121,75 @@ func TestRolloutOwnerProbeFailureKeepsLastKnownState(t *testing.T) {
 		t.Fatal("temporary process-probe failure resurrected abandoned work")
 	}
 }
+
+func TestRolloutOwnerPermanentlyCachesDeadFileAndBacksOffOnFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dead.jsonl")
+	if err := os.WriteFile(path, []byte("started\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, _ := os.Stat(path)
+	probes := 0
+	cache := &rolloutOwnerCache{
+		entries: map[string]rolloutOwnerEvidence{},
+		pending: map[string]os.FileInfo{},
+		probe: func(paths []string) map[string]rolloutOwnerEvidence {
+			probes++
+			return map[string]rolloutOwnerEvidence{paths[0]: {known: true, alive: false}}
+		},
+	}
+	cache.refresh(map[string]os.FileInfo{path: info})
+	if probes != 1 {
+		t.Fatalf("expected 1 probe, got %d", probes)
+	}
+	// Expire checked timestamp; unchanged dead file must NOT be re-probed.
+	entry := cache.entries[path]
+	entry.checked = time.Time{}
+	cache.entries[path] = entry
+	cache.refresh(map[string]os.FileInfo{path: info})
+	if probes != 1 || cache.running(path, info) {
+		t.Fatalf("dead historical file was re-probed (probes=%d)", probes)
+	}
+
+	// Modifying the file invalidates the permanent dead cache and probes again.
+	if err := os.WriteFile(path, []byte("started\nmore\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info2, _ := os.Stat(path)
+	cache.refresh(map[string]os.FileInfo{path: info2})
+	if probes != 2 {
+		t.Fatalf("expected re-probe after file changed, got %d", probes)
+	}
+
+	// Failed probe (empty result) engages backoff and suppresses immediate retry.
+	failPath := filepath.Join(t.TempDir(), "fail.jsonl")
+	_ = os.WriteFile(failPath, []byte("started\n"), 0600)
+	failInfo, _ := os.Stat(failPath)
+	failProbes := 0
+	failCache := &rolloutOwnerCache{
+		entries: map[string]rolloutOwnerEvidence{},
+		pending: map[string]os.FileInfo{},
+		probe: func([]string) map[string]rolloutOwnerEvidence {
+			failProbes++
+			return map[string]rolloutOwnerEvidence{}
+		},
+	}
+	failCache.refresh(map[string]os.FileInfo{failPath: failInfo})
+	failCache.refresh(map[string]os.FileInfo{failPath: failInfo})
+	if failProbes != 1 {
+		t.Fatalf("expected backoff after probe failure, got %d probes", failProbes)
+	}
+}
+
+func TestConfirmThreadActivitySkipsOldFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ancient.jsonl")
+	if err := os.WriteFile(path, []byte("started\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(path, old, old)
+	threads := []ThreadInfo{{ID: "old", Running: true, Active: true, Rollout: path}}
+	confirmThreadActivity(threads)
+	if threads[0].Running || threads[0].Active || threads[0].LastErr != "Process exited" {
+		t.Fatalf("expected >24h rollout to be marked exited without probing, got %+v", threads[0])
+	}
+}

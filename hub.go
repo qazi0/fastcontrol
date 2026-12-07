@@ -19,11 +19,29 @@ const (
 	windowTurns       = 15
 	flushEvery        = 60 * time.Millisecond
 	pollEvery         = 300 * time.Millisecond
+	pollEveryIdle     = 1 * time.Second
 	followRetry       = 5 * time.Second
 	idleShutdown      = 60 * time.Second
 	ipcTimeout        = 15 * time.Second
 	turnSubmitTimeout = 45 * time.Second
+
+	listPollIdle      = 2 * time.Second
+	listPollActive    = 1 * time.Second
+	listFallbackEvery = 30 * time.Second
 )
+
+var listBackoffSteps = []time.Duration{
+	2 * time.Second,
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+}
+
+type fileStamp struct {
+	exists bool
+	mod    time.Time
+	size   int64
+}
 
 // ---- clients ----
 
@@ -68,6 +86,10 @@ type Hub struct {
 	db           string
 
 	listMu      sync.Mutex  // serializes refreshList
+	orgDB       string      // guarded by listMu
+	orgStamps   []organizationStamp // guarded by listMu
+	orgBase     OrganizationSnapshot // guarded by listMu
+	orgCached   bool        // guarded by listMu
 	listRefresh atomic.Bool // coalesces client and session refresh requests
 	addrs       []string    // successful non-loopback listeners, guarded by mu
 
@@ -84,9 +106,34 @@ type Hub struct {
 func NewHub(ipc *IPCClient, db string) *Hub {
 	home, _ := os.UserHomeDir()
 	h := &Hub{activity: NewActivityGate(defaultDormancyGrace), organization: NewOrganizationReader(home), links: newSessionLinks(filepath.Join(home, ".fastcontrol/codex-forks.json")), recovery: newRecoveryManager(home), ipc: ipc, db: db, clients: map[*Client]bool{}, sessions: map[string]*Session{}, execs: map[string]*execRun{}}
-	ipc.OnBroadcast = h.onBroadcast
-	ipc.OnReset = h.onReset
+	if ipc != nil {
+		ipc.OnBroadcast = h.onBroadcast
+		ipc.OnReset = h.onReset
+	}
+	h.activity.OnTurnCountChange(func(count int) {
+		h.broadcastActivity(count)
+	})
+	h.activity.OnStateChange(func(active bool) {
+		if !active {
+			go h.updateWatch(nil)
+		}
+	})
 	return h
+}
+
+func (h *Hub) broadcastActivity(count int) {
+	b := mustJSON(map[string]any{"t": "activity", "running": count})
+	h.mu.Lock()
+	var cs []*Client
+	for c := range h.clients {
+		if c.events || c.eventsOnly {
+			cs = append(cs, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range cs {
+		c.push(b)
+	}
 }
 
 func (h *Hub) onBroadcast(f *ipcFrame) {
@@ -162,10 +209,17 @@ func (h *Hub) registerClient(c *Client, buildHello func(addrs []string) []byte) 
 		c.push(lj)
 	}
 	h.mu.Unlock()
+	if !c.eventsOnly {
+		h.AddForeground(1)
+		if lj == nil && (h.db != "" || h.headless != nil) {
+			h.requestListRefresh()
+		}
+	}
 }
 
 func (h *Hub) removeClient(c *Client) {
 	h.mu.Lock()
+	_, existed := h.clients[c]
 	delete(h.clients, c)
 	var subs []*Session
 	for id := range c.subs {
@@ -174,6 +228,9 @@ func (h *Hub) removeClient(c *Client) {
 		}
 	}
 	h.mu.Unlock()
+	if existed && !c.eventsOnly {
+		h.AddForeground(-1)
+	}
 	if h.claude != nil {
 		h.claude.removeClient(c)
 	}
@@ -188,28 +245,71 @@ func (h *Hub) removeClient(c *Client) {
 	}
 }
 
+func (h *Hub) dbStamp() [2]fileStamp {
+	var out [2]fileStamp
+	if h.db == "" {
+		return out
+	}
+	for i, f := range []string{h.db, h.db + "-wal"} {
+		if st, err := os.Stat(f); err == nil {
+			out[i] = fileStamp{exists: true, mod: st.ModTime(), size: st.Size()}
+		}
+	}
+	return out
+}
+
 // RunList refreshes the thread list and pushes it to clients when it changes.
 func (h *Hub) RunList(ctx context.Context) {
-	var lastMod time.Time
+	var lastStamp [2]fileStamp
+	var hasStamp bool
 	var lastFull time.Time
-	t := time.NewTicker(700 * time.Millisecond)
-	defer t.Stop()
+	errCount := 0
 	for {
-		mod := time.Time{}
-		for _, f := range []string{h.db, h.db + "-wal"} {
-			if st, err := os.Stat(f); err == nil && st.ModTime().After(mod) {
-				mod = st.ModTime()
+		if ctx.Err() != nil {
+			return
+		}
+		woke := false
+		if !h.IsActive() {
+			if !h.WaitActive(ctx) {
+				return
+			}
+			woke = true
+		}
+		stamp := h.dbStamp()
+		stale := !hasStamp || stamp != lastStamp || lastFull.IsZero() || time.Since(lastFull) >= listFallbackEvery || h.runningRolloutsChanged()
+		if woke && time.Since(lastFull) >= listPollIdle {
+			stale = true
+		}
+		var wait time.Duration
+		if stale {
+			err := h.refreshListErr()
+			lastFull = time.Now()
+			if err != nil {
+				idx := errCount
+				if idx >= len(listBackoffSteps) {
+					idx = len(listBackoffSteps) - 1
+				}
+				wait = listBackoffSteps[idx]
+				errCount++
+			} else {
+				errCount = 0
+				lastStamp = stamp
+				hasStamp = true
 			}
 		}
-		if mod != lastMod || time.Since(lastFull) > 5*time.Second || h.runningRolloutsChanged() {
-			lastMod = mod
-			lastFull = time.Now()
-			h.refreshList()
+		if wait == 0 {
+			if h.ActiveTurnCount() > 0 {
+				wait = listPollActive
+			} else {
+				wait = listPollIdle
+			}
 		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-t.C:
+		case <-timer.C:
 		}
 	}
 }
@@ -224,6 +324,10 @@ func (h *Hub) requestListRefresh() {
 }
 
 func (h *Hub) refreshList() {
+	_ = h.refreshListErr()
+}
+
+func (h *Hub) refreshListErr() error {
 	h.listMu.Lock()
 	defer h.listMu.Unlock()
 	var ts []ThreadInfo
@@ -237,12 +341,24 @@ func (h *Hub) refreshList() {
 	}
 	if err != nil {
 		log.Printf("thread list: %v", err)
-		return
+		return err
 	}
 	organization := emptyOrganization()
 	if h.organization != nil && h.db != "" && len(ts) > 0 {
-		ids := codexOrganizationIDs(h.db, ts)
-		organization, _ = h.organization.Codex(h.db, ids)
+		stamps, stampErr := codexOrganizationStamps(h.organization.home, h.db)
+		if h.orgCached && h.orgDB == h.db && stampErr == nil && sameOrganizationStamps(h.orgStamps, stamps) {
+			organization = cloneOrganization(h.orgBase)
+		} else {
+			ids := codexOrganizationIDs(h.db, ts)
+			var orgErr error
+			organization, orgErr = h.organization.Codex(h.db, ids)
+			if orgErr == nil && stampErr == nil {
+				h.orgBase = cloneOrganization(organization)
+				h.orgStamps = stamps
+				h.orgDB = h.db
+				h.orgCached = true
+			}
+		}
 		h.links.apply(&organization)
 		ts = applyThreadOrganization(ts, organization)
 	}
@@ -288,6 +404,7 @@ func (h *Hub) refreshList() {
 	}
 	h.emit(events)
 	h.updateWatch(watch)
+	return nil
 }
 
 func (h *Hub) threadInfo(id string) (ThreadInfo, bool) {
@@ -367,6 +484,9 @@ func (h *Hub) handle(c *Client, raw []byte) {
 	if route.Op == "ping" {
 		c.push(mustJSON(map[string]any{"t": "pong"}))
 		return
+	}
+	if route.Op != "events" {
+		h.TouchActivity()
 	}
 	if route.Op == "recover" {
 		decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -499,7 +619,9 @@ func (h *Hub) handle(c *Client, raw []byte) {
 		c.events = m.On
 		h.mu.Unlock()
 		ack(nil, nil)
-		go h.refreshList() // starts or stops auto-following running threads
+		if h.IsActive() {
+			h.requestListRefresh() // starts or stops auto-following running threads
+		}
 	case "models":
 		def := defaultModel()
 		c.push(mustJSON(map[string]any{"t": "models", "models": listModels(), "default": def}))
@@ -567,7 +689,13 @@ func (h *Hub) handle(c *Client, raw []byte) {
 		}()
 	case "new":
 		go func() {
+			h.AddActiveTurn(1)
 			id, err := h.newThread(m.Cwd, m.Text, deref(m.Model), deref(m.Effort), m.Images)
+			if err != nil {
+				h.AddActiveTurn(-1)
+			} else {
+				h.trackExecTurn(id)
+			}
 			ack(err, map[string]any{"thread": id})
 		}()
 	case "rename":
@@ -629,6 +757,24 @@ func (h *Hub) handle(c *Client, raw []byte) {
 	}
 }
 
+func (h *Hub) trackExecTurn(id string) {
+	x := h.execFor(id)
+	if x == nil {
+		h.AddActiveTurn(-1)
+		return
+	}
+	go func() {
+		defer h.AddActiveTurn(-1)
+		t := time.NewTicker(500 * time.Millisecond)
+		defer t.Stop()
+		for range t.C {
+			if !x.running() {
+				return
+			}
+		}
+	}()
+}
+
 func deref(s *string) string {
 	if s == nil {
 		return ""
@@ -650,15 +796,18 @@ type Session struct {
 	cmds      chan func()
 	resync    chan struct{}
 
-	mu        sync.Mutex // guards subs, the list-state fields and watch, which other goroutines read
-	subs      map[*Client]bool
-	live      bool
-	metaKnown bool
-	run_      bool
-	attn      bool   // waiting on an approval or a question
-	attnMsg   string // what it is waiting on, for notifications
-	turnAt    int64
-	watch     bool // kept following for notifications even with no viewer
+	mu                  sync.Mutex // guards subs, the list-state fields, watch, and user-turn tracking
+	subs                map[*Client]bool
+	live                bool
+	metaKnown           bool
+	run_                bool
+	attn                bool   // waiting on an approval or a question
+	attnMsg             string // what it is waiting on, for notifications
+	turnAt              int64
+	watch               bool // kept following for notifications even with no viewer
+	userTurnActive      bool
+	userTurnSeenRunning bool
+	userTurnStartedAt   time.Time
 
 	// Owned by the run goroutine.
 	owner               string
@@ -727,10 +876,64 @@ func (s *Session) publishMeta(m Meta) {
 	if m.TurnAt != 0 {
 		s.turnAt = m.TurnAt
 	}
+	releaseTurn := false
+	if s.userTurnActive {
+		if m.Running {
+			s.userTurnSeenRunning = true
+		} else if s.userTurnSeenRunning || time.Since(s.userTurnStartedAt) > 15*time.Second {
+			s.userTurnActive = false
+			s.userTurnSeenRunning = false
+			releaseTurn = true
+		}
+	}
 	s.mu.Unlock()
+	if releaseTurn {
+		s.hub.AddActiveTurn(-1)
+	}
 	if changed {
 		s.hub.requestListRefresh()
 	}
+}
+
+func (s *Session) beginUserTurn() {
+	s.mu.Lock()
+	inc := !s.userTurnActive
+	s.userTurnActive = true
+	s.userTurnSeenRunning = s.run_
+	s.userTurnStartedAt = time.Now()
+	s.mu.Unlock()
+	if inc {
+		s.hub.AddActiveTurn(1)
+	}
+}
+
+func (s *Session) endUserTurn() {
+	s.mu.Lock()
+	dec := s.userTurnActive
+	s.userTurnActive = false
+	s.userTurnSeenRunning = false
+	s.mu.Unlock()
+	if dec {
+		s.hub.AddActiveTurn(-1)
+	}
+}
+
+func (s *Session) canFollow() bool {
+	return s.hub.headless != nil || (s.hub.ipc != nil && s.hub.ipc.ClientID() != "")
+}
+
+func (s *Session) hasDirty() bool {
+	return s.dirtyOrd || s.dirtyMeta || len(s.dirtyT) > 0 || len(s.dirtyI) > 0 || len(s.dirtyH) > 0
+}
+
+func (s *Session) isRunning() bool {
+	s.mu.Lock()
+	r := s.run_ || s.userTurnActive
+	s.mu.Unlock()
+	if r {
+		return true
+	}
+	return s.rv != nil && s.rv.running()
 }
 
 func (s *Session) setWatch(on bool) {
@@ -874,15 +1077,47 @@ func (s *Session) openMessage() []byte {
 
 func (s *Session) run() {
 	defer s.hub.dropSession(s)
+	defer s.endUserTurn()
 	s.rv = newRolloutView(s.rollout)
 	if err := s.rv.load(); err != nil {
 		log.Printf("session %s: rollout: %v", s.id, err)
 	}
-	go s.tryFollow()
+	if s.canFollow() {
+		go s.tryFollow()
+	} else {
+		s.connecting = false
+	}
 
-	flush := time.NewTicker(flushEvery)
-	poll := time.NewTicker(pollEvery)
-	defer flush.Stop()
+	var flushTimer *time.Timer
+	var flushC <-chan time.Time
+	armFlush := func() {
+		if s.state == nil || !s.hasDirty() || flushTimer != nil {
+			return
+		}
+		flushTimer = time.NewTimer(flushEvery)
+		flushC = flushTimer.C
+	}
+	stopFlush := func() {
+		if flushTimer != nil {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushTimer = nil
+			flushC = nil
+		}
+	}
+	defer stopFlush()
+
+	nextPoll := func() time.Duration {
+		if s.isRunning() {
+			return pollEvery
+		}
+		return pollEveryIdle
+	}
+	poll := time.NewTimer(nextPoll())
 	defer poll.Stop()
 	idleSince := time.Time{}
 
@@ -890,19 +1125,30 @@ func (s *Session) run() {
 		select {
 		case f := <-s.inbox:
 			s.onFrame(f)
+			if s.state != nil && s.hasDirty() {
+				armFlush()
+			} else {
+				stopFlush()
+			}
 		case who := <-s.ownerGone:
 			if who == "*" || who == s.owner {
+				stopFlush()
 				s.dropLive()
 			}
 		case fn := <-s.cmds:
 			fn()
+			if s.state != nil && s.hasDirty() {
+				armFlush()
+			}
 		case <-s.resync:
 			if s.hub.headless != nil {
 				go s.hub.headless.attach(s)
 			} else if s.owner != "" {
 				s.follow(s.owner, true)
 			}
-		case <-flush.C:
+		case <-flushC:
+			flushTimer = nil
+			flushC = nil
 			s.flush()
 		case <-poll.C:
 			s.mu.Lock()
@@ -910,26 +1156,35 @@ func (s *Session) run() {
 			if s.watch {
 				n++
 			}
+			if s.userTurnActive {
+				n++
+			}
 			s.mu.Unlock()
 			if n == 0 && len(s.waiters) == 0 {
+				if !s.hub.IsActive() {
+					s.unfollow()
+					return
+				}
 				if idleSince.IsZero() {
 					idleSince = time.Now()
 				} else if time.Since(idleSince) > idleShutdown {
 					s.unfollow()
 					return
 				}
+				poll.Reset(pollEveryIdle)
 				continue
 			}
 			idleSince = time.Time{}
-			if s.awaitingSnapshot && time.Since(s.followAt) >= ipcTimeout && time.Since(s.lastTry) > followRetry {
+			if s.awaitingSnapshot && time.Since(s.followAt) >= ipcTimeout && time.Since(s.lastTry) > followRetry && s.canFollow() {
 				go s.tryFollow()
 			}
 			if s.state == nil {
 				s.pollRollout()
-				if time.Since(s.lastTry) > followRetry {
+				if time.Since(s.lastTry) > followRetry && s.canFollow() {
 					go s.tryFollow()
 				}
 			}
+			poll.Reset(nextPoll())
 		}
 	}
 }
@@ -1239,6 +1494,19 @@ func (s *Session) sendMeta() {
 }
 
 func (s *Session) pollRollout() {
+	if s.rv == nil || s.rollout == "" {
+		return
+	}
+	st, err := os.Stat(s.rollout)
+	if err != nil {
+		return
+	}
+	if st.Size() <= s.rv.offset {
+		if s.rv.running() || s.listState().running {
+			s.sendMeta()
+		}
+		return
+	}
 	ch, err := s.rv.poll()
 	if err != nil {
 		return
@@ -1360,6 +1628,9 @@ func (s *Session) sendMessage(text string, images []string) error {
 			"clientUserMessageId": msgID,
 		}, li.owner, turnSubmitTimeout, nil)
 		log.Printf("session %s: steer acknowledgement after %s (failed=%t)", s.id, time.Since(started).Round(time.Millisecond), err != nil)
+		if err == nil {
+			s.beginUserTurn()
+		}
 		return err
 	}
 	_, err = s.hub.ipc.Request("thread-follower-start-turn", map[string]any{
@@ -1369,6 +1640,9 @@ func (s *Session) sendMessage(text string, images []string) error {
 			"context": map[string]any{},
 		},
 	}, li.owner, turnSubmitTimeout, nil)
+	if err == nil {
+		s.beginUserTurn()
+	}
 	return err
 }
 

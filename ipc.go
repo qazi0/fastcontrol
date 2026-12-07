@@ -79,12 +79,13 @@ type ipcFrame struct {
 
 const (
 	ipcInitialBackoff    = 500 * time.Millisecond
-	ipcMaxBackoff        = 5 * time.Second
+	ipcMaxBackoff        = 30 * time.Second
 	ipcRepeatLogInterval = time.Hour
 )
 
 type IPCClient struct {
-	path string
+	path     string
+	activity *ActivityGate
 
 	mu       sync.Mutex
 	conn     net.Conn
@@ -105,6 +106,26 @@ type IPCClient struct {
 	OnBroadcast func(f *ipcFrame)
 	// OnReset fires after the socket drops; followers must re-subscribe.
 	OnReset func()
+}
+
+func (c *IPCClient) SetActivity(gate *ActivityGate) {
+	c.activity = gate
+	if gate != nil {
+		gate.OnStateChange(func(active bool) {
+			if !active {
+				c.closeConn()
+			}
+		})
+	}
+}
+
+func (c *IPCClient) closeConn() {
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close()
+	}
 }
 
 func defaultIPCPath() string {
@@ -203,6 +224,11 @@ func (c *IPCClient) Run() {
 	c.run(context.Background())
 }
 
+// RunContext connects and reconnects until ctx is canceled.
+func (c *IPCClient) RunContext(ctx context.Context) {
+	c.run(ctx)
+}
+
 func (c *IPCClient) run(ctx context.Context) {
 	nowFn := c.now
 	if nowFn == nil {
@@ -238,11 +264,18 @@ func (c *IPCClient) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if c.activity != nil && !c.activity.IsActive() {
+			if !c.activity.WaitActive(ctx) {
+				return
+			}
+			backoff = initialBackoff
+		}
 		connected, err := c.session(ctx, logState)
 		if connected {
 			backoff = initialBackoff
 		}
-		if err != nil && ctx.Err() == nil {
+		dormant := c.activity != nil && !c.activity.IsActive()
+		if err != nil && ctx.Err() == nil && !dormant {
 			logState.onError(err, connected)
 		}
 		c.mu.Lock()
@@ -264,6 +297,9 @@ func (c *IPCClient) run(ctx context.Context) {
 		}
 		if ctx.Err() != nil {
 			return
+		}
+		if c.activity != nil && !c.activity.IsActive() {
+			continue
 		}
 		timer := time.NewTimer(backoff)
 		select {

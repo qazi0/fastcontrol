@@ -151,10 +151,11 @@ func main() {
 
 	ipc := NewIPCClient(*ipcPath)
 	hub := NewHub(ipc, db)
+	ipc.SetActivity(hub.activity)
 	if runtime.GOOS == "linux" {
 		hub.headless = newHeadlessCodex(hub)
 	} else {
-		go ipc.Run()
+		go ipc.RunContext(runCtx)
 	}
 	hub.claude = newClaudeManager(hub)
 	go hub.claude.run(runCtx)
@@ -170,7 +171,6 @@ func main() {
 		defer close(grokDone)
 		hub.grok.run(runCtx)
 	}()
-	hub.refreshList()
 	go hub.RunList(runCtx)
 
 	sub, _ := fs.Sub(webFS, "web")
@@ -192,6 +192,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	speech := newSpeech()
@@ -201,6 +202,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		usage.serve(w, r)
 	}))
 	mux.HandleFunc("/image", cors(func(w http.ResponseWriter, r *http.Request) {
@@ -208,6 +210,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		serveImage(w, r)
 	}))
 	mux.HandleFunc("/audio", cors(func(w http.ResponseWriter, r *http.Request) {
@@ -215,6 +218,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		serveAudio(w, r)
 	}))
 	mux.HandleFunc("/file", cors(func(w http.ResponseWriter, r *http.Request) {
@@ -222,6 +226,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		serveFile(w, r)
 	}))
 	mux.HandleFunc("/speech/install", cors(func(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +234,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		speech.serveInstall(w, r)
 	}))
 	mux.HandleFunc("/transcribe", cors(func(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +242,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		speech.serve(w, r)
 	}))
 	mux.HandleFunc("/upload", cors(func(w http.ResponseWriter, r *http.Request) {
@@ -243,6 +250,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST a file", http.StatusMethodNotAllowed)
 			return
@@ -306,6 +314,7 @@ func main() {
 			http.Error(w, "bad token", http.StatusUnauthorized)
 			return
 		}
+		hub.TouchActivity()
 		if r.Method != "GET" {
 			http.Error(w, "GET required", http.StatusMethodNotAllowed)
 			return
@@ -328,6 +337,7 @@ func main() {
 	})
 	defer mdns.Close()
 	network := newRelayListeners(srv, *port, tlsConfig, identity, hub.setAddresses)
+	network.activity = hub.activity
 	network.hostnames = hostResolver
 	network.onLANState = mdns.SetLANState
 	network.reconcile(resolve())
@@ -396,6 +406,7 @@ func serveClient(ctx context.Context, hub *Hub, conn *websocket.Conn, eventsOnly
 			"platform":      runtime.GOOS,
 			"recoveryPeers": recoveryPeers,
 			"providers":     providers,
+			"running":       hub.ActiveTurnCount(),
 		})
 	})
 	defer hub.removeClient(c)

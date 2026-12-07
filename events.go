@@ -81,7 +81,7 @@ func (h *Hub) diffStates(ts []ThreadInfo) (events []event, watch []string) {
 		}
 	}
 	h.prev = next
-	if listening {
+	if listening && h.IsActive() {
 		sort.Slice(running, func(i, j int) bool { return running[i].Recency > running[j].Recency })
 		for i, t := range running {
 			if i == maxWatched {

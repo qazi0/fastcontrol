@@ -2,10 +2,15 @@ package main
 
 import (
 	"os"
-	"runtime"
 	"sort"
 	"sync"
 	"time"
+)
+
+const (
+	maxRolloutProbeAge     = 24 * time.Hour
+	probeInitialBackoff    = 10 * time.Second
+	probeMaxBackoff        = 60 * time.Second
 )
 
 type rolloutOwnerEvidence struct {
@@ -15,21 +20,20 @@ type rolloutOwnerEvidence struct {
 	known   bool
 }
 type rolloutOwnerCache struct {
-	mu      sync.Mutex
-	probeMu sync.Mutex
-	entries map[string]rolloutOwnerEvidence
-	pending map[string]os.FileInfo
-	working bool
-	probe   func([]string) map[string]rolloutOwnerEvidence
+	mu                sync.Mutex
+	probeMu           sync.Mutex
+	entries           map[string]rolloutOwnerEvidence
+	pending           map[string]os.FileInfo
+	working           bool
+	probe             func([]string) map[string]rolloutOwnerEvidence
+	probeFailures     int
+	probeBackoffUntil time.Time
 }
 
 var rolloutOwners = &rolloutOwnerCache{entries: map[string]rolloutOwnerEvidence{}, pending: map[string]os.FileInfo{}, probe: platformRolloutOwners}
 
 func ownerEvidenceTTL() time.Duration {
-	if runtime.GOOS == "windows" {
-		return 15 * time.Second
-	}
-	return 3 * time.Second
+	return 30 * time.Second
 }
 
 func sameRolloutFile(a, b os.FileInfo) bool {
@@ -39,21 +43,34 @@ func sameRolloutFile(a, b os.FileInfo) bool {
 // Only list reads wait for a cold owner probe. Session goroutines consume the
 // last immutable evidence and queue refreshes, so controls never wait on lsof.
 func (c *rolloutOwnerCache) refresh(files map[string]os.FileInfo) {
+	if len(files) == 0 {
+		return
+	}
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
+	if !c.probeBackoffUntil.IsZero() && time.Now().Before(c.probeBackoffUntil) {
+		return
+	}
 	needed := map[string]os.FileInfo{}
 	c.mu.Lock()
 	for path, info := range files {
 		old := c.entries[path]
-		if !sameRolloutFile(old.file, info) || time.Since(old.checked) > ownerEvidenceTTL() {
-			if info != nil {
-				// On Windows, os.SameFile loads file identity lazily by path;
-				// resolve it before probing so replacements during the probe
-				// cannot inherit stale owner evidence.
-				_ = os.SameFile(info, info)
+		if sameRolloutFile(old.file, info) {
+			if old.known && !old.alive {
+				// Permanently cached dead for this (path, mtime, size).
+				continue
 			}
-			needed[path] = info
+			if time.Since(old.checked) <= ownerEvidenceTTL() {
+				continue
+			}
 		}
+		if info != nil {
+			// On Windows, os.SameFile loads file identity lazily by path;
+			// resolve it before probing so replacements during the probe
+			// cannot inherit stale owner evidence.
+			_ = os.SameFile(info, info)
+		}
+		needed[path] = info
 	}
 	c.mu.Unlock()
 	if len(needed) == 0 {
@@ -64,6 +81,24 @@ func (c *rolloutOwnerCache) refresh(files map[string]os.FileInfo) {
 		paths = append(paths, path)
 	}
 	results := c.probe(paths)
+	anyKnown := false
+	for _, r := range results {
+		if r.known {
+			anyKnown = true
+			break
+		}
+	}
+	if !anyKnown {
+		c.probeFailures++
+		backoff := probeInitialBackoff << min(c.probeFailures-1, 3)
+		if backoff > probeMaxBackoff {
+			backoff = probeMaxBackoff
+		}
+		c.probeBackoffUntil = time.Now().Add(backoff)
+	} else {
+		c.probeFailures = 0
+		c.probeBackoffUntil = time.Time{}
+	}
 	checked := time.Now()
 	updates := map[string]rolloutOwnerEvidence{}
 	for path, info := range needed {
@@ -102,6 +137,10 @@ func (c *rolloutOwnerCache) running(path string, info os.FileInfo) bool {
 	defer c.mu.Unlock()
 	entry := c.entries[path]
 	valid := sameRolloutFile(entry.file, info)
+	if valid && entry.known && !entry.alive {
+		// Dead historical file with unchanged (mtime, size): never re-probe.
+		return false
+	}
 	if !valid || time.Since(entry.checked) > ownerEvidenceTTL() {
 		c.pending[path] = info
 		if !c.working {
@@ -143,9 +182,19 @@ func confirmThreadActivity(threads []ThreadInfo) {
 			thread.Active = false
 			continue
 		}
-		if time.Since(info.ModTime()) > time.Minute {
+		age := time.Since(info.ModTime())
+		if age > maxRolloutProbeAge {
+			thread.Running = false
+			thread.Active = false
+			thread.LastErr = "Process exited"
+			continue
+		}
+		if age > time.Minute {
 			files[thread.Rollout] = info
 		}
+	}
+	if len(files) == 0 {
+		return
 	}
 	rolloutOwners.refresh(files)
 	for i := range threads {
@@ -163,5 +212,15 @@ func liveRolloutRunning(path string, started bool) bool {
 		return false
 	}
 	info, err := os.Stat(path)
-	return err == nil && (time.Since(info.ModTime()) <= time.Minute || rolloutOwners.running(path, info))
+	if err != nil {
+		return false
+	}
+	age := time.Since(info.ModTime())
+	if age <= time.Minute {
+		return true
+	}
+	if age > maxRolloutProbeAge {
+		return false
+	}
+	return rolloutOwners.running(path, info)
 }
