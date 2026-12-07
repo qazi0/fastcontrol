@@ -23,9 +23,23 @@ type claudeWorkEntry struct {
 	Info                  ThreadInfo
 	Root, Path, Directory string
 }
+type claudeWorkListCacheEntry struct {
+	parentRunning bool
+	fetchedAt     time.Time
+	entries       []claudeWorkEntry
+}
+type claudeWorkListFlight struct {
+	done    chan struct{}
+	entries []claudeWorkEntry
+	err     error
+}
 type claudeWorkWatch struct {
 	Gate               *sync.Mutex // serializes discovery and publication for this view
 	Parent             string
+	ParentPath         string
+	ParentFile         os.FileInfo
+	ParentRunning      bool
+	Work               claudeWorkEntry
 	Window, Generation int
 	File               os.FileInfo
 	State              string
@@ -295,17 +309,111 @@ func claudeTaskOutput(ref claudeWorkRef) string {
 	}
 	return ""
 }
+func (m *ClaudeManager) workParentRunning(root string) bool {
+	m.mu.Lock()
+	active := m.active[root]
+	run := m.runs[root]
+	m.mu.Unlock()
+	// Background workers continue while their owning session is idle.
+	parentRunning := active.present()
+	if run != nil {
+		run.mu.Lock()
+		parentRunning = run.alive
+		run.mu.Unlock()
+	}
+	return parentRunning
+}
+
+func (m *ClaudeManager) notifyWorkWatch() {
+	m.mu.Lock()
+	ch := m.workWake
+	if ch == nil {
+		ch = make(chan struct{}, 1)
+		m.workWake = ch
+	}
+	m.mu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (m *ClaudeManager) hasWorkWatches() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, items := range m.workWatch {
+		if len(items) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *ClaudeManager) listWork(parent string) ([]ThreadInfo, error) {
-	entries, err := m.workEntries(parent)
+	root, _, err := m.workRoot(parent)
 	if err != nil {
 		return nil, err
 	}
+	parentRunning := m.workParentRunning(root)
+	ttl := m.getWorkListTTL()
+	now := m.nowTime()
+
+	m.workMu.Lock()
+	if cached, ok := m.workListCache[parent]; ok && cached.parentRunning == parentRunning && now.Sub(cached.fetchedAt) < ttl {
+		entries := cached.entries
+		m.workMu.Unlock()
+		return claudeWorkInfos(entries), nil
+	}
+	if flight, ok := m.workListFlight[parent]; ok {
+		m.workMu.Unlock()
+		<-flight.done
+		if flight.err != nil {
+			return nil, flight.err
+		}
+		return claudeWorkInfos(flight.entries), nil
+	}
+	flight := &claudeWorkListFlight{done: make(chan struct{})}
+	if m.workListFlight == nil {
+		m.workListFlight = map[string]*claudeWorkListFlight{}
+	}
+	m.workListFlight[parent] = flight
+	m.workMu.Unlock()
+
+	entries, err := m.workEntries(parent)
+	fetchedAt := m.nowTime()
+	afterRunning := m.workParentRunning(root)
+
+	m.workMu.Lock()
+	flight.entries = entries
+	flight.err = err
+	delete(m.workListFlight, parent)
+	if err == nil {
+		if m.workListCache == nil {
+			m.workListCache = map[string]claudeWorkListCacheEntry{}
+		}
+		m.workListCache[parent] = claudeWorkListCacheEntry{
+			parentRunning: afterRunning,
+			fetchedAt:     fetchedAt,
+			entries:       entries,
+		}
+	}
+	close(flight.done)
+	m.workMu.Unlock()
+
+	if err != nil {
+		return nil, err
+	}
+	return claudeWorkInfos(entries), nil
+}
+
+func claudeWorkInfos(entries []claudeWorkEntry) []ThreadInfo {
 	out := make([]ThreadInfo, 0, len(entries))
 	for _, e := range entries {
 		out = append(out, e.Info)
 	}
-	return out, nil
+	return out
 }
+
 func (m *ClaudeManager) resolveWork(parent, id string) (claudeWorkEntry, error) {
 	entries, err := m.workEntries(parent)
 	if err != nil {
@@ -319,10 +427,23 @@ func (m *ClaudeManager) resolveWork(parent, id string) (claudeWorkEntry, error) 
 	return claudeWorkEntry{}, errors.New("Subagent Does Not Belong To This Chat")
 }
 func (m *ClaudeManager) openWork(c *Client, parent, id string, more bool) error {
-	_, err := m.resolveWork(parent, id)
+	work, err := m.resolveWork(parent, id)
 	if err != nil {
 		return err
 	}
+	parentPath := ""
+	if root, entry, rootErr := m.workRoot(parent); rootErr == nil {
+		if parent == root {
+			parentPath = entry.Path
+		} else if parentWork, pErr := m.resolveWork(root, parent); pErr == nil {
+			parentPath = parentWork.Path
+		}
+	}
+	var parentFile os.FileInfo
+	if parentPath != "" {
+		parentFile, _ = os.Stat(parentPath)
+	}
+	parentRunning := m.workParentRunning(work.Root)
 	m.hub.mu.Lock()
 	if !m.hub.clients[c] {
 		m.hub.mu.Unlock()
@@ -340,6 +461,10 @@ func (m *ClaudeManager) openWork(c *Client, parent, id string, more bool) error 
 		w.Gate = &sync.Mutex{}
 	}
 	w.Parent = parent
+	w.ParentPath = parentPath
+	w.ParentFile = parentFile
+	w.ParentRunning = parentRunning
+	w.Work = work
 	if w.Window == 0 {
 		w.Window = 15
 	}
@@ -351,9 +476,72 @@ func (m *ClaudeManager) openWork(c *Client, parent, id string, more bool) error 
 	m.workWatch[c][id] = w
 	m.mu.Unlock()
 	m.hub.mu.Unlock()
-	return m.refreshWork(c, id, w, more)
+	m.notifyWorkWatch()
+	return m.refreshWorkWithEntry(c, id, w, work, true, more)
 }
+
+func sameWorkFileInfo(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
+}
+
+func (m *ClaudeManager) refreshDirectWork(w claudeWorkWatch, st os.FileInfo, parentRunning bool) (claudeWorkEntry, bool) {
+	work := w.Work
+	if work.Path == "" || work.Info.ID == "" {
+		return claudeWorkEntry{}, false
+	}
+	var refs map[string]claudeWorkRef
+	if w.ParentPath != "" {
+		var err error
+		refs, _, err = m.workIndex(w.ParentPath)
+		if err != nil {
+			return claudeWorkEntry{}, false
+		}
+	}
+	if work.Info.Kind == "agent" {
+		ref, linked := refs[work.Info.AgentID]
+		if !linked && work.Info.AgentToolID != "" {
+			for _, r := range refs {
+				if r.ToolID != "" && r.ToolID == work.Info.AgentToolID {
+					ref = r
+					break
+				}
+			}
+		}
+		state := ref.State
+		if state == "" || (state == "running" && !parentRunning) {
+			state = "saved"
+		}
+		summary := m.workSummary(work.Path)
+		if (state == "saved" || state == "running") && summary.Finished && st.ModTime().UnixMilli() >= ref.At {
+			state = "completed"
+		}
+		work.Info.AgentState = state
+		work.Info.Running = state == "running"
+		work.Info.Activity = summary.Activity
+		work.Info.Recency = st.ModTime().UnixMilli()
+		return work, true
+	}
+	ref := refs[work.Info.AgentID]
+	state := ref.State
+	if state == "running" && !parentRunning {
+		state = "saved"
+	}
+	if state != "" {
+		work.Info.AgentState = state
+	}
+	work.Info.Running = work.Info.AgentState == "running"
+	work.Info.Recency = st.ModTime().UnixMilli()
+	return work, true
+}
+
 func (m *ClaudeManager) refreshWork(c *Client, id string, w claudeWorkWatch, more bool) error {
+	return m.refreshWorkWithEntry(c, id, w, claudeWorkEntry{}, false, more)
+}
+
+func (m *ClaudeManager) refreshWorkWithEntry(c *Client, id string, w claudeWorkWatch, initialWork claudeWorkEntry, hasInitial, more bool) error {
 	w.Gate.Lock()
 	defer w.Gate.Unlock()
 	m.mu.Lock()
@@ -362,11 +550,55 @@ func (m *ClaudeManager) refreshWork(c *Client, id string, w claudeWorkWatch, mor
 	if !ok || current.Generation != w.Generation || current.Gate != w.Gate {
 		return nil
 	}
+	if hasInitial {
+		return m.publishWork(c, initialWork, current, more)
+	}
+	// Fast path: stat the watched work.Path and parent transcript directly
+	// instead of running resolveWork -> filepath.WalkDir + /tmp Glob.
+	if current.Work.Info.ID == id && current.Work.Path != "" {
+		st, statErr := organizationSourceInfo(current.Work.Path)
+		if statErr == nil && st.Mode().IsRegular() {
+			var parentFile os.FileInfo
+			if current.ParentPath != "" {
+				parentFile, _ = os.Stat(current.ParentPath)
+			}
+			parentRunning := m.workParentRunning(current.Work.Root)
+			if !more && current.File != nil && sameWorkFileInfo(current.File, st) && sameWorkFileInfo(current.ParentFile, parentFile) && current.ParentRunning == parentRunning {
+				return nil
+			}
+			if updated, ok := m.refreshDirectWork(current, st, parentRunning); ok {
+				current.Work = updated
+				current.ParentFile = parentFile
+				current.ParentRunning = parentRunning
+				err := m.publishWork(c, updated, current, more)
+				if err == nil {
+					m.mu.Lock()
+					if cur, exists := m.workWatch[c][id]; exists && cur.Generation == w.Generation && cur.Gate == w.Gate {
+						cur.Work = updated
+						cur.ParentFile = parentFile
+						cur.ParentRunning = parentRunning
+						m.workWatch[c][id] = cur
+					}
+					m.mu.Unlock()
+				}
+				return err
+			}
+		}
+	}
 	work, err := m.resolveWork(w.Parent, id)
 	if err != nil {
 		return err
 	}
-	return m.publishWork(c, work, current, more)
+	err = m.publishWork(c, work, current, more)
+	if err == nil {
+		m.mu.Lock()
+		if cur, exists := m.workWatch[c][id]; exists && cur.Generation == w.Generation && cur.Gate == w.Gate {
+			cur.Work = work
+			m.workWatch[c][id] = cur
+		}
+		m.mu.Unlock()
+	}
+	return err
 }
 func (m *ClaudeManager) moreWork(c *Client, id string, more bool) error {
 	m.mu.Lock()
@@ -490,14 +722,55 @@ func (m *ClaudeManager) unavailableWork(c *Client, id string, w claudeWorkWatch)
 	m.emit(c, map[string]any{"t": "meta", "id": id, "meta": Meta{Provider: "claude", Title: "Background work", ReadOnly: true, Mode: "tail", AgentState: "unavailable"}})
 }
 func (m *ClaudeManager) followWork(ctx context.Context) {
-	tick := time.NewTicker(500 * time.Millisecond)
-	defer tick.Stop()
+	m.mu.Lock()
+	if m.workWake == nil {
+		m.workWake = make(chan struct{}, 1)
+	}
+	wakeCh := m.workWake
+	m.mu.Unlock()
+
+	dormantCh := make(chan struct{}, 1)
+	if m.hub != nil && m.hub.activity != nil {
+		m.hub.activity.OnStateChange(func(active bool) {
+			if !active {
+				select {
+				case dormantCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
+	interval := m.getWorkPollInterval()
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			m.pollWork()
+		if !m.hub.IsActive() {
+			if !m.hub.WaitActive(ctx) {
+				return
+			}
 		}
+		if !m.hasWorkWatches() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wakeCh:
+				continue
+			case <-dormantCh:
+				continue
+			}
+		}
+		tick := time.NewTicker(interval)
+		for m.hub.IsActive() && m.hasWorkWatches() {
+			select {
+			case <-ctx.Done():
+				tick.Stop()
+				return
+			case <-dormantCh:
+			case <-tick.C:
+				if !m.hub.IsActive() || !m.hasWorkWatches() {
+					break
+				}
+				m.pollWork()
+			}
+		}
+		tick.Stop()
 	}
 }

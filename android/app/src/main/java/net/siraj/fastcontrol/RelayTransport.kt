@@ -111,5 +111,11 @@ class RelayTransport(private val context: Context, private val emit: (JSONObject
     }
     fun send(id: String, text: String) = main.post { sockets[id]?.socket?.send(text) }
     fun close(id: String) = main.post { sockets.remove(id)?.socket?.cancel() }
-    fun dispose() { disposed = true; pairing = null; val active = sockets.values.toList(); sockets.clear(); active.forEach { it.socket?.cancel() } }
+    fun pauseAll() = main.post {
+        val active = sockets.values.toList()
+        sockets.clear()
+        active.forEach { it.socket?.close(1000, "background") }
+        http.connectionPool.evictAll()
+    }
+    fun dispose() { disposed = true; pairing = null; val active = sockets.values.toList(); sockets.clear(); active.forEach { it.socket?.cancel() }; http.connectionPool.evictAll() }
 }

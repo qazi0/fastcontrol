@@ -19,13 +19,13 @@ import (
 const (
 	defaultGrokRecencyBroadcastInterval = 15 * time.Second
 	defaultGrokIdleSessionTimeout       = 12 * time.Minute
-	defaultGrokDaemonIdleTimeout        = 30 * time.Minute
+	defaultGrokDaemonIdleTimeout        = 3 * time.Minute
 	defaultGrokKeepaliveInterval        = 45 * time.Second
 	defaultGrokKeepaliveTimeout         = 10 * time.Second
 	defaultGrokOpenFastWait             = 150 * time.Millisecond
 	defaultGrokModelsCacheTTL           = 5 * time.Minute
-	defaultGrokPollInterval             = time.Second
-	defaultGrokWorkPollInterval         = 500 * time.Millisecond
+	defaultGrokPollInterval             = 3 * time.Second
+	defaultGrokWorkPollInterval         = 2 * time.Second
 	defaultGrokFlushInterval            = 60 * time.Millisecond
 	defaultGrokCallTimeout              = 30 * time.Second
 	grokDaemonMaxEarlyUpdates           = 256
@@ -92,6 +92,7 @@ type grokWorkWatch struct {
 	Parent     string
 	Window     int
 	Generation int
+	Loaded     bool
 	Mod        time.Time
 	Size       int64
 	State      string
@@ -253,6 +254,7 @@ type GrokManager struct {
 	watchGen         map[*Client]map[string]uint64
 	watchSeq         uint64
 	workWatch        map[*Client]map[string]grokWorkWatch
+	workWatchNotify  chan struct{}
 	watchedStamp     map[string]grokWatchStamp
 	gates            map[string]*grokGate
 	reconnecting     map[string]bool
@@ -289,7 +291,7 @@ func newGrokManager(h *Hub) *GrokManager {
 		grokHome:                 grokHomeDir(""),
 		state:                    state,
 		allowFullAccess:          true,
-		prewarmOnStart:           true,
+		prewarmOnStart:           false,
 		supportsACP:              grokSupportsACP,
 		checkAuth:                grokHasAuth,
 		dialACP:                  dialGrokACPClient,
@@ -1467,6 +1469,19 @@ func (m *GrokManager) maybePrewarm() {
 
 func (m *GrokManager) run(ctx context.Context) {
 	go m.followWork(ctx)
+	if m.hub != nil && m.hub.activity != nil {
+		m.hub.activity.OnStateChange(func(active bool) {
+			if !active {
+				go m.reapDormantDaemons()
+			}
+		})
+	}
+	if !m.hub.IsActive() {
+		if !m.hub.WaitActive(ctx) {
+			m.shutdown()
+			return
+		}
+	}
 	m.refresh()
 	m.maybePrewarm()
 
@@ -1478,11 +1493,26 @@ func (m *GrokManager) run(ctx context.Context) {
 	defer tick.Stop()
 
 	for {
+		if !m.hub.IsActive() {
+			tick.Stop()
+			m.reapDormantDaemons()
+			if !m.hub.WaitActive(ctx) {
+				m.shutdown()
+				return
+			}
+			m.refresh()
+			m.maybePrewarm()
+			tick.Reset(interval)
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			m.shutdown()
 			return
 		case <-tick.C:
+			if !m.hub.IsActive() {
+				continue
+			}
 			m.refresh()
 			m.pollWatchedThreads()
 			m.reapIdleSessions()
@@ -1732,6 +1762,42 @@ func (m *GrokManager) reapIdleDaemons(now time.Time) {
 		if !m.shuttingDown && !m.hasAnyWatchersLocked() && m.daemons[d.key] == d {
 			d.mu.Lock()
 			if !d.closed && len(d.runs) == 0 && d.pendingNew == 0 && !d.probing && !d.idleSince.IsZero() && now.Sub(d.idleSince) >= daemonTimeout {
+				d.closed = true
+				clientToClose = d.client
+				delete(m.daemons, d.key)
+			}
+			d.mu.Unlock()
+		}
+		m.mu.Unlock()
+
+		if clientToClose != nil {
+			go func(cli *grokACPClient) {
+				_ = cli.Close()
+			}(clientToClose)
+		}
+	}
+}
+
+// reapDormantDaemons immediately closes idle Grok ACP daemons (0 runs, 0 watchers)
+// when the daemon enters dormancy.
+func (m *GrokManager) reapDormantDaemons() {
+	m.mu.Lock()
+	if m.shuttingDown || m.hasAnyWatchersLocked() {
+		m.mu.Unlock()
+		return
+	}
+	daemons := make([]*grokDaemon, 0, len(m.daemons))
+	for _, d := range m.daemons {
+		daemons = append(daemons, d)
+	}
+	m.mu.Unlock()
+
+	for _, d := range daemons {
+		var clientToClose *grokACPClient
+		m.mu.Lock()
+		if !m.shuttingDown && !m.hasAnyWatchersLocked() && m.daemons[d.key] == d {
+			d.mu.Lock()
+			if !d.closed && len(d.runs) == 0 && d.pendingNew == 0 && !d.probing {
 				d.closed = true
 				clientToClose = d.client
 				delete(m.daemons, d.key)
@@ -2013,18 +2079,81 @@ func (m *GrokManager) clearConnectingForWatchers(id string) {
 	m.broadcast(id, map[string]any{"t": "meta", "meta": meta})
 }
 
+func (m *GrokManager) hasWorkWatch() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, items := range m.workWatch {
+		if len(items) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *GrokManager) workWatchNotifyCh() chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.workWatchNotify == nil {
+		m.workWatchNotify = make(chan struct{}, 1)
+	}
+	return m.workWatchNotify
+}
+
+func (m *GrokManager) notifyWorkWatchLocked() {
+	if m.workWatchNotify == nil {
+		return
+	}
+	select {
+	case m.workWatchNotify <- struct{}{}:
+	default:
+	}
+}
+
 func (m *GrokManager) followWork(ctx context.Context) {
 	interval := m.workPollInterval
 	if interval <= 0 {
 		interval = defaultGrokWorkPollInterval
 	}
+	notifyCh := m.workWatchNotifyCh()
 	tick := time.NewTicker(interval)
+	tick.Stop()
 	defer tick.Stop()
+	running := false
+
 	for {
+		if !m.hub.IsActive() {
+			if running {
+				tick.Stop()
+				running = false
+			}
+			if !m.hub.WaitActive(ctx) {
+				return
+			}
+			continue
+		}
+		if !m.hasWorkWatch() {
+			if running {
+				tick.Stop()
+				running = false
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-notifyCh:
+				continue
+			}
+		}
+		if !running {
+			tick.Reset(interval)
+			running = true
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+			if !m.hub.IsActive() || !m.hasWorkWatch() {
+				continue
+			}
 			m.pollWork()
 		}
 	}
@@ -3758,7 +3887,15 @@ func (r *grokRun) startPrompt(text string, images []string, blocks []acpContentB
 		r.manager.event(sid, "started", title, "", cwd)
 	}
 
+	if r.manager != nil && r.manager.hub != nil {
+		r.manager.hub.AddActiveTurn(+1)
+	}
 	go func() {
+		defer func() {
+			if r.manager != nil && r.manager.hub != nil {
+				r.manager.hub.AddActiveTurn(-1)
+			}
+		}()
 		res, err := client.Prompt(context.Background(), sid, blocks)
 		daemon.touchActivity(r.manager.nowTime())
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)

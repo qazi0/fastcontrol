@@ -146,11 +146,13 @@ test("startup wait -> off -> silent retries stay off -> explicit Retry shows wai
   ]);
   const c = h.conns.get("m1");
 
-  // Initial startup connect shows wait (yellow).
+  // Initial startup connect shows wait (yellow) and staggers candidates by 300ms.
   assert.equal(c.state, "wait");
   assert.equal(c.ok, false);
   assert.equal(h.ctx.computerDotClass(c), "wait");
   assert.equal(h.ctx.computerStatus(c), "Connecting");
+  assert.equal(h.sockets.length, 1);
+  h.fire(300);
   assert.equal(h.sockets.length, 2);
 
   // Dead-IP connect timeout transitions directly to off.
@@ -163,6 +165,8 @@ test("startup wait -> off -> silent retries stay off -> explicit Retry shows wai
 
   // First silent background retry stays off (no yellow loop).
   h.fire(300);
+  assert.equal(h.sockets.length, 3);
+  h.fire(300);
   assert.equal(h.sockets.length, 4);
   assert.equal(c.state, "off");
   assert.equal(h.ctx.computerDotClass(c), "off");
@@ -173,6 +177,8 @@ test("startup wait -> off -> silent retries stay off -> explicit Retry shows wai
   h.sockets[3].drop();
   assert.equal(c.state, "off");
   h.fire(600);
+  assert.equal(h.sockets.length, 5);
+  h.fire(300);
   assert.equal(h.sockets.length, 6);
   assert.equal(c.state, "off");
 
@@ -193,7 +199,7 @@ test("startup wait -> off -> silent retries stay off -> explicit Retry shows wai
   assert.equal(h.ctx.computerStatus(c), "Connecting");
 
   // Winning socket open + hello transitions cleanly to on (green).
-  const live = h.sockets.at(-2);
+  const live = h.sockets.at(-1);
   live.open();
   assert.equal(c.ok, false);
   assert.equal(c.state, "wait");

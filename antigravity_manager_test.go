@@ -83,6 +83,10 @@ func newAgyTestHarness(t *testing.T) *agyTestHarness {
 	ev := &Client{hub: hub, out: make(chan []byte, 256), done: make(chan struct{}), eventsOnly: true, events: true}
 	hub.addClient(c)
 	hub.addClient(ev)
+	if !hub.IsActive() {
+		hub.AddForeground(+1)
+		t.Cleanup(func() { hub.AddForeground(-1) })
+	}
 	h.client = c
 	h.evClient = ev
 

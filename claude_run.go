@@ -44,6 +44,8 @@ type ClaudeRun struct {
 	ready                    chan struct{}
 	done                     chan struct{}
 	alive, running, streamed bool
+	turnActive               bool
+	lastActivity             time.Time
 	reply                    string
 	blocks                   map[int]string
 	lastPublished            map[string][]byte
@@ -120,7 +122,7 @@ func (m *ClaudeManager) start(id, cwd string, p claudePreference, resume bool) (
 	if err != nil {
 		return nil, err
 	}
-	r := &ClaudeRun{manager: m, id: id, cwd: cwd, cmd: cmd, stdin: stdin, view: view, options: p, controls: map[string]chan map[string]any{}, permissions: map[string]claudePermission{}, ready: make(chan struct{}), done: make(chan struct{}), alive: true, blocks: map[int]string{}, lastPublished: map[string][]byte{}, arguments: map[int]string{}, blockDefs: map[int]map[string]any{}}
+	r := &ClaudeRun{manager: m, id: id, cwd: cwd, cmd: cmd, stdin: stdin, view: view, options: p, controls: map[string]chan map[string]any{}, permissions: map[string]claudePermission{}, ready: make(chan struct{}), done: make(chan struct{}), alive: true, lastActivity: m.nowTime(), blocks: map[int]string{}, lastPublished: map[string][]byte{}, arguments: map[int]string{}, blockDefs: map[int]map[string]any{}}
 	m.mu.Lock()
 	if m.runs[id] != nil {
 		m.mu.Unlock()
@@ -151,6 +153,71 @@ func (m *ClaudeManager) start(id, cwd string, p claudePreference, resume bool) (
 	}()
 	return r, nil
 }
+func (r *ClaudeRun) setTurnActiveLocked(active bool) int {
+	if r.turnActive == active {
+		return 0
+	}
+	r.turnActive = active
+	if active {
+		return 1
+	}
+	return -1
+}
+
+func (r *ClaudeRun) reportTurnDelta(delta int) {
+	if delta != 0 && r.manager != nil && r.manager.hub != nil {
+		r.manager.hub.AddActiveTurn(delta)
+	}
+}
+
+func (r *ClaudeRun) touchActivity() {
+	now := time.Now()
+	if r.manager != nil {
+		now = r.manager.nowTime()
+	}
+	r.mu.Lock()
+	r.lastActivity = now
+	r.mu.Unlock()
+}
+
+// reapLocked terminates an idle ClaudeRun. Caller must hold r.sendMu.
+func (r *ClaudeRun) reapLocked() {
+	r.mu.Lock()
+	if !r.alive || r.running || len(r.queue) > 0 || len(r.permissions) > 0 {
+		r.mu.Unlock()
+		return
+	}
+	r.alive = false
+	delta := r.setTurnActiveLocked(false)
+	stdin := r.stdin
+	done := r.done
+	r.mu.Unlock()
+	r.reportTurnDelta(delta)
+	if r.manager != nil {
+		r.manager.mu.Lock()
+		if r.manager.runs[r.id] == r {
+			delete(r.manager.runs, r.id)
+		}
+		r.manager.mu.Unlock()
+	}
+	if stdin != nil {
+		r.writeMu.Lock()
+		_ = stdin.Close()
+		r.writeMu.Unlock()
+	}
+	if done != nil {
+		go func() {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				r.kill()
+			}
+		}()
+	} else {
+		r.kill()
+	}
+}
+
 func (r *ClaudeRun) write(value any) error {
 	b := append(mustJSON(value), '\n')
 	r.writeMu.Lock()
@@ -324,6 +391,12 @@ func (r *ClaudeRun) dispatchNext() error {
 	next := r.queue[0]
 	r.queue = r.queue[1:]
 	r.running = true
+	turnDelta := r.setTurnActiveLocked(true)
+	if r.manager != nil {
+		r.lastActivity = r.manager.nowTime()
+	} else {
+		r.lastActivity = time.Now()
+	}
 	r.interrupted = false
 	if len(r.view.Turns) >= 1000 {
 		for _, turn := range r.view.Turns[:len(r.view.Turns)-999] {
@@ -343,13 +416,16 @@ func (r *ClaudeRun) dispatchNext() error {
 		r.view.Meta.Title = clipPlain(next.Text, 120)
 	}
 	r.mu.Unlock()
+	r.reportTurnDelta(turnDelta)
 	err := r.write(map[string]any{"type": "user", "uuid": next.ID, "session_id": r.id, "message": map[string]any{"role": "user", "content": next.Content}, "parent_tool_use_id": nil})
 	if err != nil {
 		r.mu.Lock()
 		r.running = false
+		errDelta := r.setTurnActiveLocked(false)
 		r.view.current().Status = "failed"
 		r.view.current().Error = "Could Not Send To Claude"
 		r.mu.Unlock()
+		r.reportTurnDelta(errDelta)
 	}
 	r.publish()
 	if err == nil {
@@ -374,12 +450,14 @@ func (r *ClaudeRun) read(stdout io.Reader) {
 	wasRunning := r.running
 	r.alive = false
 	r.running = false
+	turnDelta := r.setTurnActiveLocked(false)
 	r.permissions = map[string]claudePermission{}
 	if wasRunning {
 		r.view.current().Status = "failed"
 		r.view.current().Error = "Claude Process Stopped"
 	}
 	r.mu.Unlock()
+	r.reportTurnDelta(turnDelta)
 	r.publish()
 	r.manager.mu.Lock()
 	if r.manager.runs[r.id] == r {
@@ -432,6 +510,12 @@ func (r *ClaudeRun) consume(m map[string]any) {
 		return
 	}
 	r.mu.Lock()
+	if r.manager != nil {
+		r.lastActivity = r.manager.nowTime()
+	} else {
+		r.lastActivity = time.Now()
+	}
+	turnDelta := 0
 	switch str(m, "type") {
 	case "system":
 		if str(m, "subtype") == "init" {
@@ -502,6 +586,7 @@ func (r *ClaudeRun) consume(m map[string]any) {
 		}
 	case "result":
 		r.running = false
+		turnDelta = r.setTurnActiveLocked(false)
 		r.permissions = map[string]claudePermission{}
 		t := r.view.current()
 		t.Status = "completed"
@@ -532,6 +617,7 @@ func (r *ClaudeRun) consume(m map[string]any) {
 		}
 	}
 	r.mu.Unlock()
+	r.reportTurnDelta(turnDelta)
 	r.publish()
 	if kind != "" {
 		r.manager.event(r.id, kind, meta.Title, clipPlain(str(m, "result"), 160))
@@ -559,6 +645,11 @@ func (r *ClaudeRun) approve(id, decision string, answers map[string][]string) er
 	}
 	if ok {
 		delete(r.permissions, id)
+		if r.manager != nil {
+			r.lastActivity = r.manager.nowTime()
+		} else {
+			r.lastActivity = time.Now()
+		}
 	}
 	r.mu.Unlock()
 	if !ok {
@@ -595,7 +686,7 @@ func (r *ClaudeRun) approve(id, decision string, answers map[string][]string) er
 	return err
 }
 func (r *ClaudeRun) kill() {
-	if r.cmd.Process != nil {
+	if r.cmd != nil && r.cmd.Process != nil {
 		terminateProcess(r.cmd.Process)
 	}
 }

@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -58,6 +60,226 @@ type claudeSidebarSection struct {
 	Members []string `json:"members"`
 }
 
+const defaultClaudeOrgSidebarDebounce = 20 * time.Second
+
+var (
+	claudeOrgNow             = time.Now
+	claudeOrgSidebarDebounce = defaultClaudeOrgSidebarDebounce
+	claudeOrgStatesMu        sync.Mutex
+	claudeOrgStates          = map[*OrganizationReader]*claudeOrgState{}
+)
+
+type claudeOrgState struct {
+	rootCached      string
+	rootMod         time.Time
+	rootValid       bool
+	orgDirs         []string
+	orgDirMods      map[string]time.Time
+	acctDirsByOrg   map[string][]string
+	acctDirMods     map[string]time.Time
+	filesByAcct     map[string][]string
+	storeCached     string
+	storeMod        time.Time
+	storeValid      bool
+	storeFiles      []string
+	sidebarLoaded   bool
+	sidebarAt       time.Time
+	sidebarStamps   []organizationStamp
+	sidebarData     []byte
+	sidebarNotExist bool
+}
+
+func claudeOrgStateFor(r *OrganizationReader) *claudeOrgState {
+	claudeOrgStatesMu.Lock()
+	defer claudeOrgStatesMu.Unlock()
+	if st, ok := claudeOrgStates[r]; ok {
+		return st
+	}
+	if len(claudeOrgStates) >= 64 {
+		claudeOrgStates = map[*OrganizationReader]*claudeOrgState{}
+	}
+	st := &claudeOrgState{}
+	claudeOrgStates[r] = st
+	return st
+}
+
+func (st *claudeOrgState) metaPaths(root string) ([]string, error) {
+	if root != st.rootCached {
+		st.rootCached = root
+		st.rootValid = false
+		st.orgDirs = nil
+		st.orgDirMods = nil
+		st.acctDirsByOrg = nil
+		st.acctDirMods = nil
+		st.filesByAcct = nil
+	}
+	paths := []string{root}
+	rootInfo, err := os.Stat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			st.rootValid = false
+			st.orgDirs = nil
+			st.orgDirMods = nil
+			st.acctDirsByOrg = nil
+			st.acctDirMods = nil
+			st.filesByAcct = nil
+			return paths, nil
+		}
+		return nil, err
+	}
+	if !rootInfo.IsDir() {
+		return paths, nil
+	}
+	if st.orgDirMods == nil {
+		st.orgDirMods = map[string]time.Time{}
+		st.acctDirsByOrg = map[string][]string{}
+		st.acctDirMods = map[string]time.Time{}
+		st.filesByAcct = map[string][]string{}
+	}
+	if !st.rootValid || !rootInfo.ModTime().Equal(st.rootMod) {
+		entries, readErr := os.ReadDir(root)
+		if readErr != nil {
+			return nil, readErr
+		}
+		nextOrgs := make([]string, 0, len(entries))
+		seenOrgs := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			orgDir := filepath.Join(root, e.Name())
+			nextOrgs = append(nextOrgs, orgDir)
+			seenOrgs[orgDir] = true
+		}
+		for orgDir := range st.acctDirsByOrg {
+			if !seenOrgs[orgDir] {
+				for _, acctDir := range st.acctDirsByOrg[orgDir] {
+					delete(st.acctDirMods, acctDir)
+					delete(st.filesByAcct, acctDir)
+				}
+				delete(st.acctDirsByOrg, orgDir)
+				delete(st.orgDirMods, orgDir)
+			}
+		}
+		st.orgDirs = nextOrgs
+		st.rootMod = rootInfo.ModTime()
+		st.rootValid = true
+	}
+	for _, orgDir := range st.orgDirs {
+		orgInfo, statErr := os.Stat(orgDir)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				for _, acctDir := range st.acctDirsByOrg[orgDir] {
+					delete(st.acctDirMods, acctDir)
+					delete(st.filesByAcct, acctDir)
+				}
+				delete(st.acctDirsByOrg, orgDir)
+				delete(st.orgDirMods, orgDir)
+				continue
+			}
+			return nil, statErr
+		}
+		if !orgInfo.IsDir() {
+			continue
+		}
+		prevOrgMod, hasOrgMod := st.orgDirMods[orgDir]
+		if !hasOrgMod || !orgInfo.ModTime().Equal(prevOrgMod) {
+			entries, readErr := os.ReadDir(orgDir)
+			if readErr != nil && !os.IsNotExist(readErr) {
+				return nil, readErr
+			}
+			nextAccts := make([]string, 0, len(entries))
+			seenAccts := make(map[string]bool, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				acctDir := filepath.Join(orgDir, e.Name())
+				nextAccts = append(nextAccts, acctDir)
+				seenAccts[acctDir] = true
+			}
+			for _, oldAcct := range st.acctDirsByOrg[orgDir] {
+				if !seenAccts[oldAcct] {
+					delete(st.acctDirMods, oldAcct)
+					delete(st.filesByAcct, oldAcct)
+				}
+			}
+			st.acctDirsByOrg[orgDir] = nextAccts
+			st.orgDirMods[orgDir] = orgInfo.ModTime()
+		}
+		for _, acctDir := range st.acctDirsByOrg[orgDir] {
+			acctInfo, acctErr := os.Stat(acctDir)
+			if acctErr != nil {
+				if os.IsNotExist(acctErr) {
+					delete(st.acctDirMods, acctDir)
+					delete(st.filesByAcct, acctDir)
+					continue
+				}
+				return nil, acctErr
+			}
+			if !acctInfo.IsDir() {
+				continue
+			}
+			prevAcctMod, hasAcctMod := st.acctDirMods[acctDir]
+			if !hasAcctMod || !acctInfo.ModTime().Equal(prevAcctMod) {
+				entries, readErr := os.ReadDir(acctDir)
+				if readErr != nil && !os.IsNotExist(readErr) {
+					return nil, readErr
+				}
+				files := make([]string, 0, len(entries))
+				for _, e := range entries {
+					name := e.Name()
+					if (strings.HasPrefix(name, "local_") && strings.HasSuffix(name, ".json")) || strings.HasPrefix(name, "deleted_") {
+						files = append(files, filepath.Join(acctDir, name))
+					}
+				}
+				st.filesByAcct[acctDir] = files
+				st.acctDirMods[acctDir] = acctInfo.ModTime()
+			}
+			paths = append(paths, st.filesByAcct[acctDir]...)
+			if len(paths) > organizationRowLimit {
+				return nil, errors.New("Claude organization has too many source files")
+			}
+		}
+	}
+	return paths, nil
+}
+
+func (st *claudeOrgState) storePaths(store string) ([]string, error) {
+	if store != st.storeCached {
+		st.storeCached = store
+		st.storeValid = false
+		st.storeFiles = nil
+	}
+	storeInfo, err := os.Stat(store)
+	if err != nil {
+		if os.IsNotExist(err) {
+			st.storeValid = false
+			st.storeFiles = nil
+			return []string{store}, nil
+		}
+		return nil, err
+	}
+	if st.storeValid && storeInfo.ModTime().Equal(st.storeMod) {
+		return st.storeFiles, nil
+	}
+	paths, err := claudeLevelPaths(store)
+	if err != nil {
+		return nil, err
+	}
+	st.storeFiles = paths
+	st.storeMod = storeInfo.ModTime()
+	st.storeValid = true
+	return paths, nil
+}
+
+func combineOrganizationStamps(a, b []organizationStamp) []organizationStamp {
+	out := make([]organizationStamp, 0, len(a)+len(b))
+	out = append(out, a...)
+	out = append(out, b...)
+	return out
+}
+
 // Claude enriches only CLI IDs supplied by the relay's native transcript index.
 // The metadata and sidebar databases are never used to create controllable chats.
 func (r *OrganizationReader) Claude(localIDs []string) (OrganizationSnapshot, error) {
@@ -68,31 +290,88 @@ func (r *OrganizationReader) Claude(localIDs []string) (OrganizationSnapshot, er
 	defer r.refreshMu.Unlock()
 	known, ids := organizationIDs(localIDs)
 	root, store := organizationSourcePaths(r.home)
-	paths, err := claudeOrganizationPaths(root, store)
+	state := claudeOrgStateFor(r)
+	now := claudeOrgNow()
+
+	metaPaths, err := state.metaPaths(root)
 	if err != nil {
 		return r.previous("claude", ids, err)
 	}
-	stamps, err := organizationStamps(paths)
+	metaStamps, err := organizationStamps(metaPaths)
 	if err != nil {
 		return r.previous("claude", ids, err)
 	}
+
+	debounce := claudeOrgSidebarDebounce
+	withinDebounce := state.sidebarLoaded && debounce > 0 && now.Sub(state.sidebarAt) < debounce
+	var storeStamps []organizationStamp
+	if withinDebounce {
+		storeStamps = state.sidebarStamps
+	} else {
+		storePaths, sErr := state.storePaths(store)
+		if sErr != nil {
+			return r.previous("claude", ids, sErr)
+		}
+		if len(metaPaths)+len(storePaths) > organizationRowLimit {
+			return r.previous("claude", ids, errors.New("Claude organization has too many source files"))
+		}
+		storeStamps, sErr = organizationStamps(storePaths)
+		if sErr != nil {
+			return r.previous("claude", ids, sErr)
+		}
+	}
+
+	stamps := combineOrganizationStamps(metaStamps, storeStamps)
 	if s, ok := r.cached("claude", ids, stamps); ok {
 		return s, nil
 	}
-	s, err := loadClaudeOrganization(root, store, known)
+
+	var sidebarData []byte
+	var sidebarNotExist bool
+	if withinDebounce || (state.sidebarLoaded && sameOrganizationStamps(state.sidebarStamps, storeStamps)) {
+		sidebarData = state.sidebarData
+		sidebarNotExist = state.sidebarNotExist
+	} else {
+		data, readErr := readClaudeSidebarStore(store)
+		if os.IsNotExist(readErr) {
+			sidebarData = nil
+			sidebarNotExist = true
+		} else if readErr != nil {
+			return r.previous("claude", ids, readErr)
+		} else {
+			sidebarData = data
+			sidebarNotExist = false
+		}
+		afterStorePaths, sErr := state.storePaths(store)
+		if sErr != nil {
+			return r.previous("claude", ids, sErr)
+		}
+		afterStoreStamps, sErr := organizationStamps(afterStorePaths)
+		if sErr != nil || !sameOrganizationStamps(storeStamps, afterStoreStamps) {
+			return r.previous("claude", ids, errors.New("Claude sidebar changed during refresh"))
+		}
+		state.sidebarLoaded = true
+		state.sidebarAt = now
+		state.sidebarStamps = afterStoreStamps
+		state.sidebarData = sidebarData
+		state.sidebarNotExist = sidebarNotExist
+		storeStamps = afterStoreStamps
+	}
+
+	s, err := loadClaudeOrganizationWithSidebar(root, metaPaths, known, sidebarData, sidebarNotExist)
 	if err != nil {
 		return r.previous("claude", ids, err)
 	}
-	afterPaths, err := claudeOrganizationPaths(root, store)
+	afterMetaPaths, err := state.metaPaths(root)
 	if err != nil {
 		return r.previous("claude", ids, err)
 	}
-	after, err := organizationStamps(afterPaths)
-	if err != nil || !sameOrganizationStamps(stamps, after) {
+	afterMetaStamps, err := organizationStamps(afterMetaPaths)
+	if err != nil || !sameOrganizationStamps(metaStamps, afterMetaStamps) {
 		return r.previous("claude", ids, errors.New("Claude organization changed during refresh"))
 	}
 	normalizeOrganization(&s)
-	return r.publish("claude", ids, after, s), nil
+	return r.publish("claude", ids, combineOrganizationStamps(afterMetaStamps, storeStamps), s), nil
 }
 
 func claudeOrganizationPaths(root, store string) ([]string, error) {
@@ -164,8 +443,23 @@ func organizationUUID(id string) bool {
 }
 
 func loadClaudeOrganization(root, store string, known map[string]bool) (OrganizationSnapshot, error) {
-	s := emptyOrganization()
 	paths, _ := filepath.Glob(filepath.Join(root, "*", "*", "local_*.json"))
+	data, err := readClaudeSidebarStore(store)
+	if err != nil && !os.IsNotExist(err) {
+		return emptyOrganization(), err
+	}
+	return loadClaudeOrganizationWithSidebar(root, paths, known, data, os.IsNotExist(err))
+}
+
+func loadClaudeOrganizationWithSidebar(root string, metaPaths []string, known map[string]bool, data []byte, sidebarNotExist bool) (OrganizationSnapshot, error) {
+	s := emptyOrganization()
+	paths := make([]string, 0, len(metaPaths))
+	for _, p := range metaPaths {
+		base := filepath.Base(p)
+		if strings.HasPrefix(base, "local_") && strings.HasSuffix(base, ".json") {
+			paths = append(paths, p)
+		}
+	}
 	if len(paths) > organizationRowLimit {
 		return s, errors.New("too many Claude desktop sessions")
 	}
@@ -236,18 +530,11 @@ func loadClaudeOrganization(root, store string, known map[string]bool) (Organiza
 		}
 		s.Placements[id] = p
 	}
-	data, err := readClaudeSidebarStore(store)
-	if os.IsNotExist(err) {
-		return s, nil
-	}
-	if err != nil {
-		return s, err
-	}
-	if len(data) == 0 {
+	if sidebarNotExist || len(data) == 0 {
 		return s, nil
 	}
 	var sidebar claudeSidebarStore
-	if err = json.Unmarshal(data, &sidebar); err != nil {
+	if err := json.Unmarshal(data, &sidebar); err != nil {
 		return s, errors.New("Claude sidebar organization is not valid JSON")
 	}
 	if len(sidebar.State.Current) > 1000 || len(sidebar.State.Legacy) > 1000 {

@@ -19,7 +19,23 @@ import (
 	"time"
 )
 
-const defaultClaudeRecencyBroadcastInterval = 15 * time.Second
+const (
+	defaultClaudeRecencyBroadcastInterval = 15 * time.Second
+	defaultClaudePollInterval             = 3 * time.Second
+	defaultClaudeWorkPollInterval         = 2 * time.Second
+	defaultClaudeFullScanInterval         = 30 * time.Second
+	defaultClaudeAgentsCLIInterval        = 45 * time.Second
+	defaultClaudeWorkListTTL              = 4 * time.Second
+	defaultClaudeRunIdleTimeout           = 10 * time.Minute
+	defaultClaudeRunDormantIdleTimeout    = 3 * time.Minute
+)
+
+type claudeSessionFileCacheEntry struct {
+	modTime time.Time
+	size    int64
+	pid     int
+	active  claudeActive
+}
 
 type claudePreference struct {
 	Title      string `json:"title,omitempty"`
@@ -375,6 +391,12 @@ type ClaudeManager struct {
 	stopExternalFn             func(context.Context, claudeActive) error
 	now                        func() time.Time
 	recencyBroadcastInterval   time.Duration
+	pollInterval               time.Duration
+	workPollInterval           time.Duration
+	agentsCLIInterval          time.Duration
+	workListTTL                time.Duration
+	runIdleTimeout             time.Duration
+	runDormantIdleTimeout      time.Duration
 	mu                         sync.Mutex
 	entries                    map[string]claudeEntry
 	runs                       map[string]*ClaudeRun
@@ -391,14 +413,30 @@ type ClaudeManager struct {
 	orgState                   OrganizationSnapshot // immutable after publication under mu
 	watchedMod                 map[string]time.Time
 	watchedActive              map[string]string
+	dormantSince               time.Time   // guarded by mu; zero while active
+	dormantReapTimer           *time.Timer // guarded by mu; one-shot timer while dormant with runs
 	refreshMu                  sync.Mutex
+	projectsRootCached         string
+	projectsRootMod            time.Time
+	projectsRootValid          bool
+	projectDirMods             map[string]time.Time
+	projectDirFiles            map[string][]string
+	lastFullScanAt             time.Time
 	activeMu                   sync.Mutex
+	sessionsDirCached          string
+	sessionsDirMod             time.Time
+	sessionsDirValid           bool
+	sessionFileCache           map[string]claudeSessionFileCacheEntry
+	lastAgentsCLIAt            time.Time
 	refreshJob                 atomic.Bool
 	modelsMu                   sync.Mutex
 	workMu                     sync.Mutex // index lookup only; each index owns its append cursor
 	workIndexes                map[string]*claudeWorkIndex
-	workSummaries              map[string]claudeWorkSummary           // immutable values guarded by workMu
+	workSummaries              map[string]claudeWorkSummary // immutable values guarded by workMu
+	workListCache              map[string]claudeWorkListCacheEntry
+	workListFlight             map[string]*claudeWorkListFlight
 	workWatch                  map[*Client]map[string]claudeWorkWatch // guarded by mu
+	workWake                   chan struct{}
 }
 
 func (m *ClaudeManager) nowTime() time.Time {
@@ -413,6 +451,65 @@ func (m *ClaudeManager) recencyThrottle() time.Duration {
 		return m.recencyBroadcastInterval
 	}
 	return defaultClaudeRecencyBroadcastInterval
+}
+
+func (m *ClaudeManager) getPollInterval() time.Duration {
+	if m.pollInterval > 0 {
+		return m.pollInterval
+	}
+	return defaultClaudePollInterval
+}
+
+func (m *ClaudeManager) getWorkPollInterval() time.Duration {
+	if m.workPollInterval > 0 {
+		return m.workPollInterval
+	}
+	return defaultClaudeWorkPollInterval
+}
+
+func (m *ClaudeManager) getAgentsCLIInterval() time.Duration {
+	if m.agentsCLIInterval > 0 {
+		return m.agentsCLIInterval
+	}
+	return defaultClaudeAgentsCLIInterval
+}
+
+func (m *ClaudeManager) getWorkListTTL() time.Duration {
+	if m.workListTTL > 0 {
+		return m.workListTTL
+	}
+	return defaultClaudeWorkListTTL
+}
+
+func (m *ClaudeManager) getRunIdleTimeout() time.Duration {
+	if m.runIdleTimeout > 0 {
+		return m.runIdleTimeout
+	}
+	return defaultClaudeRunIdleTimeout
+}
+
+func (m *ClaudeManager) getRunDormantIdleTimeout() time.Duration {
+	if m.runDormantIdleTimeout > 0 {
+		return m.runDormantIdleTimeout
+	}
+	return defaultClaudeRunDormantIdleTimeout
+}
+
+func (m *ClaudeManager) hasForegroundClient() bool {
+	if m.hub == nil {
+		return false
+	}
+	if m.hub.activity != nil {
+		return m.hub.activity.ForegroundCount() > 0
+	}
+	m.hub.mu.Lock()
+	defer m.hub.mu.Unlock()
+	for c := range m.hub.clients {
+		if !c.eventsOnly {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *ClaudeManager) isPIDAlive(pid int) bool {
@@ -461,6 +558,7 @@ func newClaudeManager(h *Hub) *ClaudeManager {
 		watchedMod:               map[string]time.Time{},
 		watchedActive:            map[string]string{},
 		recencyBroadcastInterval: defaultClaudeRecencyBroadcastInterval,
+		workWake:                 make(chan struct{}, 1),
 	}
 	if b, err := os.ReadFile(m.preferencesPath); err == nil {
 		_ = json.Unmarshal(b, &m.prefs)
@@ -533,43 +631,163 @@ func (m *ClaudeManager) setPreference(id string, p claudePreference) error {
 	return os.Rename(f.Name(), m.preferencesPath)
 }
 func (m *ClaudeManager) refresh() {
+	m.refreshWithMode(false)
+}
+
+func (m *ClaudeManager) refreshRoutine() {
+	m.refreshWithMode(true)
+}
+
+// discoverProjectFilesLocked returns all session jsonl paths grouped by project
+// directory, skipping os.ReadDir on project directories whose mtime has not
+// changed. Also returns the set of project directories whose mtime changed.
+// Caller must hold m.refreshMu.
+func (m *ClaudeManager) discoverProjectFilesLocked() (map[string][]string, map[string]bool) {
+	if m.root != m.projectsRootCached {
+		m.projectsRootCached = m.root
+		m.projectsRootValid = false
+		m.projectDirMods = nil
+		m.projectDirFiles = nil
+	}
+	if m.root == "" {
+		return nil, nil
+	}
+	rootSt, err := os.Stat(m.root)
+	if err != nil || !rootSt.IsDir() {
+		m.projectsRootValid = false
+		m.projectDirMods = nil
+		m.projectDirFiles = nil
+		return nil, nil
+	}
+	if m.projectDirMods == nil {
+		m.projectDirMods = map[string]time.Time{}
+	}
+	if m.projectDirFiles == nil {
+		m.projectDirFiles = map[string][]string{}
+	}
+	if !m.projectsRootValid || !rootSt.ModTime().Equal(m.projectsRootMod) {
+		entries, readErr := os.ReadDir(m.root)
+		if readErr == nil {
+			seen := make(map[string]bool, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				projDir := filepath.Join(m.root, e.Name())
+				seen[projDir] = true
+				if _, ok := m.projectDirFiles[projDir]; !ok {
+					m.projectDirFiles[projDir] = nil
+				}
+			}
+			for projDir := range m.projectDirFiles {
+				if !seen[projDir] {
+					delete(m.projectDirFiles, projDir)
+					delete(m.projectDirMods, projDir)
+				}
+			}
+			m.projectsRootMod = rootSt.ModTime()
+			m.projectsRootValid = true
+		}
+	}
+	changedDirs := map[string]bool{}
+	for projDir := range m.projectDirFiles {
+		dirSt, statErr := os.Stat(projDir)
+		if statErr != nil || !dirSt.IsDir() {
+			delete(m.projectDirFiles, projDir)
+			delete(m.projectDirMods, projDir)
+			continue
+		}
+		prevMod, hasMod := m.projectDirMods[projDir]
+		if !hasMod || !dirSt.ModTime().Equal(prevMod) {
+			entries, readErr := os.ReadDir(projDir)
+			if readErr != nil {
+				continue
+			}
+			files := make([]string, 0, len(entries))
+			for _, e := range entries {
+				name := e.Name()
+				if !strings.HasSuffix(name, ".jsonl") {
+					continue
+				}
+				id := strings.TrimSuffix(name, ".jsonl")
+				if len(id) != 36 {
+					continue
+				}
+				files = append(files, filepath.Join(projDir, name))
+			}
+			m.projectDirMods[projDir] = dirSt.ModTime()
+			m.projectDirFiles[projDir] = files
+			changedDirs[projDir] = true
+		}
+	}
+	return m.projectDirFiles, changedDirs
+}
+
+func (m *ClaudeManager) refreshWithMode(routine bool) {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
-	paths, _ := filepath.Glob(filepath.Join(m.root, "*", "*.jsonl"))
+	now := m.nowTime()
+	fullStat := !routine || m.lastFullScanAt.IsZero() || now.Sub(m.lastFullScanAt) >= defaultClaudeFullScanInterval
+	if fullStat {
+		m.lastFullScanAt = now
+	}
+	dirFiles, changedDirs := m.discoverProjectFilesLocked()
 	next := map[string]claudeEntry{}
 	m.mu.Lock()
 	old := m.entries
 	active := m.active
+	hotIDs := map[string]bool{}
+	for id, a := range active {
+		if a.present() {
+			hotIDs[id] = true
+		}
+	}
+	for id := range m.runs {
+		hotIDs[id] = true
+	}
+	for _, ids := range m.watch {
+		for id := range ids {
+			hotIDs[id] = true
+		}
+	}
 	m.mu.Unlock()
-	for _, path := range paths {
-		id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-		if len(id) != 36 {
-			continue
-		}
-		st, err := os.Stat(path)
-		if err != nil || !st.Mode().IsRegular() {
-			continue
-		}
-		if cached, ok := old[id]; ok && cached.Modified.Equal(st.ModTime()) && cached.Size == st.Size() {
-			next[id] = cached
-			continue
-		}
-		v, err := readClaudeTranscript(path, 1, 128<<10)
-		if err != nil {
-			continue
-		}
-		info := ThreadInfo{ID: id, Provider: "claude", Title: clipPlain(v.Meta.Title, 120), Preview: clipPlain(v.First, 160), Cwd: v.Meta.Cwd, Model: v.Meta.Model, Effort: v.Meta.Effort, Recency: claudeRecencyMs(v, st.ModTime()), Branch: v.Meta.Branch, Source: "claude", Origin: claudeThreadOrigin(v.Entrypoint, v.Meta.Cwd, path), SubagentCount: claudeSubagentCount(path, id)}
-		if v.ParentID != "" {
-			info.ParentID, info.Relation = v.ParentID, "fork"
-		}
-		if len(v.Turns) > 0 {
-			for _, it := range v.Turns[len(v.Turns)-1].Items {
-				if it.K == "assistant" {
-					info.LastMsg = clipPlain(it.Text, 160)
+	for projDir, paths := range dirFiles {
+		dirChanged := changedDirs[projDir]
+		for _, path := range paths {
+			id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+			if len(id) != 36 {
+				continue
+			}
+			cached, hasCached := old[id]
+			if !fullStat && !dirChanged && hasCached && !hotIDs[id] {
+				next[id] = cached
+				continue
+			}
+			st, err := os.Stat(path)
+			if err != nil || !st.Mode().IsRegular() {
+				continue
+			}
+			if hasCached && cached.Modified.Equal(st.ModTime()) && cached.Size == st.Size() {
+				next[id] = cached
+				continue
+			}
+			v, err := readClaudeTranscript(path, 1, 128<<10)
+			if err != nil {
+				continue
+			}
+			info := ThreadInfo{ID: id, Provider: "claude", Title: clipPlain(v.Meta.Title, 120), Preview: clipPlain(v.First, 160), Cwd: v.Meta.Cwd, Model: v.Meta.Model, Effort: v.Meta.Effort, Recency: claudeRecencyMs(v, st.ModTime()), Branch: v.Meta.Branch, Source: "claude", Origin: claudeThreadOrigin(v.Entrypoint, v.Meta.Cwd, path), SubagentCount: claudeSubagentCount(path, id)}
+			if v.ParentID != "" {
+				info.ParentID, info.Relation = v.ParentID, "fork"
+			}
+			if len(v.Turns) > 0 {
+				for _, it := range v.Turns[len(v.Turns)-1].Items {
+					if it.K == "assistant" {
+						info.LastMsg = clipPlain(it.Text, 160)
+					}
 				}
 			}
+			next[id] = claudeEntry{Info: info, Meta: v.Meta, Path: path, Modified: st.ModTime(), Size: st.Size()}
 		}
-		next[id] = claudeEntry{Info: info, Meta: v.Meta, Path: path, Modified: st.ModTime(), Size: st.Size()}
 	}
 	m.mu.Lock()
 	m.entries = next
@@ -601,7 +819,6 @@ func (m *ClaudeManager) refresh() {
 		}
 		list = append(list, info)
 	}
-	now := m.nowTime()
 	for id, r := range runs {
 		if _, ok := next[id]; !ok {
 			meta, _ := r.snapshot()
@@ -619,7 +836,7 @@ func (m *ClaudeManager) refresh() {
 		return list[i].ID < list[j].ID
 	})
 	organization := emptyOrganization()
-	if m.hub.organization != nil && len(list) > 0 {
+	if m.hub != nil && m.hub.organization != nil && len(list) > 0 {
 		ids := make([]string, len(list))
 		for i := range list {
 			ids[i] = list[i].ID
@@ -664,7 +881,7 @@ func (m *ClaudeManager) refresh() {
 		m.lastBroadcastAt = now
 	}
 	m.mu.Unlock()
-	if shouldBroadcast {
+	if shouldBroadcast && m.hub != nil {
 		m.hub.mu.Lock()
 		var clients []*Client
 		for c := range m.hub.clients {
@@ -679,16 +896,84 @@ func (m *ClaudeManager) refresh() {
 	}
 }
 
+func (m *ClaudeManager) readClaudeSessionFile(dir, name string, pid int) (claudeSessionFileCacheEntry, bool) {
+	path := filepath.Join(dir, name)
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 64<<10 {
+		return claudeSessionFileCacheEntry{}, false
+	}
+	if cached, ok := m.sessionFileCache[name]; ok && cached.pid == pid && cached.modTime.Equal(st.ModTime()) && cached.size == st.Size() {
+		return cached, true
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return claudeSessionFileCacheEntry{}, false
+	}
+	var sf claudeActive
+	if json.Unmarshal(data, &sf) != nil {
+		return claudeSessionFileCacheEntry{}, false
+	}
+	if sf.PID == 0 {
+		sf.PID = pid
+	}
+	if sf.PID != pid {
+		return claudeSessionFileCacheEntry{}, false
+	}
+	if sf.ID == "" {
+		sf.ID = sf.derivedOwnerID()
+	}
+	if sf.SessionID == "" {
+		return claudeSessionFileCacheEntry{}, false
+	}
+	return claudeSessionFileCacheEntry{
+		modTime: st.ModTime(),
+		size:    st.Size(),
+		pid:     pid,
+		active:  sf,
+	}, true
+}
+
 func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
 	dir := m.claudeSessionsDir()
 	if dir == "" {
 		return nil, false
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	if dir != m.sessionsDirCached {
+		m.sessionsDirCached = dir
+		m.sessionsDirValid = false
+		m.sessionFileCache = nil
+	}
+	dirSt, err := os.Stat(dir)
+	if err != nil || !dirSt.IsDir() {
+		m.sessionsDirValid = false
+		m.sessionFileCache = nil
 		return nil, false
 	}
 	byPID := map[int]claudeActive{}
+	if m.sessionsDirValid && dirSt.ModTime().Equal(m.sessionsDirMod) {
+		for name, cached := range m.sessionFileCache {
+			if !m.isPIDAlive(cached.pid) {
+				continue
+			}
+			entry, ok := m.readClaudeSessionFile(dir, name, cached.pid)
+			if !ok {
+				if _, statErr := os.Lstat(filepath.Join(dir, name)); os.IsNotExist(statErr) {
+					delete(m.sessionFileCache, name)
+				}
+				continue
+			}
+			m.sessionFileCache[name] = entry
+			byPID[entry.pid] = entry.active
+		}
+		return byPID, true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		m.sessionsDirValid = false
+		m.sessionFileCache = nil
+		return nil, false
+	}
+	nextCache := make(map[string]claudeSessionFileCacheEntry, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasSuffix(name, ".json") {
@@ -703,44 +988,57 @@ func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
 			continue
 		}
 		if !m.isPIDAlive(pid) {
+			nextCache[name] = claudeSessionFileCacheEntry{pid: pid}
 			continue
 		}
-		path := filepath.Join(dir, name)
-		st, err := os.Lstat(path)
-		if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 64<<10 {
+		cachedEntry, ok := m.readClaudeSessionFile(dir, name, pid)
+		if !ok {
+			nextCache[name] = claudeSessionFileCacheEntry{pid: pid}
 			continue
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		var sf claudeActive
-		if json.Unmarshal(data, &sf) != nil {
-			continue
-		}
-		if sf.PID == 0 {
-			sf.PID = pid
-		}
-		if sf.PID != pid {
-			continue
-		}
-		if sf.ID == "" {
-			sf.ID = sf.derivedOwnerID()
-		}
-		if sf.SessionID == "" {
-			continue
-		}
-		byPID[pid] = sf
+		nextCache[name] = cachedEntry
+		byPID[pid] = cachedEntry.active
 	}
+	m.sessionsDirMod = dirSt.ModTime()
+	m.sessionsDirValid = true
+	m.sessionFileCache = nextCache
 	return byPID, true
 }
 
 func (m *ClaudeManager) refreshActive() {
+	m.refreshActiveWithCLI(true)
+}
+
+func (m *ClaudeManager) refreshActiveRoutine() {
+	m.refreshActiveWithCLI(false)
+}
+
+func (m *ClaudeManager) shouldRunRoutineAgentsCLI(sessionByPID map[int]claudeActive) bool {
+	if m.bin == "" || !m.hasForegroundClient() {
+		return false
+	}
+	now := m.nowTime()
+	if !m.lastAgentsCLIAt.IsZero() && now.Sub(m.lastAgentsCLIAt) < m.getAgentsCLIInterval() {
+		return false
+	}
+	if len(sessionByPID) > 0 {
+		return true
+	}
+	m.mu.Lock()
+	claudeActive := len(m.active) > 0 || len(m.runs) > 0 || len(m.watch) > 0
+	m.mu.Unlock()
+	return claudeActive
+}
+
+func (m *ClaudeManager) refreshActiveWithCLI(forceCLI bool) {
 	m.activeMu.Lock()
 	defer m.activeMu.Unlock()
+	sessionByPID, sessionsOK := m.readClaudeSessionFiles()
 	var values []claudeActive
 	agentsOK := false
-	if m.bin != "" {
+	runCLI := forceCLI || m.shouldRunRoutineAgentsCLI(sessionByPID)
+	if runCLI && m.bin != "" {
+		m.lastAgentsCLIAt = m.nowTime()
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		out, err := exec.CommandContext(ctx, m.bin, "agents", "--json").Output()
 		cancel()
@@ -748,7 +1046,6 @@ func (m *ClaudeManager) refreshActive() {
 			agentsOK = true
 		}
 	}
-	sessionByPID, sessionsOK := m.readClaudeSessionFiles()
 	if !agentsOK && !sessionsOK {
 		return
 	}
@@ -830,63 +1127,187 @@ func (m *ClaudeManager) refreshActive() {
 		}
 	}
 }
-func (m *ClaudeManager) run(ctx context.Context) {
-	go m.followWork(ctx)
-	m.refresh()
-	tick := time.NewTicker(time.Second)
-	defer tick.Stop()
-	lastActive := time.Time{}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-tick.C:
-			if time.Since(lastActive) > 5*time.Second {
-				m.refreshActive()
-				lastActive = time.Now()
+func (m *ClaudeManager) onActivityStateChange(active bool) {
+	m.mu.Lock()
+	if active {
+		m.dormantSince = time.Time{}
+		if m.dormantReapTimer != nil {
+			m.dormantReapTimer.Stop()
+			m.dormantReapTimer = nil
+		}
+		m.mu.Unlock()
+		return
+	}
+	if m.dormantSince.IsZero() {
+		m.dormantSince = m.nowTime()
+	}
+	if len(m.runs) > 0 {
+		if m.dormantReapTimer != nil {
+			m.dormantReapTimer.Stop()
+		}
+		delay := m.getRunDormantIdleTimeout()
+		m.dormantReapTimer = time.AfterFunc(delay, func() {
+			m.reapIdleRuns()
+		})
+	}
+	m.mu.Unlock()
+}
+
+func (m *ClaudeManager) reapIdleRuns() {
+	now := m.nowTime()
+	dormant := m.hub != nil && !m.hub.IsActive()
+	idleTimeout := m.getRunIdleTimeout()
+	dormantTimeout := m.getRunDormantIdleTimeout()
+
+	m.mu.Lock()
+	dormantSince := m.dormantSince
+	if dormant && dormantSince.IsZero() {
+		dormantSince = now
+		m.dormantSince = dormantSince
+	}
+	watched := map[string]bool{}
+	for _, ids := range m.watch {
+		for id := range ids {
+			watched[id] = true
+		}
+	}
+	candidates := make([]*ClaudeRun, 0, len(m.runs))
+	for id, r := range m.runs {
+		if r == nil || watched[id] {
+			continue
+		}
+		candidates = append(candidates, r)
+	}
+	m.mu.Unlock()
+
+	for _, r := range candidates {
+		r.sendMu.Lock()
+		r.mu.Lock()
+		eligible := r.alive && !r.running && len(r.queue) == 0 && len(r.permissions) == 0
+		lastAct := r.lastActivity
+		r.mu.Unlock()
+		if !eligible {
+			r.sendMu.Unlock()
+			continue
+		}
+		expired := false
+		if !lastAct.IsZero() && now.Sub(lastAct) >= idleTimeout {
+			expired = true
+		} else if dormant && !dormantSince.IsZero() && now.Sub(dormantSince) >= dormantTimeout {
+			expired = true
+		}
+		if !expired {
+			r.sendMu.Unlock()
+			continue
+		}
+		// Re-check watchers under m.mu before reaping so we never reap a newly opened run.
+		m.mu.Lock()
+		stillUnwatched := true
+		for _, ids := range m.watch {
+			if _, ok := ids[r.id]; ok {
+				stillUnwatched = false
+				break
 			}
-			m.refresh()
+		}
+		m.mu.Unlock()
+		if !stillUnwatched {
+			r.sendMu.Unlock()
+			continue
+		}
+		r.reapLocked()
+		r.sendMu.Unlock()
+	}
+}
+
+func (m *ClaudeManager) syncWatchedSessions() {
+	m.mu.Lock()
+	watch := map[string]int{}
+	for _, ids := range m.watch {
+		for id, window := range ids {
+			if window > watch[id] {
+				watch[id] = window
+			}
+		}
+	}
+	m.mu.Unlock()
+	for id, window := range watch {
+		m.mu.Lock()
+		r := m.runs[id]
+		entry, ok := m.entries[id]
+		active := m.active[id]
+		m.mu.Unlock()
+		if r != nil || !ok {
+			continue
+		}
+		activeKey := active.watchKey()
+		if !entry.Modified.Equal(m.watchedMod[id]) || activeKey != m.watchedActive[id] {
+			m.watchedMod[id] = entry.Modified
+			if m.watchedActive == nil {
+				m.watchedActive = map[string]string{}
+			}
+			m.watchedActive[id] = activeKey
 			m.mu.Lock()
-			watch := map[string]int{}
-			for _, ids := range m.watch {
-				for id, window := range ids {
-					if window > watch[id] {
-						watch[id] = window
-					}
+			var clients []*Client
+			for c, ids := range m.watch {
+				if _, ok := ids[id]; ok {
+					clients = append(clients, c)
 				}
 			}
 			m.mu.Unlock()
-			for id, window := range watch {
-				m.mu.Lock()
-				r := m.runs[id]
-				entry, ok := m.entries[id]
-				active := m.active[id]
-				m.mu.Unlock()
-				if r != nil || !ok {
-					continue
-				}
-				activeKey := active.watchKey()
-				if !entry.Modified.Equal(m.watchedMod[id]) || activeKey != m.watchedActive[id] {
-					m.watchedMod[id] = entry.Modified
-					if m.watchedActive == nil {
-						m.watchedActive = map[string]string{}
-					}
-					m.watchedActive[id] = activeKey
-					m.mu.Lock()
-					var clients []*Client
-					for c, ids := range m.watch {
-						if _, ok := ids[id]; ok {
-							clients = append(clients, c)
-						}
-					}
-					m.mu.Unlock()
-					for _, c := range clients {
-						_ = m.open(c, id, false)
-					}
-				}
-				_ = window
+			for _, c := range clients {
+				_ = m.open(c, id, false)
 			}
 		}
+		_ = window
+	}
+}
+
+func (m *ClaudeManager) run(ctx context.Context) {
+	go m.followWork(ctx)
+	dormantCh := make(chan struct{}, 1)
+	if m.hub != nil && m.hub.activity != nil {
+		m.hub.activity.OnStateChange(func(active bool) {
+			m.onActivityStateChange(active)
+			if !active {
+				select {
+				case dormantCh <- struct{}{}:
+				default:
+				}
+			}
+		})
+	}
+	interval := m.getPollInterval()
+	for {
+		if !m.hub.IsActive() {
+			if !m.hub.WaitActive(ctx) {
+				return
+			}
+		}
+		// On startup or wake from dormancy, refresh immediately.
+		m.refreshActiveRoutine()
+		m.refresh()
+		m.syncWatchedSessions()
+		m.reapIdleRuns()
+
+		tick := time.NewTicker(interval)
+		for m.hub.IsActive() {
+			select {
+			case <-ctx.Done():
+				tick.Stop()
+				return
+			case <-dormantCh:
+				// Re-check m.hub.IsActive() and tear down ticker if dormant.
+			case <-tick.C:
+				if !m.hub.IsActive() {
+					break
+				}
+				m.refreshActiveRoutine()
+				m.refreshRoutine()
+				m.syncWatchedSessions()
+				m.reapIdleRuns()
+			}
+		}
+		tick.Stop()
 	}
 }
 func (m *ClaudeManager) removeClient(c *Client) {
@@ -927,6 +1348,7 @@ func (m *ClaudeManager) open(c *Client, id string, more bool) error {
 	m.mu.Unlock()
 	m.hub.mu.Unlock()
 	if run != nil {
+		run.touchActivity()
 		if more && exists {
 			size := int64(2 << 20)
 			var history *claudeTranscript

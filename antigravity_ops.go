@@ -1820,6 +1820,7 @@ func (m *AntigravityManager) openWork(c *Client, parent, id string, more bool) (
 	w.Mod = time.Time{}
 	w.Size = 0
 	m.workWatch[c][id] = w
+	m.notifyWorkWatchLocked()
 	m.mu.Unlock()
 	if m.hub != nil {
 		m.hub.mu.Unlock()
@@ -1863,7 +1864,7 @@ func (m *AntigravityManager) refreshWork(c *Client, id string, w antigravityWork
 		}
 	}
 	stateKey := rec.Status + ":" + rec.Title + ":" + antigravityAgentState(rec, rec.Running)
-	if !current.Mod.IsZero() && mod.Equal(current.Mod) && size == current.Size && current.State == stateKey && !more {
+	if current.Loaded && mod.Equal(current.Mod) && size == current.Size && current.State == stateKey && !more {
 		return nil
 	}
 
@@ -1901,6 +1902,7 @@ func (m *AntigravityManager) refreshWork(c *Client, id string, w antigravityWork
 		return nil
 	}
 	changed := cur.Digest != digest || more
+	cur.Loaded = true
 	cur.Digest = digest
 	cur.Mod = mod
 	cur.Size = size
