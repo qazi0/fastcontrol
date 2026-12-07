@@ -56,6 +56,7 @@ func mustJSON(v any) []byte {
 // ---- hub ----
 
 type Hub struct {
+	activity     *ActivityGate
 	organization *OrganizationReader
 	links        *sessionLinks
 	claude       *ClaudeManager
@@ -82,7 +83,7 @@ type Hub struct {
 
 func NewHub(ipc *IPCClient, db string) *Hub {
 	home, _ := os.UserHomeDir()
-	h := &Hub{organization: NewOrganizationReader(home), links: newSessionLinks(filepath.Join(home, ".fastcontrol/codex-forks.json")), recovery: newRecoveryManager(home), ipc: ipc, db: db, clients: map[*Client]bool{}, sessions: map[string]*Session{}, execs: map[string]*execRun{}}
+	h := &Hub{activity: NewActivityGate(defaultDormancyGrace), organization: NewOrganizationReader(home), links: newSessionLinks(filepath.Join(home, ".fastcontrol/codex-forks.json")), recovery: newRecoveryManager(home), ipc: ipc, db: db, clients: map[*Client]bool{}, sessions: map[string]*Session{}, execs: map[string]*execRun{}}
 	ipc.OnBroadcast = h.onBroadcast
 	ipc.OnReset = h.onReset
 	return h
