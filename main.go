@@ -152,9 +152,8 @@ func main() {
 	ipc := NewIPCClient(*ipcPath)
 	hub := NewHub(ipc, db)
 	ipc.SetActivity(hub.activity)
-	if runtime.GOOS == "linux" {
-		hub.headless = newHeadlessCodex(hub)
-	} else {
+	hub.headless = newHeadlessCodex(hub)
+	if runtime.GOOS != "linux" {
 		go ipc.RunContext(runCtx)
 	}
 	hub.claude = newClaudeManager(hub)

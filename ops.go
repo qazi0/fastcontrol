@@ -195,6 +195,7 @@ func codexBin() (string, error) {
 	}
 
 	for _, p := range []string{
+		"/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
 		"/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
 		"/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex",
 		"/opt/homebrew/bin/codex",
