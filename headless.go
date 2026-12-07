@@ -455,6 +455,16 @@ func (a *HeadlessCodex) attach(s *Session) {
 	a.mu.Unlock()
 	if data != nil {
 		s.applyHeadless(data)
+		return
+	}
+	select {
+	case s.cmds <- func() {
+		if s.connecting {
+			s.connecting = false
+			s.sendMeta()
+		}
+	}:
+	default:
 	}
 }
 func (s *Session) applyHeadless(data []byte) {
@@ -470,6 +480,7 @@ func (s *Session) applyHeadless(data []byte) {
 		old := s.state
 		s.state = state
 		s.owner = "fastcontrol-app-server"
+		s.connecting = false
 		s.setLive(true)
 		if old == nil {
 			s.clearDirty()
@@ -553,6 +564,9 @@ func (a *HeadlessCodex) resume(id string) error {
 	}
 	result, err := a.call("thread/resume", map[string]any{"threadId": id, "excludeTurns": true})
 	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "already has an active writer") {
+			return errors.New("This chat is currently open in the Codex desktop app. Switch away from it or close the desktop app to continue from your phone.")
+		}
 		return err
 	}
 	_, err = a.remember(result)
