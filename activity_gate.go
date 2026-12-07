@@ -108,15 +108,16 @@ func (g *ActivityGate) AddForeground(delta int) {
 		return
 	}
 	var cbs []func(bool)
+	var nextActive bool
 	g.mu.Lock()
 	g.foregroundClients += delta
 	if g.foregroundClients < 0 {
 		g.foregroundClients = 0
 	}
-	cbs = g.recomputeLocked()
+	cbs, nextActive = g.recomputeLocked()
 	g.mu.Unlock()
 	for _, fn := range cbs {
-		fn(true)
+		fn(nextActive)
 	}
 }
 
@@ -125,6 +126,7 @@ func (g *ActivityGate) AddActiveTurn(delta int) {
 		return
 	}
 	var stateCbs []func(bool)
+	var nextActive bool
 	var turnCbs []func(int)
 	var count int
 	g.mu.Lock()
@@ -134,13 +136,13 @@ func (g *ActivityGate) AddActiveTurn(delta int) {
 		g.activeTurns = 0
 	}
 	count = g.activeTurns
-	stateCbs = g.recomputeLocked()
+	stateCbs, nextActive = g.recomputeLocked()
 	if count != prev && len(g.onTurnCount) > 0 {
 		turnCbs = append([]func(int){}, g.onTurnCount...)
 	}
 	g.mu.Unlock()
 	for _, fn := range stateCbs {
-		fn(true)
+		fn(nextActive)
 	}
 	for _, fn := range turnCbs {
 		fn(count)
@@ -153,24 +155,27 @@ func (g *ActivityGate) Touch() {
 	if g == nil {
 		return
 	}
-	var cbs []func(bool)
+	var wakeCbs, dormantCbs []func(bool)
 	g.mu.Lock()
 	if g.dormant {
 		g.dormant = false
 		close(g.waitCh)
 		if len(g.onStateChange) > 0 {
-			cbs = append([]func(bool){}, g.onStateChange...)
+			wakeCbs = append([]func(bool){}, g.onStateChange...)
 		}
 	}
 	if g.foregroundClients == 0 && g.activeTurns == 0 {
-		g.armGraceLocked()
+		dormantCbs = g.armGraceLocked()
 	} else if g.graceTimer != nil {
 		g.graceTimer.Stop()
 		g.graceTimer = nil
 	}
 	g.mu.Unlock()
-	for _, fn := range cbs {
+	for _, fn := range wakeCbs {
 		fn(true)
+	}
+	for _, fn := range dormantCbs {
+		fn(false)
 	}
 }
 
@@ -187,7 +192,7 @@ func (g *ActivityGate) SetGrace(d time.Duration) {
 	g.mu.Unlock()
 }
 
-func (g *ActivityGate) recomputeLocked() []func(bool) {
+func (g *ActivityGate) recomputeLocked() ([]func(bool), bool) {
 	if g.foregroundClients > 0 || g.activeTurns > 0 {
 		if g.graceTimer != nil {
 			g.graceTimer.Stop()
@@ -197,24 +202,23 @@ func (g *ActivityGate) recomputeLocked() []func(bool) {
 			g.dormant = false
 			close(g.waitCh)
 			if len(g.onStateChange) > 0 {
-				return append([]func(bool){}, g.onStateChange...)
+				return append([]func(bool){}, g.onStateChange...), true
 			}
 		}
-		return nil
+		return nil, true
 	}
 	if !g.dormant {
-		g.armGraceLocked()
+		return g.armGraceLocked(), false
 	}
-	return nil
+	return nil, false
 }
 
-func (g *ActivityGate) armGraceLocked() {
+func (g *ActivityGate) armGraceLocked() []func(bool) {
 	if g.graceTimer != nil {
 		g.graceTimer.Stop()
 	}
 	if g.grace == 0 {
-		g.enterDormantLocked()
-		return
+		return g.enterDormantLocked()
 	}
 	g.graceTimer = time.AfterFunc(g.grace, func() {
 		var cbs []func(bool)
@@ -228,6 +232,7 @@ func (g *ActivityGate) armGraceLocked() {
 			fn(false)
 		}
 	})
+	return nil
 }
 
 func (g *ActivityGate) enterDormantLocked() []func(bool) {
