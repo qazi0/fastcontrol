@@ -29,6 +29,8 @@ type HeadlessCodex struct {
 	hub                        *Hub
 	opMu, startMu, writeMu, mu sync.Mutex
 	write                      func([]byte) error
+	closeFn                    func()
+	dormantTimer               *time.Timer
 	pending                    map[string]chan rpcResult
 	pendingThreads             map[string]string
 	threads                    map[string]map[string]any
@@ -42,7 +44,63 @@ type rpcResult struct {
 }
 
 func newHeadlessCodex(h *Hub) *HeadlessCodex {
-	return &HeadlessCodex{hub: h, pending: map[string]chan rpcResult{}, pendingThreads: map[string]string{}, threads: map[string]map[string]any{}, settings: map[string]map[string]any{}, requests: map[string]map[string]any{}}
+	a := &HeadlessCodex{hub: h, pending: map[string]chan rpcResult{}, pendingThreads: map[string]string{}, threads: map[string]map[string]any{}, settings: map[string]map[string]any{}, requests: map[string]map[string]any{}}
+	if h != nil && h.activity != nil {
+		h.activity.OnStateChange(func(active bool) {
+			a.onActivityChange(active)
+		})
+	}
+	return a
+}
+
+func (a *HeadlessCodex) ownsThread(id string) bool {
+	if a == nil || id == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.write != nil && a.threads[id] != nil
+}
+
+func (a *HeadlessCodex) onActivityChange(active bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if active {
+		if a.dormantTimer != nil {
+			a.dormantTimer.Stop()
+			a.dormantTimer = nil
+		}
+		return
+	}
+	if a.write == nil || a.dormantTimer != nil {
+		return
+	}
+	a.dormantTimer = time.AfterFunc(3*time.Minute, func() {
+		a.closeIfDormant()
+	})
+}
+
+func (a *HeadlessCodex) closeIfDormant() {
+	if a.hub != nil && a.hub.IsActive() {
+		return
+	}
+	a.mu.Lock()
+	a.dormantTimer = nil
+	if a.write == nil {
+		a.mu.Unlock()
+		return
+	}
+	for _, t := range a.threads {
+		if lastTurnIDJSON(t) != "" {
+			a.mu.Unlock()
+			return
+		}
+	}
+	closeFn := a.closeFn
+	a.mu.Unlock()
+	if closeFn != nil {
+		closeFn()
+	}
 }
 func (a *HeadlessCodex) start() error {
 	a.startMu.Lock()
@@ -118,6 +176,11 @@ func (a *HeadlessCodex) start() error {
 	closeConnection := func() { closeOnce.Do(closeTransport) }
 	a.mu.Lock()
 	a.write = write
+	a.closeFn = closeConnection
+	if a.dormantTimer != nil {
+		a.dormantTimer.Stop()
+		a.dormantTimer = nil
+	}
 	a.mu.Unlock()
 	go func() {
 		defer closeConnection()
@@ -130,6 +193,7 @@ func (a *HeadlessCodex) start() error {
 		}
 		a.mu.Lock()
 		a.write = nil
+		a.closeFn = nil
 		for id, ch := range a.pending {
 			ch <- rpcResult{err: errors.New("Codex Connection Closed. Retry The Message")}
 			delete(a.pending, id)
@@ -599,7 +663,11 @@ func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 		if !loaded {
 			return false
 		}
-	case "new", "send", "stop", "wake", "settings", "approve", "answer", "compact", "archive", "unarchive", "models", "projects", "project":
+	case "models", "projects", "project":
+		if a.hub != nil && a.hub.db != "" {
+			return false
+		}
+	case "new", "send", "stop", "wake", "settings", "approve", "answer", "compact", "archive", "unarchive":
 	default:
 		return false
 	}
@@ -809,6 +877,10 @@ func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 			if err == nil {
 				a.mu.Lock()
 				settings := a.settings[m.ID]
+				if settings == nil {
+					settings = map[string]any{}
+					a.settings[m.ID] = settings
+				}
 				for key, value := range map[string]string{"model": m.Model, "effort": m.Effort, "approvalPolicy": m.ApprovalPolicy, "approvalsReviewer": m.Reviewer} {
 					if value != "" {
 						settings[key] = value

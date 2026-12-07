@@ -327,15 +327,25 @@ func (h *Hub) refreshList() {
 	_ = h.refreshListErr()
 }
 
+func (h *Hub) useHeadlessFor(id string) bool {
+	if h == nil || h.headless == nil {
+		return false
+	}
+	if h.ipc == nil || h.ipc.ClientID() == "" {
+		return true
+	}
+	return id != "" && h.headless.ownsThread(id)
+}
+
 func (h *Hub) refreshListErr() error {
 	h.listMu.Lock()
 	defer h.listMu.Unlock()
 	var ts []ThreadInfo
 	var err error
-	if h.headless != nil {
-		ts, err = h.headless.listThreads()
-	} else if h.db != "" {
+	if h.db != "" {
 		ts, err = listThreads(h.db)
+	} else if h.headless != nil {
+		ts, err = h.headless.listThreads()
 	} else {
 		ts = []ThreadInfo{}
 	}
@@ -545,7 +555,7 @@ func (h *Hub) handle(c *Client, raw []byte) {
 	if h.handleAgents(c, raw) {
 		return
 	}
-	if h.headless != nil && h.headless.handle(c, raw) {
+	if h.useHeadlessFor(route.ID) && h.headless.handle(c, raw) {
 		return
 	}
 	var m struct {
@@ -1141,7 +1151,7 @@ func (s *Session) run() {
 				armFlush()
 			}
 		case <-s.resync:
-			if s.hub.headless != nil {
+			if s.hub.useHeadlessFor(s.id) {
 				go s.hub.headless.attach(s)
 			} else if s.owner != "" {
 				s.follow(s.owner, true)
@@ -1208,7 +1218,7 @@ func (s *Session) dropLive() {
 // tryFollow asks the IPC router which desktop window owns the thread and, if
 // one does, subscribes as a follower. Runs off the session goroutine.
 func (s *Session) tryFollow() {
-	if s.hub.headless != nil {
+	if s.hub.useHeadlessFor(s.id) {
 		s.hub.headless.attach(s)
 		return
 	}
