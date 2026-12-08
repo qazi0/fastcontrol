@@ -32,6 +32,7 @@ type HeadlessCodex struct {
 	closeFn                    func()
 	childPID                   int
 	dormantTimer               *time.Timer
+	publishTimers              map[string]*time.Timer
 	pending                    map[string]chan rpcResult
 	pendingThreads             map[string]string
 	threads                    map[string]map[string]any
@@ -47,7 +48,7 @@ type rpcResult struct {
 }
 
 func newHeadlessCodex(h *Hub) *HeadlessCodex {
-	a := &HeadlessCodex{hub: h, pending: map[string]chan rpcResult{}, pendingThreads: map[string]string{}, threads: map[string]map[string]any{}, settings: map[string]map[string]any{}, requests: map[string]map[string]any{}}
+	a := &HeadlessCodex{hub: h, publishTimers: map[string]*time.Timer{}, pending: map[string]chan rpcResult{}, pendingThreads: map[string]string{}, threads: map[string]map[string]any{}, settings: map[string]map[string]any{}, requests: map[string]map[string]any{}}
 	if h != nil && h.activity != nil {
 		h.activity.OnStateChange(func(active bool) {
 			a.onActivityChange(active)
@@ -203,6 +204,10 @@ func (a *HeadlessCodex) start() error {
 		a.write = nil
 		a.closeFn = nil
 		a.childPID = 0
+		for id, tm := range a.publishTimers {
+			tm.Stop()
+			delete(a.publishTimers, id)
+		}
 		for id, ch := range a.pending {
 			ch <- rpcResult{err: errors.New("Codex Connection Closed. Retry The Message")}
 			delete(a.pending, id)
@@ -321,6 +326,7 @@ func (a *HeadlessCodex) receive(data []byte) {
 	if t == nil {
 		return
 	}
+	coalesce := false
 	if len(f.ID) > 0 {
 		key := string(f.ID)
 		a.requests[key] = map[string]any{"id": json.RawMessage(append([]byte(nil), f.ID...)), "method": f.Method, "params": p}
@@ -341,6 +347,7 @@ func (a *HeadlessCodex) receive(data []byte) {
 				}
 			}
 		case "item/agentMessage/delta", "item/commandExecution/outputDelta", "item/reasoning/summaryTextDelta", "item/reasoning/summaryPartAdded":
+			coalesce = true
 			if turn := headlessTurn(t, str(p, "turnId")); turn != nil {
 				for _, raw := range anySlice(turn["items"]) {
 					item, _ := raw.(map[string]any)
@@ -367,10 +374,12 @@ func (a *HeadlessCodex) receive(data []byte) {
 				}
 			}
 		case "turn/diff/updated":
+			coalesce = true
 			if turn := headlessTurn(t, str(p, "turnId")); turn != nil {
 				turn["diff"] = clipHead(str(p, "diff"), 2<<20)
 			}
 		case "thread/tokenUsage/updated":
+			coalesce = true
 			t["tokenUsage"] = p["tokenUsage"]
 		case "thread/status/changed":
 			t["status"] = p["status"]
@@ -380,7 +389,11 @@ func (a *HeadlessCodex) receive(data []byte) {
 			delete(a.requests, string(mustJSON(p["requestId"])))
 		}
 	}
-	a.publishLocked(id)
+	if coalesce {
+		a.schedulePublishLocked(id)
+	} else {
+		a.publishLocked(id)
+	}
 }
 func anySlice(value any) []any { result, _ := value.([]any); return result }
 func lenAny(value any) int     { return len(anySlice(value)) }
@@ -450,7 +463,26 @@ func (a *HeadlessCodex) stateLocked(id string) []byte {
 	}
 	return mustJSON(map[string]any{"title": firstNonEmpty(str(t, "name"), str(t, "preview"), "New Chat"), "cwd": t["cwd"], "latestModel": t["model"], "latestReasoningEffort": t["reasoningEffort"], "latestThreadSettings": a.settings[id], "latestTokenUsageInfo": t["tokenUsage"], "gitInfo": t["gitInfo"], "threadRuntimeStatus": t["status"], "turnsPagination": t["turnsPagination"], "requests": requests, "turnHistory": map[string]any{"history": map[string]any{"entitiesByKey": entities, "islands": []any{map[string]any{"entries": entries}}}}})
 }
+func (a *HeadlessCodex) schedulePublishLocked(id string) {
+	if a.publishTimers == nil {
+		a.publishTimers = map[string]*time.Timer{}
+	}
+	if a.publishTimers[id] != nil {
+		return
+	}
+	a.publishTimers[id] = time.AfterFunc(80*time.Millisecond, func() {
+		a.mu.Lock()
+		delete(a.publishTimers, id)
+		a.publishLocked(id)
+		a.mu.Unlock()
+	})
+}
+
 func (a *HeadlessCodex) publishLocked(id string) {
+	if tm := a.publishTimers[id]; tm != nil {
+		tm.Stop()
+		delete(a.publishTimers, id)
+	}
 	a.hub.mu.Lock()
 	s := a.hub.sessions[id]
 	a.hub.mu.Unlock()
