@@ -30,6 +30,7 @@ type HeadlessCodex struct {
 	opMu, startMu, writeMu, mu sync.Mutex
 	write                      func([]byte) error
 	closeFn                    func()
+	childPID                   int
 	dormantTimer               *time.Timer
 	pending                    map[string]chan rpcResult
 	pendingThreads             map[string]string
@@ -38,6 +39,8 @@ type HeadlessCodex struct {
 	requests                   map[string]map[string]any
 	sequence                   uint64
 }
+
+var errCodexNeedsTakeover = errors.New("This chat is currently running in the Codex desktop app. Confirm Take Over to continue from your phone.")
 type rpcResult struct {
 	value map[string]any
 	err   error
@@ -116,6 +119,7 @@ func (a *HeadlessCodex) start() error {
 	var read func() ([]byte, error)
 	var closeTransport func()
 	var write func([]byte) error
+	var childPID int
 	if st, err := os.Stat(socket); err == nil && st.Mode()&os.ModeSocket != 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -158,6 +162,9 @@ func (a *HeadlessCodex) start() error {
 			_ = output.Close()
 			return err
 		}
+		if cmd.Process != nil {
+			childPID = cmd.Process.Pid
+		}
 		scanner := bufio.NewScanner(output)
 		scanner.Buffer(make([]byte, 64<<10), 32<<20)
 		read = func() ([]byte, error) {
@@ -177,6 +184,7 @@ func (a *HeadlessCodex) start() error {
 	a.mu.Lock()
 	a.write = write
 	a.closeFn = closeConnection
+	a.childPID = childPID
 	if a.dormantTimer != nil {
 		a.dormantTimer.Stop()
 		a.dormantTimer = nil
@@ -194,6 +202,7 @@ func (a *HeadlessCodex) start() error {
 		a.mu.Lock()
 		a.write = nil
 		a.closeFn = nil
+		a.childPID = 0
 		for id, ch := range a.pending {
 			ch <- rpcResult{err: errors.New("Codex Connection Closed. Retry The Message")}
 			delete(a.pending, id)
@@ -552,20 +561,39 @@ func (a *HeadlessCodex) remember(result map[string]any) (string, error) {
 	a.mu.Unlock()
 	return id, nil
 }
-func (a *HeadlessCodex) resume(id string) error {
+func (a *HeadlessCodex) resume(id string, allowTakeover bool) error {
 	a.mu.Lock()
 	loaded := a.threads[id] != nil && a.settings[id] != nil
 	if status, ok := a.threads[id]["status"].(map[string]any); ok && str(status, "type") == "notLoaded" {
 		loaded = false
 	}
+	ownPID := a.childPID
 	a.mu.Unlock()
 	if loaded {
 		return nil
 	}
 	result, err := a.call("thread/resume", map[string]any{"threadId": id, "excludeTurns": true})
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "already has an active writer") {
+		running := false
+		if a.hub != nil {
+			if s := a.hub.session(id, false); s != nil {
+				running = s.isRunning()
+			}
+		}
+		if running && !allowTakeover {
+			return errCodexNeedsTakeover
+		}
+		released, relErr := releaseCodexWriterLock(id, ownPID)
+		if relErr != nil {
+			return relErr
+		}
+		if released {
+			result, err = a.call("thread/resume", map[string]any{"threadId": id, "excludeTurns": true})
+		}
+	}
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "already has an active writer") {
-			return errors.New("This chat is currently open in the Codex desktop app. Switch away from it or close the desktop app to continue from your phone.")
+			return errors.New("This chat is currently open in the Codex desktop app and could not be taken over automatically.")
 		}
 		return err
 	}
@@ -665,6 +693,7 @@ func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 		Op, ID, Text, Cwd, Model, Effort, ApprovalPolicy, Sandbox, Reviewer, ReqID, Method, Decision, Nonce string
 		Images                                                                                              []string
 		Answers                                                                                             map[string][]string
+		Takeover                                                                                            bool
 	}
 	if json.Unmarshal(raw, &m) != nil {
 		return true
@@ -854,8 +883,12 @@ func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 			ack(err, nil)
 			return
 		}
-		if err := a.resume(m.ID); err != nil {
-			ack(err, nil)
+		if err := a.resume(m.ID, m.Takeover || m.Op == "wake"); err != nil {
+			var extra map[string]any
+			if errors.Is(err, errCodexNeedsTakeover) {
+				extra = map[string]any{"needsTakeover": true}
+			}
+			ack(err, extra)
 			return
 		}
 		var err error

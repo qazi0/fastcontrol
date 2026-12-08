@@ -3119,6 +3119,14 @@ async function sendText(text, options = {}) {
   if (!a.ok) {
     pending.remove();waiting?.remove();
     if(fromInput) {store.set(sent.voiceKey,savedVoiceDraft||{id:'',text:keep});if(sameChat()&&!input.value){input.value=keep;autosize();}}
+    if (a.needsTakeover && !options.takeoverConfirmed) {
+      renderActivity();
+      openSheet("takeover", {
+        computer: serverName(S.sid),
+        onConfirm: () => sendText(text, { ...options, takeoverConfirmed: true }),
+      });
+      return;
+    }
     toast(nice(a.msg));renderActivity();return;
   }
   for(const [batchId,batch] of attachmentBatches)if(batch.list===sent.list)attachmentBatches.delete(batchId);
