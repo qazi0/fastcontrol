@@ -474,10 +474,17 @@ const MessageContent = (() => {
     }
     return {path, label};
   }
+  function createdThreadDirective(body) {
+    const match = /\b(?:threadId|thread_id)\s*=\s*(?:"([^"\n]+)"|'([^'\n]+)'|([a-zA-Z0-9_-]+))/.exec(body || '');
+    const id = match ? (match[1] || match[2] || match[3] || '').trim() : '';
+    if (!id) return 'Created Thread';
+    return 'Created Thread (`' + id.slice(0, 8) + '`)';
+  }
   function renderFileCitations(text, render) {
     // Inline code is literal. Fenced blocks are separated by the Markdown renderer.
-    return text.replace(/(`+)[^\n]*?\1|:{1,2}codex-file-citation\{((?:[^"'{}\n]|"(?:\\.|[^"\\])*"|'[^']*')*)\}/g, (match, code, body) => {
+    return text.replace(/(`+)[^\n]*?\1|:{1,2}(codex-file-citation|created-thread)\{((?:[^"'{}\n]|"(?:\\.|[^"\\])*"|'[^']*')*)\}/g, (match, code, kind, body) => {
       if (code) return match;
+      if (kind === 'created-thread') return createdThreadDirective(body);
       const citation = fileCitation(body);
       return citation ? render(citation) : 'Source Unavailable';
     });

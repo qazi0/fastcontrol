@@ -295,8 +295,8 @@ func (a *HeadlessCodex) receive(data []byte) {
 		_ = json.Unmarshal(f.ID, &id)
 		if threadID := a.pendingThreads[id]; threadID != "" {
 			if turn, ok := f.Result["turn"].(map[string]any); ok && a.threads[threadID] != nil {
-				if previous := headlessTurn(a.threads[threadID], str(turn, "id")); previous != nil && lenAny(turn["items"]) == 0 {
-					turn["items"] = previous["items"]
+				if previous := headlessTurn(a.threads[threadID], str(turn, "id")); previous != nil {
+					mergeHeadlessTurnItems(previous, turn)
 				}
 				putHeadlessTurn(a.threads[threadID], turn)
 				a.publishLocked(threadID)
@@ -334,9 +334,8 @@ func (a *HeadlessCodex) receive(data []byte) {
 		switch f.Method {
 		case "turn/started", "turn/completed":
 			if turn, ok := p["turn"].(map[string]any); ok {
-				old := headlessTurn(t, str(turn, "id"))
-				if old != nil && lenAny(turn["items"]) == 0 {
-					turn["items"] = old["items"]
+				if old := headlessTurn(t, str(turn, "id")); old != nil {
+					mergeHeadlessTurnItems(old, turn)
 				}
 				putHeadlessTurn(t, turn)
 			}
@@ -418,6 +417,30 @@ func putHeadlessTurn(thread, turn map[string]any) {
 	}
 	thread["turns"] = append(turns, turn)
 }
+func mergeHeadlessTurnItems(old, next map[string]any) {
+	if old == nil || next == nil {
+		return
+	}
+	oldItems := anySlice(old["items"])
+	if len(oldItems) == 0 {
+		return
+	}
+	nextItems := anySlice(next["items"])
+	if len(nextItems) == 0 {
+		next["items"] = oldItems
+		return
+	}
+	merged := make([]any, len(oldItems))
+	copy(merged, oldItems)
+	temp := map[string]any{"items": merged}
+	for _, raw := range nextItems {
+		if item, ok := raw.(map[string]any); ok {
+			putHeadlessItem(temp, item)
+		}
+	}
+	next["items"] = temp["items"]
+}
+
 func putHeadlessItem(turn, item map[string]any) {
 	items := anySlice(turn["items"])
 	for i, raw := range items {
