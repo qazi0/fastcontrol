@@ -36,7 +36,7 @@ func releaseCodexWriterLock(id string, ownPID int) (bool, error) {
 		if pid <= 1 || pid == myPID || (ownPID > 0 && pid == ownPID) {
 			continue
 		}
-		if !isExternalCodexAppServer(pid) {
+		if !isExternalCodexProcess(pid) {
 			continue
 		}
 		if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
@@ -92,13 +92,25 @@ func codexLockHolderPIDs(lockPath string) []int {
 	return pids
 }
 
-func isExternalCodexAppServer(pid int) bool {
+func isExternalCodexProcess(pid int) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/bin/ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
 	if err != nil {
 		return false
 	}
-	cmd := strings.ToLower(strings.TrimSpace(string(out)))
-	return strings.Contains(cmd, "codex") && strings.Contains(cmd, "app-server")
+	cmd := strings.TrimSpace(string(out))
+	if cmd == "" {
+		return false
+	}
+	fields := strings.Fields(cmd)
+	if len(fields) == 0 {
+		return false
+	}
+	exe := strings.ToLower(filepath.Base(fields[0]))
+	if exe == "codex" || exe == "codex.exe" {
+		return true
+	}
+	lower := strings.ToLower(cmd)
+	return strings.Contains(lower, "/codex ") && (strings.Contains(lower, "app-server") || strings.Contains(lower, " exec"))
 }
