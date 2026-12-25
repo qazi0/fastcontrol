@@ -331,3 +331,67 @@ func TestSQLiteThreadsProjectsAndArbitraryWALDB(t *testing.T) {
 		t.Fatalf("unexpected agy rows: %s err=%v", data, err)
 	}
 }
+
+func TestSQLiteUnpooledImmediateClose(t *testing.T) {
+	sqliteDisablePool.Store(true)
+	t.Cleanup(func() { sqliteDisablePool.Store(false) })
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpooled.sqlite")
+	writer := openTestSQLiteWriter(t, path)
+	if _, err := writer.Exec(`CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('a', '1');`); err != nil {
+		writer.Close()
+		t.Fatalf("seed db: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				data, err := sqliteJSON(path, "SELECT k, v FROM kv")
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if !strings.Contains(string(data), `"v":"1"`) {
+					errCh <- errors.New("unexpected query result: " + string(data))
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		writer.Close()
+		t.Fatalf("unpooled concurrent read failed: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	// Verify nothing was added to sqlitePool for path.
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlitePoolMu.Lock()
+	_, hasRO := sqlitePool[sqlitePoolKey{path: abs, query: sqliteReadOnlyQuery}]
+	_, hasImm := sqlitePool[sqlitePoolKey{path: abs, query: sqliteImmutableQuery}]
+	sqlitePoolMu.Unlock()
+	if hasRO || hasImm {
+		t.Fatalf("unpooled mode leaked pool entry: ro=%v imm=%v", hasRO, hasImm)
+	}
+
+	// Rename and remove must succeed cleanly with zero lingering handles.
+	renamed := filepath.Join(dir, "renamed.sqlite")
+	if err := os.Rename(path, renamed); err != nil {
+		t.Fatalf("rename after unpooled read failed: %v", err)
+	}
+	if err := os.Remove(renamed); err != nil {
+		t.Fatalf("remove after unpooled read failed: %v", err)
+	}
+}

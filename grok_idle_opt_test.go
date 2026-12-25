@@ -153,6 +153,22 @@ func TestGrokSessionCacheAndBoundedEventsTail(t *testing.T) {
 		t.Fatalf("unexpected cached record: ok=%v rec=%+v", ok, rec2)
 	}
 
+	// Same-tick, same-size overwrite (simulating coarse Linux ext4 mtime) must NOT return stale record.
+	beforeStat, err := os.Stat(summaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(summaryPath, []byte(`{"id":"sess-cache-1","generated_title":"Changed Title"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(summaryPath, beforeStat.ModTime(), beforeStat.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	recSameTick, ok := grokLoadOneRecord(sessDir, "enc", "sess-cache-1", "/tmp")
+	if !ok || recSameTick.Title != "Changed Title" {
+		t.Fatalf("expected same-tick same-size overwrite to bypass racy cache, got %+v", recSameTick)
+	}
+
 	// Update summary.json with different size -> cache invalidates.
 	if err := os.WriteFile(summaryPath, []byte(`{"id":"sess-cache-1","generated_title":"Updated Longer Title"}`), 0600); err != nil {
 		t.Fatal(err)

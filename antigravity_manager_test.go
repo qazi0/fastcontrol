@@ -607,7 +607,9 @@ func TestAntigravityManagerModelsDiscoveryProbeAndCaching(t *testing.T) {
 	}
 
 	// When zero sessions exist and cache expires, falls back to session/new in TempDir + session/close.
-	_ = os.Remove(dbPath)
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatalf("remove test db: %v", err)
+	}
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 	h.mgr.refresh()

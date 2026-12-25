@@ -28,13 +28,25 @@ const (
 	defaultClaudeWorkListTTL              = 4 * time.Second
 	defaultClaudeRunIdleTimeout           = 10 * time.Minute
 	defaultClaudeRunDormantIdleTimeout    = 3 * time.Minute
+	// fsMtimeStableWindow guards mtime-based file and directory caches against
+	// coarse filesystem timestamp granularity (e.g. ~4ms Linux kernel jiffies,
+	// ~15ms Windows NTFS ticks, or 1s HFS+/FAT timestamps). A path modified within
+	// this window of scanStart can be modified again in the same tick without its
+	// mtime changing, so callers must not trust an mtime-only cache hit until it
+	// ages past this window.
+	fsMtimeStableWindow = 2 * time.Second
 )
+
+func fsMtimeStable(scanStart, modTime time.Time) bool {
+	return !modTime.IsZero() && scanStart.Sub(modTime) >= fsMtimeStableWindow
+}
 
 type claudeSessionFileCacheEntry struct {
 	modTime time.Time
 	size    int64
 	pid     int
 	active  claudeActive
+	stable  bool
 }
 
 type claudePreference struct {
@@ -896,14 +908,16 @@ func (m *ClaudeManager) refreshWithMode(routine bool) {
 	}
 }
 
-func (m *ClaudeManager) readClaudeSessionFile(dir, name string, pid int) (claudeSessionFileCacheEntry, bool) {
+func (m *ClaudeManager) readClaudeSessionFile(dir, name string, pid int, force bool, scanStart time.Time) (claudeSessionFileCacheEntry, bool) {
 	path := filepath.Join(dir, name)
 	st, err := os.Lstat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 64<<10 {
 		return claudeSessionFileCacheEntry{}, false
 	}
-	if cached, ok := m.sessionFileCache[name]; ok && cached.pid == pid && cached.modTime.Equal(st.ModTime()) && cached.size == st.Size() {
-		return cached, true
+	if !force {
+		if cached, ok := m.sessionFileCache[name]; ok && cached.stable && cached.pid == pid && cached.modTime.Equal(st.ModTime()) && cached.size == st.Size() {
+			return cached, true
+		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -930,10 +944,11 @@ func (m *ClaudeManager) readClaudeSessionFile(dir, name string, pid int) (claude
 		size:    st.Size(),
 		pid:     pid,
 		active:  sf,
+		stable:  fsMtimeStable(scanStart, st.ModTime()),
 	}, true
 }
 
-func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
+func (m *ClaudeManager) readClaudeSessionFiles(force bool) (map[int]claudeActive, bool) {
 	dir := m.claudeSessionsDir()
 	if dir == "" {
 		return nil, false
@@ -943,6 +958,7 @@ func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
 		m.sessionsDirValid = false
 		m.sessionFileCache = nil
 	}
+	scanStart := time.Now()
 	dirSt, err := os.Stat(dir)
 	if err != nil || !dirSt.IsDir() {
 		m.sessionsDirValid = false
@@ -950,12 +966,12 @@ func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
 		return nil, false
 	}
 	byPID := map[int]claudeActive{}
-	if m.sessionsDirValid && dirSt.ModTime().Equal(m.sessionsDirMod) {
+	if !force && m.sessionsDirValid && dirSt.ModTime().Equal(m.sessionsDirMod) {
 		for name, cached := range m.sessionFileCache {
 			if !m.isPIDAlive(cached.pid) {
 				continue
 			}
-			entry, ok := m.readClaudeSessionFile(dir, name, cached.pid)
+			entry, ok := m.readClaudeSessionFile(dir, name, cached.pid, false, scanStart)
 			if !ok {
 				if _, statErr := os.Lstat(filepath.Join(dir, name)); os.IsNotExist(statErr) {
 					delete(m.sessionFileCache, name)
@@ -991,7 +1007,7 @@ func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
 			nextCache[name] = claudeSessionFileCacheEntry{pid: pid}
 			continue
 		}
-		cachedEntry, ok := m.readClaudeSessionFile(dir, name, pid)
+		cachedEntry, ok := m.readClaudeSessionFile(dir, name, pid, force, scanStart)
 		if !ok {
 			nextCache[name] = claudeSessionFileCacheEntry{pid: pid}
 			continue
@@ -1000,7 +1016,7 @@ func (m *ClaudeManager) readClaudeSessionFiles() (map[int]claudeActive, bool) {
 		byPID[pid] = cachedEntry.active
 	}
 	m.sessionsDirMod = dirSt.ModTime()
-	m.sessionsDirValid = true
+	m.sessionsDirValid = fsMtimeStable(scanStart, dirSt.ModTime())
 	m.sessionFileCache = nextCache
 	return byPID, true
 }
@@ -1033,7 +1049,7 @@ func (m *ClaudeManager) shouldRunRoutineAgentsCLI(sessionByPID map[int]claudeAct
 func (m *ClaudeManager) refreshActiveWithCLI(forceCLI bool) {
 	m.activeMu.Lock()
 	defer m.activeMu.Unlock()
-	sessionByPID, sessionsOK := m.readClaudeSessionFiles()
+	sessionByPID, sessionsOK := m.readClaudeSessionFiles(forceCLI)
 	var values []claudeActive
 	agentsOK := false
 	runCLI := forceCLI || m.shouldRunRoutineAgentsCLI(sessionByPID)

@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -43,9 +45,18 @@ type sqlitePoolEntry struct {
 }
 
 var (
-	sqlitePoolMu sync.Mutex
-	sqlitePool   = map[sqlitePoolKey]*sqlitePoolEntry{}
+	sqlitePoolMu      sync.Mutex
+	sqlitePool        = map[sqlitePoolKey]*sqlitePoolEntry{}
+	sqliteDisablePool atomic.Bool
 )
+
+// sqliteShouldPool reports whether read-only SQLite handles may be kept open
+// in sqlitePool across calls. On Windows, open file handles prevent deleting
+// or renaming SQLite databases (blocking external apps and TempDir cleanup),
+// so handles are closed immediately when withReadOnlySQLite returns.
+func sqliteShouldPool() bool {
+	return runtime.GOOS != "windows" && !sqliteDisablePool.Load()
+}
 
 func getPooledReadOnlySQLite(absolute, query string, info os.FileInfo) (*sql.DB, error) {
 	key := sqlitePoolKey{path: absolute, query: query}
@@ -190,6 +201,15 @@ func withReadOnlySQLite(ctx context.Context, path string, fn func(context.Contex
 	}
 
 	run := func(query string) error {
+		if !sqliteShouldPool() {
+			db, err := sql.Open("sqlite", sqliteFileURI(absolute, query))
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			return fn(ctx, db)
+		}
 		db, err := getPooledReadOnlySQLite(absolute, query, info)
 		if err != nil {
 			return err
