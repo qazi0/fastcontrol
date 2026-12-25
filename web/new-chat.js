@@ -2,13 +2,15 @@
 
 function sessionModelLabel(model) {
   if (!model) return "Model";
-  const name = model.name || "", resolved = model.resolved || model.slug;
+  const name = String(model.name || "").trim(), resolved = model.resolved || model.slug || "";
   const alias = !!(model.resolved && model.resolved !== model.slug);
-  return alias && !/\d/.test(name) && /\d/.test(resolved || "") && model.slug !== "default" ? shortModel(resolved) : name || shortModel(resolved);
+  const rawSlugName = !!name && name === name.toLowerCase() && (name === model.slug || name === model.resolved);
+  if (rawSlugName) return shortModel(model.slug === "default" ? model.slug : (resolved || name));
+  return alias && !/\d/.test(name) && /\d/.test(resolved) && model.slug !== "default" ? shortModel(resolved) : name || shortModel(resolved);
 }
 function sortNewChatEfforts(list) {
   if (typeof sortEffortsAscending === "function") return sortEffortsAscending(list);
-  const rank = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5, ultra: 6 };
+  const rank = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5, ultra: 6, persistent: 7 };
   const seen = new Set(), items = [];
   for (const raw of list || []) {
     const value = String(raw || "").trim().toLowerCase();
@@ -21,7 +23,10 @@ function sortNewChatEfforts(list) {
 }
 function newChatModel(connection, draft) {
   const models = connection?.models?.models || [], value = draft.model || connection?.models?.default?.model;
-  return models.find(model => model.slug === value || model.resolved === value) || (!draft.model ? models[0] : undefined);
+  const matched = typeof findModel === "function"
+    ? findModel(value, models)
+    : (models.find(model => model.slug === value) || models.find(model => model.slug !== "default" && model.resolved === value) || models.find(model => model.resolved === value));
+  return matched || (!draft.model ? models[0] : undefined);
 }
 function newChatModelChoices(connection) {
   const models = connection?.models?.models || [], selectedDefault = newChatModel(connection, {model:""});

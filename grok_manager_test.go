@@ -2300,3 +2300,75 @@ func TestGrokManagerPrewarmAndCleanRunCtxShutdown(t *testing.T) {
 		t.Fatal("expected shutdown to close pooled ACP client")
 	}
 }
+
+func TestGrokEffortNormalizationAndUltraPersistent(t *testing.T) {
+	h := newGrokTestHarness(t, true)
+	cwd := t.TempDir()
+
+	var mu sync.Mutex
+	var configCalls []string
+	h.mgr.dialACP = func(ctx context.Context, cfg grokACPClientConfig) (*grokACPClient, *grokInitResult, error) {
+		srv, cli := newMockGrokACPServer(t, cfg)
+		setupStandardMockGrokServer(t, srv)
+		srv.on("session/new", func(msg mockACPRPCMessage) {
+			_ = srv.sendResult(msg.ID, mockGrokSessionStatePayload("sess-norm", "grok-4.7", "high"))
+		})
+		srv.on("session/set_config_option", func(msg mockACPRPCMessage) {
+			var p struct {
+				ConfigID string `json:"configId"`
+				Value    string `json:"value"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			mu.Lock()
+			configCalls = append(configCalls, p.ConfigID+"="+p.Value)
+			mu.Unlock()
+			_ = srv.sendResult(msg.ID, map[string]any{})
+		})
+		srv.on("session/prompt", func(msg mockACPRPCMessage) {
+			_ = srv.sendResult(msg.ID, map[string]any{"stopReason": "end_turn"})
+		})
+		srv.start()
+		t.Cleanup(srv.close)
+		initRes, err := cli.Initialize(ctx)
+		if err != nil {
+			_ = cli.Close()
+			return nil, nil, err
+		}
+		return cli, initRes, nil
+	}
+
+	h.send(h.client, map[string]any{
+		"op":     "new",
+		"cwd":    cwd,
+		"text":   "hello",
+		"model":  "grok-4.7",
+		"effort": " ULTRA ",
+		"nonce":  "new-ultra",
+	})
+	if ack := waitAck(t, h.client, "new-ultra"); ack["ok"] != true {
+		t.Fatalf("new with ULTRA effort failed: %+v", ack)
+	}
+	if pref := h.mgr.state.Pref("sess-norm"); pref.Effort != "ultra" {
+		t.Fatalf("saved pref effort after new = %q, want ultra", pref.Effort)
+	}
+
+	h.send(h.client, map[string]any{
+		"op":     "settings",
+		"id":     "sess-norm",
+		"effort": " Persistent ",
+		"nonce":  "set-pers",
+	})
+	if ack := waitAck(t, h.client, "set-pers"); ack["ok"] != true {
+		t.Fatalf("settings with Persistent effort failed: %+v", ack)
+	}
+	if pref := h.mgr.state.Pref("sess-norm"); pref.Effort != "persistent" {
+		t.Fatalf("saved pref effort after settings = %q, want persistent", pref.Effort)
+	}
+
+	mu.Lock()
+	gotCalls := append([]string(nil), configCalls...)
+	mu.Unlock()
+	if !contains(gotCalls, "reasoning_effort=ultra") || !contains(gotCalls, "reasoning_effort=persistent") {
+		t.Fatalf("expected normalized lowercase reasoning_effort calls, got %v", gotCalls)
+	}
+}

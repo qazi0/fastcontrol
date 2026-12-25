@@ -1113,7 +1113,7 @@ func (m *AntigravityManager) handleNew(v map[string]any, ack func(error, map[str
 	}
 
 	model := strings.TrimSpace(str(v, "model"))
-	effort := strings.TrimSpace(str(v, "effort"))
+	effort := strings.ToLower(strings.TrimSpace(str(v, "effort")))
 	permMode := normalizeAntigravityPermissionMode(str(v, "permissionMode"))
 	if permMode == "" {
 		permMode = "default"
@@ -1414,22 +1414,29 @@ func (m *AntigravityManager) applySessionPreferences(ctx context.Context, run *a
 		return errors.New("Antigravity Session Is Not Active")
 	}
 	if model != "" && model != curModel {
-		if err := client.SetConfigOption(ctx, sid, "model", model); err != nil {
+		if opts, err := client.setConfigOptionWithResult(ctx, sid, "model", model); err != nil {
 			if strict {
 				return err
 			}
 		} else {
+			if len(opts) > 0 {
+				m.updateCatalogFromConfigOptionsForModel(opts, model)
+			}
 			run.mu.Lock()
 			run.model = model
 			run.mu.Unlock()
 		}
 	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
 	if effort != "" && effort != curEffort {
-		if err := client.SetConfigOption(ctx, sid, "thought_level", effort); err != nil {
+		if opts, err := client.setConfigOptionWithResult(ctx, sid, "thought_level", effort); err != nil {
 			if strict {
 				return err
 			}
 		} else {
+			if len(opts) > 0 {
+				m.updateCatalogFromConfigOptionsForModel(opts, antigravityFirstNonEmpty(model, curModel))
+			}
 			run.mu.Lock()
 			run.effort = effort
 			run.mu.Unlock()
@@ -1537,7 +1544,7 @@ func (m *AntigravityManager) handleSettings(c *Client, id string, raw []byte, ac
 		pref.Model = strings.TrimSpace(*req.Model)
 	}
 	if req.Effort != nil {
-		effort := strings.TrimSpace(*req.Effort)
+		effort := strings.ToLower(strings.TrimSpace(*req.Effort))
 		if effort != "" && !m.validEffort(effort) {
 			ack(errors.New("Unknown Antigravity Effort"), nil)
 			return
@@ -1566,9 +1573,13 @@ func (m *AntigravityManager) handleSettings(c *Client, id string, raw []byte, ac
 		run.mu.Unlock()
 
 		if req.Model != nil && pref.Model != "" {
-			if err := client.SetConfigOption(ctx, id, "model", pref.Model); err != nil {
+			opts, err := client.setConfigOptionWithResult(ctx, id, "model", pref.Model)
+			if err != nil {
 				ack(err, nil)
 				return
+			}
+			if len(opts) > 0 {
+				m.updateCatalogFromConfigOptionsForModel(opts, pref.Model)
 			}
 			run.mu.Lock()
 			run.model = pref.Model
@@ -1576,15 +1587,22 @@ func (m *AntigravityManager) handleSettings(c *Client, id string, raw []byte, ac
 		}
 		if req.Effort != nil {
 			if pref.Effort != "" {
-				if err := client.SetConfigOption(ctx, id, "thought_level", pref.Effort); err != nil {
+				opts, err := client.setConfigOptionWithResult(ctx, id, "thought_level", pref.Effort)
+				if err != nil {
 					ack(err, nil)
 					return
 				}
+				if len(opts) > 0 {
+					run.mu.Lock()
+					activeModel := run.model
+					run.mu.Unlock()
+					m.updateCatalogFromConfigOptionsForModel(opts, antigravityFirstNonEmpty(pref.Model, activeModel))
+				}
 			} else {
 				// Explicit empty effort resets Antigravity Intelligence back to Default.
-				if err := client.SetConfigOption(ctx, id, "thought_level", ""); err != nil {
+				if _, err := client.setConfigOptionWithResult(ctx, id, "thought_level", ""); err != nil {
 					if def := m.catalogSnapshot().DefaultEffort; def != "" {
-						_ = client.SetConfigOption(ctx, id, "thought_level", def)
+						_, _ = client.setConfigOptionWithResult(ctx, id, "thought_level", def)
 					}
 				}
 			}

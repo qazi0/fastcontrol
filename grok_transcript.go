@@ -1198,7 +1198,7 @@ func grokReadModelsCache(grokHome string) ([]Model, grokDefaults, error) {
 }
 
 func grokEffortRank(effort string) int {
-	switch effort {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "minimal":
 		return 0
 	case "low":
@@ -1211,6 +1211,10 @@ func grokEffortRank(effort string) int {
 		return 4
 	case "max":
 		return 5
+	case "ultra":
+		return 6
+	case "persistent":
+		return 7
 	default:
 		return 100
 	}

@@ -1600,18 +1600,36 @@ func (c *acpClient) Cancel(ctx context.Context, sessionID string) error {
 
 // SetConfigOption calls `session/set_config_option` for configID (e.g. "model", "thought_level", "mode").
 func (c *acpClient) SetConfigOption(ctx context.Context, sessionID, configID, value string) error {
+	_, err := c.setConfigOptionWithResult(ctx, sessionID, configID, value)
+	return err
+}
+
+// setConfigOptionWithResult calls `session/set_config_option` and parses any
+// updated configOptions echoed by the ACP server.
+func (c *acpClient) setConfigOptionWithResult(ctx context.Context, sessionID, configID, value string) ([]acpConfigOption, error) {
 	if strings.TrimSpace(sessionID) == "" {
-		return errors.New("sessionId is required")
+		return nil, errors.New("sessionId is required")
 	}
 	if strings.TrimSpace(configID) == "" {
-		return errors.New("configId is required")
+		return nil, errors.New("configId is required")
 	}
-	_, err := c.call(ctx, "session/set_config_option", map[string]any{
+	raw, err := c.call(ctx, "session/set_config_option", map[string]any{
 		"sessionId": sessionID,
 		"configId":  configID,
 		"value":     value,
 	}, true)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		if json.Unmarshal(raw, &resp) == nil && len(bytes.TrimSpace(resp.ConfigOptions)) > 0 {
+			return parseACPConfigOptions(resp.ConfigOptions), nil
+		}
+	}
+	return nil, nil
 }
 
 // SetMode calls `session/set_mode` to switch execution/permission mode.

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -136,5 +137,58 @@ func TestHeadlessThreadRecencyPrefersRecencyAt(t *testing.T) {
 	}
 	if got := headlessThreadRecencyMs(map[string]any{"name": "New Chat"}); got != 0 {
 		t.Fatalf("missing timestamps: got %d, want 0", got)
+	}
+}
+
+func TestParseHeadlessModelsNormalizesAndSortsEfforts(t *testing.T) {
+	empty := parseHeadlessModels(map[string]any{})
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("expected non-nil empty models slice, got %#v", empty)
+	}
+
+	result := map[string]any{
+		"data": []any{
+			map[string]any{
+				"model":                  "gpt-6.3-astra",
+				"displayName":            "GPT-6.3-Astra",
+				"description":            "Flagship model",
+				"defaultReasoningEffort": "Medium",
+				"supportedReasoningEfforts": []any{
+					map[string]any{"reasoningEffort": ""},
+					map[string]any{"reasoningEffort": "  "},
+					map[string]any{"reasoningEffort": "Persistent"},
+					map[string]any{"reasoningEffort": "turbo"},
+					map[string]any{"reasoningEffort": "ultra"},
+					map[string]any{"reasoningEffort": "high"},
+					map[string]any{"reasoningEffort": "low"},
+					map[string]any{"reasoningEffort": "HIGH"},
+					map[string]any{"reasoningEffort": "max"},
+					map[string]any{"reasoningEffort": "xhigh"},
+					map[string]any{"reasoningEffort": "medium"},
+					map[string]any{"reasoningEffort": "minimal"},
+					map[string]any{"reasoningEffort": "zen"},
+				},
+			},
+			map[string]any{
+				"model":                  "gpt-no-efforts",
+				"displayName":            "No Efforts",
+				"defaultReasoningEffort": "",
+				"supportedReasoningEfforts": []any{
+					map[string]any{"reasoningEffort": ""},
+				},
+			},
+		},
+	}
+
+	models := parseHeadlessModels(result)
+	if len(models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(models))
+	}
+	wantEfforts := []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "turbo", "zen"}
+	if models[0].Slug != "gpt-6.3-astra" || models[0].DefaultEffort != "medium" || !reflect.DeepEqual(models[0].Efforts, wantEfforts) {
+		t.Fatalf("unexpected model[0]: %+v", models[0])
+	}
+	if models[1].Efforts == nil || len(models[1].Efforts) != 0 {
+		t.Fatalf("expected non-nil empty efforts slice, got %#v", models[1].Efforts)
 	}
 }

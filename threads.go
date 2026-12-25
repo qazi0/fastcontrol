@@ -565,11 +565,91 @@ type Model struct {
 	Efforts       []string `json:"efforts"`
 }
 
+func codexEffortRank(effort string) int {
+	switch effort {
+	case "minimal":
+		return 0
+	case "low":
+		return 1
+	case "medium":
+		return 2
+	case "high":
+		return 3
+	case "xhigh":
+		return 4
+	case "max":
+		return 5
+	case "ultra":
+		return 6
+	case "persistent":
+		return 7
+	default:
+		return 100
+	}
+}
+
+// normalizeCodexEfforts trims/lowercases, skips empties, deduplicates, and sorts
+// Codex reasoning efforts in canonical ascending order while keeping unknown
+// values after known levels in their original order.
+func normalizeCodexEfforts(efforts []string) []string {
+	out := make([]string, 0, len(efforts))
+	seen := make(map[string]bool, len(efforts))
+	for _, raw := range efforts {
+		val := strings.ToLower(strings.TrimSpace(raw))
+		if val == "" || seen[val] {
+			continue
+		}
+		seen[val] = true
+		out = append(out, val)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return codexEffortRank(out[i]) < codexEffortRank(out[j])
+	})
+	return out
+}
+
+func cloneModels(models []Model) []Model {
+	out := make([]Model, len(models))
+	for i, m := range models {
+		efforts := make([]string, len(m.Efforts))
+		copy(efforts, m.Efforts)
+		m.Efforts = efforts
+		out[i] = m
+	}
+	return out
+}
+
+type modelsCacheEntry struct {
+	path   string
+	file   os.FileInfo
+	size   int64
+	mod    time.Time
+	models []Model
+}
+
+var (
+	modelsCacheMu       sync.Mutex
+	modelsCache         modelsCacheEntry
+	readModelsCacheFile = os.ReadFile
+)
+
 func listModels() []Model {
-	home, _ := os.UserHomeDir()
-	b, err := os.ReadFile(filepath.Join(home, ".codex", "models_cache.json"))
+	path := filepath.Join(codexHome(), "models_cache.json")
+	st, err := os.Stat(path)
 	if err != nil {
-		return nil
+		return []Model{}
+	}
+	modelsCacheMu.Lock()
+	if modelsCache.path == path && modelsCache.file != nil && os.SameFile(modelsCache.file, st) && modelsCache.size == st.Size() && modelsCache.mod.Equal(st.ModTime()) {
+		cached := cloneModels(modelsCache.models)
+		modelsCacheMu.Unlock()
+		return cached
+	}
+	modelsCacheMu.Unlock()
+
+	b, err := readModelsCacheFile(path)
+	if err != nil {
+		return []Model{}
 	}
 	var c struct {
 		Models []struct {
@@ -585,20 +665,35 @@ func listModels() []Model {
 		} `json:"models"`
 	}
 	if json.Unmarshal(b, &c) != nil {
-		return nil
+		return []Model{}
 	}
 	sort.SliceStable(c.Models, func(i, j int) bool { return c.Models[i].Priority < c.Models[j].Priority })
-	var out []Model
+	out := make([]Model, 0, len(c.Models))
 	for _, m := range c.Models {
 		if m.Visibility != "list" {
 			continue
 		}
-		mm := Model{Slug: m.Slug, Name: m.Name, Description: m.Desc, DefaultEffort: m.Default}
+		rawEfforts := make([]string, 0, len(m.Levels))
 		for _, l := range m.Levels {
-			mm.Efforts = append(mm.Efforts, l.Effort)
+			rawEfforts = append(rawEfforts, l.Effort)
 		}
-		out = append(out, mm)
+		out = append(out, Model{
+			Slug:          m.Slug,
+			Name:          m.Name,
+			Description:   m.Desc,
+			DefaultEffort: strings.ToLower(strings.TrimSpace(m.Default)),
+			Efforts:       normalizeCodexEfforts(rawEfforts),
+		})
 	}
+	modelsCacheMu.Lock()
+	modelsCache = modelsCacheEntry{
+		path:   path,
+		file:   st,
+		size:   st.Size(),
+		mod:    st.ModTime(),
+		models: cloneModels(out),
+	}
+	modelsCacheMu.Unlock()
 	return out
 }
 

@@ -1418,12 +1418,15 @@ func (m *ClaudeManager) open(c *Client, id string, more bool) error {
 	}
 	p := m.preference(id)
 	if p.Model != "" {
-		if resolved := m.resolvedModel(p.Model); strings.HasPrefix(resolved, "claude-") {
+		resolved := m.resolvedModel(p.Model)
+		if strings.HasPrefix(strings.ToLower(resolved), "claude-") ||
+			(resolved != "" && !strings.EqualFold(resolved, strings.TrimSpace(p.Model))) ||
+			(v.Meta.Model == "" && resolved != "" && !strings.EqualFold(resolved, "default")) {
 			v.Meta.Model = resolved
 		}
 	}
 	if p.Effort != "" {
-		v.Meta.Effort = p.Effort
+		v.Meta.Effort = strings.ToLower(strings.TrimSpace(p.Effort))
 	}
 	if p.Permission != "" {
 		v.Meta.PermissionMode = p.Permission
@@ -1559,10 +1562,14 @@ func (m *ClaudeManager) search(q string, limit int) []ThreadInfo {
 }
 
 func (m *ClaudeManager) resolvedModel(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return ""
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, model := range m.models {
-		if model.Slug == value && model.Resolved != "" {
+		if strings.EqualFold(model.Slug, value) && model.Resolved != "" {
 			return model.Resolved
 		}
 	}
