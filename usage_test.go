@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -139,5 +140,110 @@ func TestUsagePlanLabelStaysBoundToItsAccount(t *testing.T) {
 	applyUsagePlanLabel(home, &p, "different-account")
 	if p.Plan != "pro" {
 		t.Fatal("tier label leaked to another account")
+	}
+}
+
+func TestNormalizedUsageModelTagsAndEffortSuffixes(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"claude-fable-5-2[1m]", "claude-fable-5-2"},
+		{"CLAUDE-OPUS-5-6[1M]", "claude-opus-5-6"},
+		{"claude-sonnet-5-6[200k]", "claude-sonnet-5-6"},
+		{"claude-opus-5-6-20261201[1m]", "claude-opus-5-6"},
+		{"claude-opus-5-5-minimal", "claude-opus-5-5"},
+		{"claude-opus-5-5-low", "claude-opus-5-5"},
+		{"claude-opus-5-5-medium", "claude-opus-5-5"},
+		{"claude-opus-5-5-high", "claude-opus-5-5"},
+		{"claude-opus-5-5-xhigh", "claude-opus-5-5"},
+		{"claude-opus-5-5-max", "claude-opus-5-5"},
+		{"claude-opus-5-6-ultra", "claude-opus-5-6"},
+		{"claude-sonnet-5-6-persistent", "claude-sonnet-5-6"},
+		{"claude-fable-5-2[1m]-high", "claude-fable-5-2"},
+		{"claude-fable-5-2-high[1m]", "claude-fable-5-2"},
+		{"claude-opus-5-6-20261201-ultra", "claude-opus-5-6"},
+		{"gpt-6.3-astra-persistent", "gpt-6.3-astra"},
+		{"gpt-5.1-codex-max", "gpt-5.1-codex-max"},
+		{"gpt-5.1-codex-max-20261001", "gpt-5.1-codex-max"},
+		{"gpt-5.6", "gpt-5.6-sol"},
+		{"gpt-5.6-20261011", "gpt-5.6-sol"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon"},
+	}
+	for _, tc := range cases {
+		if got := normalizedUsageModel(tc.in); got != tc.want {
+			t.Errorf("normalizedUsageModel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestUsagePricingClaude56Fable52AndCodex6(t *testing.T) {
+	// 1M tokens breakdown: Input=1_000_000 (noncached=200k, cached=500k, shortWrite=200k, write1h=100k), Output=100k
+	claudeToks := usageTokens{Input: 1_000_000, Cached: 500_000, Write: 300_000, Write1h: 100_000, Output: 100_000}
+
+	// claude-opus-5-6: 0.2*4 + 0.5*0.2 + 0.2*5 + 0.1*8 + 0.1*20 = 0.8 + 0.1 + 1.0 + 0.8 + 2.0 = 4.7
+	if cost, ok := estimateUsageCost("claude", "claude-opus-5-6", "", claudeToks); !ok || math.Abs(cost-4.7) > 1e-9 {
+		t.Fatalf("claude-opus-5-6 cost = %v (ok=%v), want 4.7", cost, ok)
+	}
+	// claude-sonnet-5-6: 0.2*2 + 0.5*0.1 + 0.2*2.5 + 0.1*4 + 0.1*10 = 0.4 + 0.05 + 0.5 + 0.4 + 1.0 = 2.35
+	if cost, ok := estimateUsageCost("claude", "claude-sonnet-5-6", "", claudeToks); !ok || math.Abs(cost-2.35) > 1e-9 {
+		t.Fatalf("claude-sonnet-5-6 cost = %v (ok=%v), want 2.35", cost, ok)
+	}
+	// claude-fable-5-2 (and [1m]): 0.2*8 + 0.5*0.2 + 0.2*10 + 0.1*16 + 0.1*40 = 1.6 + 0.1 + 2.0 + 1.6 + 4.0 = 9.3
+	for _, id := range []string{"claude-fable-5-2", "claude-fable-5-2[1m]", "claude-fable-5-2-ultra"} {
+		if cost, ok := estimateUsageCost("claude", id, "", claudeToks); !ok || math.Abs(cost-9.3) > 1e-9 {
+			t.Fatalf("%s cost = %v (ok=%v), want 9.3", id, cost, ok)
+		}
+	}
+
+	// Codex short context (<= 272k) and long context (> 272k):
+	// gpt-6.3-astra short: 100k uncached ($0.80) + 100k cached ($0.04) + 10k output ($0.40) = $1.24
+	shortCodex := usageTokens{Input: 200_000, Cached: 100_000, Output: 10_000}
+	for _, id := range []string{"gpt-6.3-astra", "gpt-6.2-astra"} {
+		if cost, ok := estimateUsageCost("codex", id, "", shortCodex); !ok || math.Abs(cost-1.24) > 1e-9 {
+			t.Fatalf("%s short cost = %v (ok=%v), want 1.24", id, cost, ok)
+		}
+	}
+	// gpt-6.3-astra long: 100k uncached ($1.60) + 200k cached ($0.16) + 10k output ($0.60) = $2.36
+	longCodex := usageTokens{Input: 300_000, Cached: 200_000, Output: 10_000}
+	if cost, ok := estimateUsageCost("codex", "gpt-6.3-astra", "", longCodex); !ok || math.Abs(cost-2.36) > 1e-9 {
+		t.Fatalf("gpt-6.3-astra long cost = %v (ok=%v), want 2.36", cost, ok)
+	}
+	// gpt-6.2-sol short: 100k uncached ($0.20) + 100k cached ($0.01) + 10k output ($0.10) = $0.31
+	if cost, ok := estimateUsageCost("codex", "gpt-6.2-sol", "", shortCodex); !ok || math.Abs(cost-0.31) > 1e-9 {
+		t.Fatalf("gpt-6.2-sol short cost = %v (ok=%v), want 0.31", cost, ok)
+	}
+	// gpt-6.1-terra short: 100k uncached ($0.10) + 100k cached ($0.005) + 10k output ($0.05) = $0.155
+	if cost, ok := estimateUsageCost("codex", "gpt-6.1-terra", "", shortCodex); !ok || math.Abs(cost-0.155) > 1e-9 {
+		t.Fatalf("gpt-6.1-terra short cost = %v (ok=%v), want 0.155", cost, ok)
+	}
+}
+
+func TestAntigravityClaudeEffortSuffixPricesWithoutMutatingModelBreakdown(t *testing.T) {
+	manager := usageFixtureManager(t)
+	now := time.Now()
+	stamp := now.Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	path := filepath.Join(manager.home, ".gemini", "antigravity", "brain", "conv-claude", ".system_generated", "logs", "transcript.jsonl")
+	writeUsageFixture(t, path,
+		map[string]any{
+			"step_index":        1,
+			"type":              "PLANNER_RESPONSE",
+			"created_at":        stamp,
+			"model":             "claude-opus-5-6-high",
+			"input_tokens":      100_000,
+			"cache_read_tokens": 500_000,
+			"output_tokens":     50_000,
+		},
+	)
+	p := manager.collect(now).Providers[2]
+	if p.Provider != "antigravity" {
+		t.Fatalf("expected antigravity provider, got %q", p.Provider)
+	}
+	if len(p.Models) != 1 || p.Models[0].Model != "claude-opus-5-6-high" {
+		t.Fatalf("raw model name must stay intact in breakdown, got %+v", p.Models)
+	}
+	// 100k uncached * $4/M ($0.40) + 500k cached * $0.20/M ($0.10) + 50k output * $20/M ($1.00) = $1.50
+	if p.Days30.Unpriced != 0 || p.Days30.Cost == nil || math.Abs(*p.Days30.Cost-1.50) > 1e-9 {
+		t.Fatalf("expected priced Antigravity Claude cost $1.50 with 0 unpriced, got %+v", p.Days30)
 	}
 }

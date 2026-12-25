@@ -743,6 +743,33 @@ func unixSecondsOrMillis(v int64) int64 {
 	return v * 1000
 }
 
+func parseHeadlessModels(result map[string]any) []Model {
+	models := []Model{}
+	for _, raw := range anySlice(result["data"]) {
+		model, _ := raw.(map[string]any)
+		if model == nil {
+			continue
+		}
+		rawEfforts := make([]string, 0, lenAny(model["supportedReasoningEfforts"]))
+		for _, item := range anySlice(model["supportedReasoningEfforts"]) {
+			switch e := item.(type) {
+			case map[string]any:
+				rawEfforts = append(rawEfforts, str(e, "reasoningEffort"))
+			case string:
+				rawEfforts = append(rawEfforts, e)
+			}
+		}
+		models = append(models, Model{
+			Slug:          str(model, "model"),
+			Name:          str(model, "displayName"),
+			Description:   str(model, "description"),
+			DefaultEffort: strings.ToLower(strings.TrimSpace(str(model, "defaultReasoningEffort"))),
+			Efforts:       normalizeCodexEfforts(rawEfforts),
+		})
+	}
+	return models
+}
+
 func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 	var m struct {
 		Op, ID, Text, Cwd, Model, Effort, ApprovalPolicy, Sandbox, Reviewer, ReqID, Method, Decision, Nonce string
@@ -793,16 +820,7 @@ func (a *HeadlessCodex) handle(c *Client, raw []byte) bool {
 				ack(err, nil)
 				return
 			}
-			models := []Model{}
-			for _, raw := range anySlice(result["data"]) {
-				model, _ := raw.(map[string]any)
-				value := Model{Slug: str(model, "model"), Name: str(model, "displayName"), Description: str(model, "description"), DefaultEffort: str(model, "defaultReasoningEffort")}
-				for _, raw := range anySlice(model["supportedReasoningEfforts"]) {
-					effort, _ := raw.(map[string]any)
-					value.Efforts = append(value.Efforts, str(effort, "reasoningEffort"))
-				}
-				models = append(models, value)
-			}
+			models := parseHeadlessModels(result)
 			c.push(mustJSON(map[string]any{"t": "models", "models": models, "default": defaultModel()}))
 			return
 		case "projects", "project":

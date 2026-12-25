@@ -256,6 +256,55 @@ func runCodex(verb, id string) error {
 	return nil
 }
 
+func parseTOMLValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, `"""`) {
+		if end := strings.Index(raw[3:], `"""`); end >= 0 {
+			return raw[3 : 3+end]
+		}
+	}
+	if strings.HasPrefix(raw, `'''`) {
+		if end := strings.Index(raw[3:], `'''`); end >= 0 {
+			return raw[3 : 3+end]
+		}
+	}
+	switch raw[0] {
+	case '"':
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(raw); i++ {
+			ch := raw[i]
+			if escaped {
+				b.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				return b.String()
+			}
+			b.WriteByte(ch)
+		}
+		return b.String()
+	case '\'':
+		if end := strings.IndexByte(raw[1:], '\''); end >= 0 {
+			return raw[1 : 1+end]
+		}
+		return raw[1:]
+	default:
+		if idx := strings.IndexByte(raw, '#'); idx >= 0 {
+			raw = raw[:idx]
+		}
+		return strings.TrimSpace(raw)
+	}
+}
+
 // defaultModel reads the top-level model settings from ~/.codex/config.toml.
 func defaultModel() map[string]string {
 	f, err := os.Open(filepath.Join(codexHome(), "config.toml"))
@@ -266,7 +315,10 @@ func defaultModel() map[string]string {
 	out := map[string]string{}
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+		line := strings.TrimSpace(strings.TrimPrefix(sc.Text(), "\ufeff"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
 		if strings.HasPrefix(line, "[") {
 			break // only top-level keys
 		}
@@ -274,7 +326,8 @@ func defaultModel() map[string]string {
 		if !ok {
 			continue
 		}
-		k, v = strings.TrimSpace(k), strings.Trim(strings.TrimSpace(v), `"`)
+		k = strings.TrimSpace(k)
+		v = parseTOMLValue(v)
 		switch k {
 		case "model":
 			out["model"] = v
