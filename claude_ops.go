@@ -18,7 +18,7 @@ func (m *ClaudeManager) discoverModels() error {
 	m.modelsMu.Lock()
 	defer m.modelsMu.Unlock()
 	m.mu.Lock()
-	ready := len(m.models) > 0 && time.Since(m.modelsAt) < time.Minute
+	ready := len(m.models) > 0 && time.Since(m.modelsAt) < 5*time.Minute
 	m.mu.Unlock()
 	if ready {
 		return nil
@@ -142,6 +142,7 @@ func (m *ClaudeManager) getRun(id string, takeover bool) (*ClaudeRun, error) {
 	if p.Effort == "" {
 		p.Effort = entry.Meta.Effort
 	}
+	p.Effort = strings.ToLower(strings.TrimSpace(p.Effort))
 	if p.Permission == "" {
 		p.Permission = entry.Meta.PermissionMode
 	}
@@ -224,7 +225,7 @@ func (m *ClaudeManager) handle(c *Client, raw []byte) {
 			if cwd == "" {
 				cwd, _ = os.UserHomeDir()
 			}
-			p := claudePreference{Model: str(v, "model"), Effort: str(v, "effort"), Permission: str(v, "permissionMode")}
+			p := claudePreference{Model: strings.TrimSpace(str(v, "model")), Effort: strings.ToLower(strings.TrimSpace(str(v, "effort"))), Permission: str(v, "permissionMode")}
 			if p.Permission == "" {
 				p.Permission = "default"
 			}
@@ -317,11 +318,12 @@ func (m *ClaudeManager) handle(c *Client, raw []byte) {
 			}
 			defer unlock()
 			p := m.preference(id)
-			if model := str(v, "model"); model != "" {
+			p.Effort = strings.ToLower(strings.TrimSpace(p.Effort))
+			if model := strings.TrimSpace(str(v, "model")); model != "" {
 				p.Model = model
 			}
-			if effort := str(v, "effort"); effort != "" {
-				if !contains([]string{"low", "medium", "high", "xhigh", "max"}, effort) {
+			if effort := strings.ToLower(strings.TrimSpace(str(v, "effort"))); effort != "" {
+				if !m.validClaudeEffort(effort) {
 					ack(errors.New("Unknown Claude Effort"), nil)
 					return
 				}
@@ -342,7 +344,7 @@ func (m *ClaudeManager) handle(c *Client, raw []byte) {
 				defer run.sendMu.Unlock()
 				run.mu.Lock()
 				running := run.running
-				oldEffort := run.options.Effort
+				oldEffort := strings.ToLower(strings.TrimSpace(run.options.Effort))
 				run.mu.Unlock()
 				if running {
 					ack(errors.New("Change Settings After The Turn Finishes"), nil)
@@ -494,4 +496,8 @@ func contains(values []string, value string) bool {
 	return false
 }
 
-func oldEffortFor(r *ClaudeRun) string { r.mu.Lock(); defer r.mu.Unlock(); return r.options.Effort }
+func oldEffortFor(r *ClaudeRun) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.ToLower(strings.TrimSpace(r.options.Effort))
+}

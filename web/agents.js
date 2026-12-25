@@ -129,8 +129,12 @@ function paintAgentViewer(more = false, animate = true) {
   root.dataset.cwd = view.meta?.cwd || "";
   const connected = conns.get(view.server)?.ok;
   const waiting = !!view.meta?.requests?.length;
-  const modelText = view.meta?.model ? (typeof modelDisplayName === "function" ? modelDisplayName(view.meta.model, conns.get(view.server)?.models?.models) : shortModel(view.meta.model)) : "";
-  $("agent-status").textContent = [modelText, view.meta?.effort, connected ? waiting ? "Waiting For Input In Parent Chat" : agentStatus({running:view.meta?.running,agentState:view.meta?.agentState}) : "Offline"].filter(Boolean).join(" · ");
+  const connObj = conns.get(view.server);
+  const agentModels = connObj?.byProvider?.[view.provider]?.models?.models || (S.provider === view.provider ? connObj?.models?.models : null) || [];
+  const modelText = view.meta?.model ? (typeof modelDisplayName === "function" ? modelDisplayName(view.meta.model, agentModels) : shortModel(view.meta.model)) : "";
+  const effortKey = String(view.meta?.effort || "").trim().toLowerCase();
+  const effortText = effortKey ? (typeof effortName === "function" ? effortName(effortKey) : ({ minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra", persistent: "Persistent" }[effortKey] || effortKey.replace(/(^|[\s-])\w/g, c => c.toUpperCase()))) : "";
+  $("agent-status").textContent = [modelText, effortText, connected ? waiting ? "Waiting For Input In Parent Chat" : agentStatus({running:view.meta?.running,agentState:view.meta?.agentState}) : "Offline"].filter(Boolean).join(" · ");
   $("agent-working").classList.toggle("hidden", !connected || waiting || !view.meta?.running);
   view.loaded = true;
 }

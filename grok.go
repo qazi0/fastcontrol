@@ -2436,15 +2436,20 @@ func (m *GrokManager) defaultModes() []string {
 
 func (m *GrokManager) validEffort(effort string) bool {
 	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		return false
+	}
 	switch effort {
-	case "minimal", "low", "medium", "high", "xhigh", "max":
+	case "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
 		return true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, model := range m.catalog.Models {
-		if contains(model.Efforts, effort) {
-			return true
+		for _, e := range model.Efforts {
+			if strings.ToLower(strings.TrimSpace(e)) == effort {
+				return true
+			}
 		}
 	}
 	return false

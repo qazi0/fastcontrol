@@ -78,3 +78,65 @@ func TestClaudeHistoryKeepsActualModelWhenSavedChoiceIsAlias(t *testing.T) {
 		t.Fatalf("alias replaced actual model: %s", message.Meta.Model)
 	}
 }
+
+func TestClaudeOpusSonnet56AndFable52ModelResolution(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	data := mustJSON(map[string]any{"type": "assistant", "message": map[string]any{"id": "reply", "model": "claude-haiku-5-5", "content": []any{map[string]any{"type": "text", "text": "READY"}}}})
+	if err := os.WriteFile(path, append(data, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHub(NewIPCClient("/nonexistent"), "")
+	m := newClaudeManager(h)
+	m.entries = map[string]claudeEntry{"test": {Path: path, Meta: Meta{Model: "claude-haiku-5-5"}}}
+	c := &Client{out: make(chan []byte, 8)}
+	h.addClient(c)
+
+	openMeta := func() Meta {
+		t.Helper()
+		if err := m.open(c, "test", false); err != nil {
+			t.Fatal(err)
+		}
+		var message struct {
+			Meta Meta `json:"meta"`
+		}
+		if err := json.Unmarshal(<-c.out, &message); err != nil {
+			t.Fatal(err)
+		}
+		return message.Meta
+	}
+
+	// With Claude Code 2.1.357 catalog loaded: aliases resolve to 5-6 and fable 5-2 (no [1m]).
+	m.setModels([]any{
+		map[string]any{"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "supportsEffort": true, "supportedEffortLevels": []any{"low", "medium", "high", "xhigh", "max"}},
+		map[string]any{"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "supportsEffort": true, "supportedEffortLevels": []any{"low", "medium", "high", "xhigh", "max"}},
+		map[string]any{"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "supportsEffort": true, "supportedEffortLevels": []any{"low", "medium", "high", "xhigh", "max"}},
+		map[string]any{"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "supportsEffort": true, "supportedEffortLevels": []any{"low", "medium", "high", "xhigh", "max"}},
+	})
+	for _, tc := range []struct {
+		prefModel  string
+		prefEffort string
+		wantModel  string
+		wantEffort string
+	}{
+		{"fable", " PERSISTENT ", "claude-fable-5-2", "persistent"},
+		{"opus", " ULTRA ", "claude-opus-5-6", "ultra"},
+		{"sonnet", "max", "claude-sonnet-5-6", "max"},
+		{"default", "high", "claude-opus-5-6", "high"},
+	} {
+		m.prefs = map[string]claudePreference{"test": {Model: tc.prefModel, Effort: tc.prefEffort}}
+		meta := openMeta()
+		if meta.Model != tc.wantModel || meta.Effort != tc.wantEffort {
+			t.Fatalf("pref (%q,%q) -> meta (%q,%q), want (%q,%q)", tc.prefModel, tc.prefEffort, meta.Model, meta.Effort, tc.wantModel, tc.wantEffort)
+		}
+	}
+
+	// Direct concrete model slugs also work even before catalog is discovered.
+	m.models = nil
+	for _, direct := range []string{"claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"} {
+		m.prefs = map[string]claudePreference{"test": {Model: direct, Effort: "high"}}
+		meta := openMeta()
+		if meta.Model != direct {
+			t.Fatalf("direct model %q -> got %q", direct, meta.Model)
+		}
+	}
+}

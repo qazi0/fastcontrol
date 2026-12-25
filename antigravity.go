@@ -2301,6 +2301,10 @@ func (m *AntigravityManager) updateCatalogFromState(state *acpSessionState, init
 }
 
 func (m *AntigravityManager) updateCatalogFromConfigOptions(opts []acpConfigOption) {
+	m.updateCatalogFromConfigOptionsForModel(opts, "")
+}
+
+func (m *AntigravityManager) updateCatalogFromConfigOptionsForModel(opts []acpConfigOption, activeModel string) {
 	if len(opts) == 0 {
 		return
 	}
@@ -2308,7 +2312,7 @@ func (m *AntigravityManager) updateCatalogFromConfigOptions(opts []acpConfigOpti
 	now := m.nowTime()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.applyCatalogStateLocked(state, nil, now)
+	m.applyCatalogStateLockedWithHint(state, nil, now, activeModel)
 }
 
 func antigravityEffortRank(effort string) (int, bool) {
@@ -2325,6 +2329,10 @@ func antigravityEffortRank(effort string) (int, bool) {
 		return 4, true
 	case "max":
 		return 5, true
+	case "ultra":
+		return 6, true
+	case "persistent":
+		return 7, true
 	default:
 		return 0, false
 	}
@@ -2370,7 +2378,7 @@ func sortAntigravityEfforts(efforts []string) []string {
 func splitAntigravityModelEffortSlug(slug string) (string, string) {
 	s := strings.TrimSpace(slug)
 	lower := strings.ToLower(s)
-	for _, suffix := range []string{"-minimal", "-xhigh", "-medium", "-high", "-low", "-max"} {
+	for _, suffix := range []string{"-persistent", "-minimal", "-medium", "-xhigh", "-ultra", "-high", "-low", "-max"} {
 		if strings.HasSuffix(lower, suffix) && len(s) > len(suffix) {
 			return s[:len(s)-len(suffix)], strings.TrimPrefix(suffix, "-")
 		}
@@ -2382,12 +2390,14 @@ func stripAntigravityModelEffortLabel(name string) string {
 	trimmed := strings.TrimSpace(name)
 	lower := strings.ToLower(trimmed)
 	for _, suffix := range []string{
-		" (minimal)",
-		" (low)",
-		" (medium)",
-		" (high)",
-		" (xhigh)",
+		" (persistent)",
 		" (extra high)",
+		" (minimal)",
+		" (medium)",
+		" (xhigh)",
+		" (ultra)",
+		" (high)",
+		" (low)",
 		" (max)",
 	} {
 		if strings.HasSuffix(lower, suffix) && len(trimmed) > len(suffix) {
@@ -2486,6 +2496,10 @@ func deriveModelsFromAvailableModels(avail []acpModelInfo, defaultEfforts []stri
 }
 
 func (m *AntigravityManager) applyCatalogStateLocked(state *acpSessionState, initRes *acpInitResult, now time.Time) {
+	m.applyCatalogStateLockedWithHint(state, initRes, now, "")
+}
+
+func (m *AntigravityManager) applyCatalogStateLockedWithHint(state *acpSessionState, initRes *acpInitResult, now time.Time, activeModelHint string) {
 	cat := m.catalog
 	if initRes != nil && initRes.Tier != nil {
 		t := *initRes.Tier
@@ -2500,19 +2514,21 @@ func (m *AntigravityManager) applyCatalogStateLocked(state *acpSessionState, ini
 		cat.Tier = &t
 	}
 
-	var efforts []string
+	var thoughtEfforts []string
 	defaultEffort := cat.DefaultEffort
-	if thoughtOpt := state.ConfigOption("thought_level"); thoughtOpt != nil {
+	thoughtOpt := state.ConfigOption("thought_level")
+	if thoughtOpt != nil {
 		for _, opt := range thoughtOpt.Options {
 			if v := strings.TrimSpace(opt.Value); v != "" {
-				efforts = append(efforts, v)
+				thoughtEfforts = append(thoughtEfforts, v)
 			}
 		}
-		efforts = sortAntigravityEfforts(efforts)
+		thoughtEfforts = sortAntigravityEfforts(thoughtEfforts)
 		if v := strings.ToLower(strings.TrimSpace(thoughtOpt.CurrentValue)); v != "" {
 			defaultEffort = v
 		}
 	}
+	efforts := append([]string(nil), thoughtEfforts...)
 	if len(efforts) == 0 && len(cat.Models) > 0 && len(cat.Models[0].Efforts) > 0 {
 		efforts = sortAntigravityEfforts(cat.Models[0].Efforts)
 	}
@@ -2520,19 +2536,103 @@ func (m *AntigravityManager) applyCatalogStateLocked(state *acpSessionState, ini
 		efforts = []string{"low", "medium", "high", "xhigh"}
 	}
 
+	prevBySlug := make(map[string]Model, len(cat.Models))
+	for _, existing := range cat.Models {
+		prevBySlug[existing.Slug] = existing
+	}
+	hasPrevCatalog := len(cat.Models) > 0
+
+	type availEffortGroup struct {
+		efforts   []string
+		hasSuffix bool
+	}
+	availGroups := map[string]*availEffortGroup{}
+	hasRichAvail := false
+	for _, info := range state.Models.AvailableModels {
+		rawSlug := strings.TrimSpace(info.ModelID)
+		if rawSlug == "" {
+			continue
+		}
+		baseSlug, eff := splitAntigravityModelEffortSlug(rawSlug)
+		g := availGroups[baseSlug]
+		if g == nil {
+			g = &availEffortGroup{}
+			availGroups[baseSlug] = g
+		}
+		if eff != "" {
+			g.hasSuffix = true
+			g.efforts = append(g.efforts, eff)
+		}
+	}
+	for _, g := range availGroups {
+		if len(g.efforts) > 0 {
+			g.efforts = sortAntigravityEfforts(g.efforts)
+			if len(g.efforts) > 1 {
+				hasRichAvail = true
+			}
+		}
+	}
+
+	activeModel := strings.TrimSpace(activeModelHint)
+	if activeModel != "" {
+		if base, _ := splitAntigravityModelEffortSlug(activeModel); base != "" {
+			activeModel = base
+		}
+	}
+
 	var models []Model
 	if modelOpt := state.ConfigOption("model"); modelOpt != nil && len(modelOpt.Options) > 0 {
+		if cur := strings.TrimSpace(modelOpt.CurrentValue); cur != "" {
+			if base, _ := splitAntigravityModelEffortSlug(cur); base != "" {
+				activeModel = base
+			} else {
+				activeModel = cur
+			}
+		}
 		for _, opt := range modelOpt.Options {
 			slug := strings.TrimSpace(opt.Value)
 			if slug == "" {
 				continue
 			}
+			var modelEfforts []string
+			if hasRichAvail {
+				if g, ok := availGroups[slug]; ok {
+					if g.hasSuffix {
+						modelEfforts = append([]string(nil), g.efforts...)
+					} else {
+						modelEfforts = []string{}
+					}
+				} else {
+					modelEfforts = append([]string(nil), efforts...)
+				}
+				if slug == activeModel && len(thoughtEfforts) > 0 {
+					modelEfforts = append([]string(nil), thoughtEfforts...)
+				}
+			} else if slug == activeModel && len(thoughtEfforts) > 0 {
+				modelEfforts = append([]string(nil), thoughtEfforts...)
+			} else if prev, ok := prevBySlug[slug]; ok && hasPrevCatalog {
+				modelEfforts = append([]string(nil), prev.Efforts...)
+			} else {
+				modelEfforts = append([]string(nil), efforts...)
+			}
+			modelDefEffort := ""
+			if len(modelEfforts) > 0 {
+				if slug == activeModel && defaultEffort != "" && contains(modelEfforts, defaultEffort) {
+					modelDefEffort = defaultEffort
+				} else if prev, ok := prevBySlug[slug]; ok && prev.DefaultEffort != "" && contains(modelEfforts, prev.DefaultEffort) {
+					modelDefEffort = prev.DefaultEffort
+				} else if defaultEffort != "" && contains(modelEfforts, defaultEffort) {
+					modelDefEffort = defaultEffort
+				} else {
+					modelDefEffort = modelEfforts[len(modelEfforts)-1]
+				}
+			}
 			models = append(models, Model{
 				Slug:          slug,
 				Name:          antigravityFirstNonEmpty(strings.TrimSpace(opt.Name), slug),
 				Description:   strings.TrimSpace(opt.Description),
-				DefaultEffort: defaultEffort,
-				Efforts:       append([]string(nil), efforts...),
+				DefaultEffort: modelDefEffort,
+				Efforts:       modelEfforts,
 			})
 		}
 		if v := strings.TrimSpace(modelOpt.CurrentValue); v != "" {
@@ -2569,10 +2669,27 @@ func (m *AntigravityManager) applyCatalogStateLocked(state *acpSessionState, ini
 		if cat.DefaultModel == "" {
 			cat.DefaultModel = models[0].Slug
 		}
-	} else if len(cat.Models) > 0 && state.ConfigOption("thought_level") != nil {
-		for i := range cat.Models {
-			cat.Models[i].Efforts = append([]string(nil), efforts...)
-			cat.Models[i].DefaultEffort = defaultEffort
+	} else if len(cat.Models) > 0 && thoughtOpt != nil && len(thoughtEfforts) > 0 {
+		matched := false
+		if activeModel != "" {
+			for i := range cat.Models {
+				if cat.Models[i].Slug == activeModel {
+					cat.Models[i].Efforts = append([]string(nil), thoughtEfforts...)
+					if defaultEffort != "" && contains(thoughtEfforts, defaultEffort) {
+						cat.Models[i].DefaultEffort = defaultEffort
+					} else {
+						cat.Models[i].DefaultEffort = thoughtEfforts[len(thoughtEfforts)-1]
+					}
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			for i := range cat.Models {
+				cat.Models[i].Efforts = append([]string(nil), thoughtEfforts...)
+				cat.Models[i].DefaultEffort = defaultEffort
+			}
 		}
 	}
 	if defaultEffort != "" {
@@ -2670,15 +2787,20 @@ func (m *AntigravityManager) catalogSnapshot() antigravityModelCatalog {
 }
 
 func (m *AntigravityManager) validEffort(effort string) bool {
-	switch effort {
-	case "low", "medium", "high", "xhigh":
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		return false
+	}
+	if _, ok := antigravityEffortRank(effort); ok {
 		return true
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, model := range m.catalog.Models {
-		if contains(model.Efforts, effort) {
-			return true
+		for _, e := range model.Efforts {
+			if strings.ToLower(strings.TrimSpace(e)) == effort {
+				return true
+			}
 		}
 	}
 	return false
@@ -3322,6 +3444,7 @@ func (r *antigravityRun) onUpdate(u acpSessionUpdate) {
 
 	var refreshList bool
 	var updatedConfig []acpConfigOption
+	var updatedConfigModel string
 	var shouldPublish bool
 
 	r.mu.Lock()
@@ -3381,10 +3504,13 @@ func (r *antigravityRun) onUpdate(u acpSessionUpdate) {
 			switch opt.ID {
 			case "model":
 				if val != "" {
+					if base, _ := splitAntigravityModelEffortSlug(val); base != "" {
+						val = base
+					}
 					r.model = val
 				}
 			case "thought_level":
-				r.effort = val
+				r.effort = strings.ToLower(val)
 			case "mode":
 				if val != "" && !r.isFullAccessLocked() {
 					r.permissionMode = val
@@ -3392,6 +3518,7 @@ func (r *antigravityRun) onUpdate(u acpSessionUpdate) {
 			}
 		}
 		updatedConfig = append([]acpConfigOption(nil), u.ConfigOptions...)
+		updatedConfigModel = r.model
 		shouldPublish = !r.loading
 
 	case "user_message_chunk":
@@ -3505,7 +3632,7 @@ func (r *antigravityRun) onUpdate(u acpSessionUpdate) {
 	r.mu.Unlock()
 
 	if len(updatedConfig) > 0 {
-		r.manager.updateCatalogFromConfigOptions(updatedConfig)
+		r.manager.updateCatalogFromConfigOptionsForModel(updatedConfig, updatedConfigModel)
 	}
 	if shouldPublish {
 		r.publish(false)

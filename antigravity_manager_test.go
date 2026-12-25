@@ -3529,3 +3529,211 @@ func TestAntigravityLiveAndReplayUserMessageChunkStripsXMLEnvelopes(t *testing.T
 		t.Fatalf("unexpected live user items: %v (full turn: %+v)", liveUsers, turns[1].Items)
 	}
 }
+
+func TestAntigravityPerModelEffortsAndSetConfigOptionCatalogSync(t *testing.T) {
+	h := newAgyTestHarness(t)
+	ws := filepath.Join(h.home, "workspace")
+	if err := os.MkdirAll(ws, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var setConfigs []string
+
+	richSessionState := func(sid, curModel, curThought string) map[string]any {
+		thoughtOpts := []map[string]any{
+			{"value": "low", "name": "Low"},
+			{"value": "medium", "name": "Medium"},
+			{"value": "high", "name": "High"},
+			{"value": "xhigh", "name": "Extra High"},
+		}
+		if curModel == "claude-opus-5-5" {
+			thoughtOpts = []map[string]any{
+				{"value": "low", "name": "Low"},
+				{"value": "medium", "name": "Medium"},
+				{"value": "high", "name": "High"},
+			}
+		}
+		return map[string]any{
+			"sessionId": sid,
+			"models": map[string]any{
+				"currentModelId": curModel + "-" + curThought,
+				"availableModels": []map[string]any{
+					{"modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)"},
+					{"modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)"},
+					{"modelId": "gemini-4-neon-medium", "name": "Gemini Neon (Medium)"},
+					{"modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)"},
+					{"modelId": "gemini-4-carbon-medium", "name": "Gemini Carbon (Medium)"},
+					{"modelId": "gemini-4-carbon-high", "name": "Gemini Carbon (High)"},
+					{"modelId": "gemini-4-carbon-low", "name": "Gemini Carbon (Low)"},
+					{"modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+					{"modelId": "claude-opus-5-5-low", "name": "Claude Opus 5.5 (Low)"},
+					{"modelId": "claude-opus-5-5-medium", "name": "Claude Opus 5.5 (Medium)"},
+					{"modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)"},
+					{"modelId": "gemini-5-pro-persistent", "name": "Gemini 5 Pro (Persistent)"},
+					{"modelId": "gemini-5-pro-ultra", "name": "Gemini 5 Pro (Ultra)"},
+					{"modelId": "gemini-5-pro-high", "name": "Gemini 5 Pro (High)"},
+				},
+			},
+			"configOptions": []map[string]any{
+				{
+					"id":           "model",
+					"name":         "Model",
+					"category":     "model",
+					"type":         "select",
+					"currentValue": curModel,
+					"options": []map[string]any{
+						{"value": "gemini-4-neon", "name": "Gemini Neon"},
+						{"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+						{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+						{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+						{"value": "gemini-5-pro", "name": "Gemini 5 Pro"},
+					},
+				},
+				{
+					"id":           "thought_level",
+					"name":         "Thought Level",
+					"category":     "thought_level",
+					"type":         "select",
+					"currentValue": curThought,
+					"options":      thoughtOpts,
+				},
+			},
+		}
+	}
+
+	h.mgr.dialACP = func(ctx context.Context, cfg acpClientConfig) (*acpClient, *acpInitResult, error) {
+		srv, cli := newMockACPServer(t, cfg)
+		srv.on("initialize", func(msg mockACPRPCMessage) {
+			_ = srv.sendResult(msg.ID, mockInitResultPayload())
+		})
+		srv.on("session/new", func(msg mockACPRPCMessage) {
+			_ = srv.sendResult(msg.ID, richSessionState("sess-rich-1", "gemini-4-neon", "high"))
+		})
+		srv.on("session/close", func(msg mockACPRPCMessage) {
+			_ = srv.sendResult(msg.ID, map[string]any{})
+		})
+		srv.on("session/set_config_option", func(msg mockACPRPCMessage) {
+			var p struct {
+				ConfigID string `json:"configId"`
+				Value    string `json:"value"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			mu.Lock()
+			setConfigs = append(setConfigs, p.ConfigID+"="+p.Value)
+			mu.Unlock()
+			if p.ConfigID == "model" && p.Value == "claude-opus-5-5" {
+				// Echo configOptions with claude-opus-5-5's narrower thought_level options (no xhigh).
+				_ = srv.sendResult(msg.ID, map[string]any{
+					"configOptions": []map[string]any{
+						{
+							"id":           "model",
+							"currentValue": "claude-opus-5-5",
+							"options": []map[string]any{
+								{"value": "gemini-4-neon", "name": "Gemini Neon"},
+								{"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+								{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+								{"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+								{"value": "gemini-5-pro", "name": "Gemini 5 Pro"},
+							},
+						},
+						{
+							"id":           "thought_level",
+							"currentValue": "high",
+							"options": []map[string]any{
+								{"value": "low", "name": "Low"},
+								{"value": "medium", "name": "Medium"},
+								{"value": "high", "name": "High"},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = srv.sendResult(msg.ID, map[string]any{})
+		})
+		srv.on("session/prompt", func(msg mockACPRPCMessage) {
+			_ = srv.sendResult(msg.ID, map[string]any{"stopReason": "end_turn"})
+		})
+		srv.start()
+		t.Cleanup(srv.close)
+		initRes, err := cli.Initialize(ctx)
+		if err != nil {
+			_ = cli.Close()
+			return nil, nil, err
+		}
+		return cli, initRes, nil
+	}
+
+	// 1. Models discovery preserves distinct per-model efforts from AvailableModels even when configOptions.model is present.
+	h.send(h.client, map[string]any{"op": "models"})
+	mf := waitFrame(t, h.client, 3*time.Second, func(m map[string]any) bool {
+		return str(m, "t") == "models" && str(m, "provider") == "antigravity"
+	})
+	bySlug := map[string][]string{}
+	for _, raw := range arrayValue(mf["models"]) {
+		mm := mapValue(raw)
+		bySlug[str(mm, "slug")] = stringArray(mm["efforts"])
+	}
+	wantPerModel := map[string]string{
+		"gemini-4-neon":                "low,medium,high,xhigh",
+		"gemini-4-carbon":              "low,medium,high",
+		"gemini-pro-orchestrator-neon": "",
+		"claude-opus-5-5":              "low,medium,high",
+		"gemini-5-pro":                 "high,ultra,persistent",
+	}
+	for slug, want := range wantPerModel {
+		if got := strings.Join(bySlug[slug], ","); got != want {
+			t.Fatalf("model %s efforts = %q, want %q (all=%+v)", slug, got, want, bySlug)
+		}
+	}
+
+	// 2. Creating a session with padded uppercase " PERSISTENT " normalizes to "persistent".
+	h.send(h.client, map[string]any{
+		"op":     "new",
+		"cwd":    ws,
+		"text":   "hello",
+		"model":  "gemini-5-pro",
+		"effort": " PERSISTENT ",
+		"nonce":  "new-pers",
+	})
+	if ack := waitAck(t, h.client, "new-pers"); ack["ok"] != true {
+		t.Fatalf("new with persistent effort failed: %+v", ack)
+	}
+	if pref := h.mgr.state.Pref("sess-rich-1"); pref.Effort != "persistent" {
+		t.Fatalf("saved effort = %q, want persistent", pref.Effort)
+	}
+
+	// 3. Switching to claude-opus-5-5 via settings receives echoed configOptions;
+	// must NOT clobber gemini-4-neon's xhigh or gemini-5-pro's ultra/persistent!
+	h.send(h.client, map[string]any{
+		"op":     "settings",
+		"id":     "sess-rich-1",
+		"model":  "claude-opus-5-5",
+		"effort": " ULTRA ",
+		"nonce":  "set-switch",
+	})
+	if ack := waitAck(t, h.client, "set-switch"); ack["ok"] != true {
+		t.Fatalf("settings switch failed: %+v", ack)
+	}
+	if pref := h.mgr.state.Pref("sess-rich-1"); pref.Effort != "ultra" || pref.Model != "claude-opus-5-5" {
+		t.Fatalf("saved pref after settings = %+v, want model=claude-opus-5-5 effort=ultra", pref)
+	}
+	mu.Lock()
+	gotConfigs := append([]string(nil), setConfigs...)
+	mu.Unlock()
+	if !contains(gotConfigs, "thought_level=persistent") || !contains(gotConfigs, "thought_level=ultra") {
+		t.Fatalf("expected normalized lowercase thought_level calls, got %v", gotConfigs)
+	}
+
+	snap := h.mgr.catalogSnapshot()
+	snapEfforts := map[string]string{}
+	for _, model := range snap.Models {
+		snapEfforts[model.Slug] = strings.Join(model.Efforts, ",")
+	}
+	for slug, want := range wantPerModel {
+		if got := snapEfforts[slug]; got != want {
+			t.Fatalf("after SetConfigOption echo, model %s efforts = %q, want %q", slug, got, want)
+		}
+	}
+}

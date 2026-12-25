@@ -1062,7 +1062,7 @@ func (m *GrokManager) handleNew(v map[string]any, ack func(error, map[string]any
 	}
 
 	model := strings.TrimSpace(str(v, "model"))
-	effort := strings.TrimSpace(str(v, "effort"))
+	effort := strings.ToLower(strings.TrimSpace(str(v, "effort")))
 	permMode := normalizeGrokPermissionMode(str(v, "permissionMode"))
 	if permMode == "" {
 		permMode = "default"
@@ -1391,6 +1391,7 @@ func (m *GrokManager) applySessionPreferences(
 			run.mu.Unlock()
 		}
 	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
 	if effort != "" && effort != curEffort {
 		opts, err := client.SetConfigOption(ctx, sid, "reasoning_effort", effort)
 		if err != nil {
@@ -1638,7 +1639,7 @@ func (m *GrokManager) handleSettings(c *Client, id string, raw []byte, ack func(
 		pref.Model = strings.TrimSpace(*req.Model)
 	}
 	if req.Effort != nil {
-		effort := strings.TrimSpace(*req.Effort)
+		effort := strings.ToLower(strings.TrimSpace(*req.Effort))
 		if effort != "" && !m.validEffort(effort) {
 			ack(errors.New("Unknown Grok Effort"), nil)
 			return

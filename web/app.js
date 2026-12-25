@@ -1062,16 +1062,16 @@ function statusBadge(t) {
 }
 function modelCompanyKey(model, provider) {
   const s = String(model || "").toLowerCase();
-  if (s.includes("gemini") || s.includes("gemma") || s.includes("antigravity")) return "antigravity";
-  if (s.includes("claude") || s.includes("opus") || s.includes("sonnet") || s.includes("haiku")) return "claude";
+  if (s.includes("gemini") || s.includes("gemma") || s.includes("antigravity") || /(?:^|[^a-z0-9])(helium|hydrogen|neon|carbon|orchestrator)(?:[^a-z0-9]|$)/.test(s)) return "antigravity";
+  if (s.includes("claude") || s.includes("opus") || s.includes("sonnet") || s.includes("haiku") || /(?:^|[^a-z0-9])(fable|mythos)(?:[^a-z0-9]|$)/.test(s)) return "claude";
   if (s.includes("grok")) return "grok";
-  if (s.includes("gpt") || s.includes("codex") || /\bo[134]\b/.test(s)) return "codex";
+  if (s.includes("gpt") || s.includes("codex") || /(?:^|[^a-z0-9])(o[134]|astra|sol|luna|terra)(?:[^a-z0-9]|$)/.test(s)) return "codex";
   return provider && provider !== "all" ? provider : "codex";
 }
 function threadModelBadge(t, prov) {
   if (!t.model) return "";
   const c = conns.get(t.sid);
-  const models = c?.byProvider?.[prov]?.models?.models || c?.models?.models || [];
+  const models = c?.byProvider?.[prov]?.models?.models || (S.provider === prov ? c?.models?.models : null) || [];
   const label = typeof modelDisplayName === "function" ? modelDisplayName(t.model, models) : shortModel(t.model);
   if (!label) return "";
   const co = modelCompanyKey(t.model, prov);
@@ -2665,23 +2665,33 @@ function permOf(m) {
   return { id: "custom", icon: I.gear, name: "Custom", short: "Custom", d: `${m.approval}, ${m.sandbox || "default sandbox"}` };
 }
 function shortModel(slug) {
-  const raw = String(slug || "");
+  const raw = String(slug || "").trim().replace(/\[\d+[km]\]/gi, "").replace(/-\d{8}(?=-|$)/g, "");
   if (/^gpt-oss\b/i.test(raw)) {
     return raw.replace(/-/g, " ").replace(/\b(gpt|oss)\b/gi, (s) => s.toUpperCase()).replace(/\b(\d+)b\b/gi, "$1B").replace(/\b[a-z]/g, (c) => c.toUpperCase());
   }
   if (/^grok-/i.test(raw)) {
     return raw.replace(/-build-(fast|mini|pro)\b/gi, "-$1").replace(/\b(\d+)-(\d+)(?=-|$)/g, "$1.$2").replace(/-/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
   }
-  return raw.replace(/^(gpt-|claude-)/i, "").replace(/(\d+)-(\d+)(?:-\d{8})?$/, "$1.$2").replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  return raw.replace(/^(gpt-|claude-)/i, "").replace(/(^|-)(\d+)-(\d+)(?=-|$)/g, "$1$2.$3").replace(/-/g, " ").replace(/\b[a-z]/g, (c) => c.toUpperCase());
+}
+function findModel(slug, models) {
+  if (!slug || !Array.isArray(models) || !models.length) return undefined;
+  return models.find((x) => x.slug === slug) || models.find((x) => x.slug !== "default" && x.resolved === slug) || models.find((x) => x.resolved === slug);
 }
 function modelDisplayName(slug, models = conn()?.models?.models) {
   if (!slug) return "Model";
-  const mm = (models || []).find((x) => x.slug === slug || x.resolved === slug);
-  if (mm) return typeof sessionModelLabel === "function" ? sessionModelLabel(mm) : (mm.name || shortModel(slug));
+  const mm = findModel(slug, models);
+  if (mm && (mm.slug !== "default" || slug === "default")) {
+    if (typeof sessionModelLabel === "function") return sessionModelLabel(mm);
+    const name = String(mm.name || "").trim(), resolved = mm.resolved || mm.slug || slug;
+    const rawSlugName = !!name && name === name.toLowerCase() && (name === mm.slug || name === mm.resolved);
+    if (rawSlugName) return shortModel(mm.slug === "default" ? mm.slug : resolved);
+    const alias = !!(mm.resolved && mm.resolved !== mm.slug);
+    return alias && !/\d/.test(name) && /\d/.test(resolved) && mm.slug !== "default" ? shortModel(resolved) : name || shortModel(resolved);
+  }
   return shortModel(slug);
 }
-const EFFORT_D = { minimal: "Quickest Replies", low: "Fast Replies", medium: "Balanced", high: "More Thorough", xhigh: "Deep Reasoning", max: "Maximum Reasoning", ultra: "Several Agents In Parallel" };
-const EFFORT_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5, ultra: 6 };
+const EFFORT_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5, ultra: 6, persistent: 7 };
 function sortEffortsAscending(list) {
   const seen = new Set(), items = [];
   for (const raw of list || []) {
@@ -2694,8 +2704,9 @@ function sortEffortsAscending(list) {
   return items.map((x) => x.value);
 }
 function effortName(e) {
-  if (!e) return "Default";
-  return { xhigh: "Extra High", low: "Low", medium: "Medium", high: "High", max: "Max", ultra: "Ultra", minimal: "Minimal" }[e] || cap(e || "");
+  const key = String(e || "").trim().toLowerCase();
+  if (!key) return "Default";
+  return { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", ultra: "Ultra", persistent: "Persistent" }[key] || cap(key);
 }
 function cap(s) { return String(s).replace(/(^|[\s-])\w/g, (c) => c.toUpperCase()); }
 function providerEfforts(mm, provider = S.provider) {
@@ -2707,7 +2718,13 @@ function providerEfforts(mm, provider = S.provider) {
     const baseEfforts = sortEffortsAscending(mm ? (mm.efforts || []) : ["minimal", "low", "medium", "high", "xhigh"]);
     return baseEfforts.length ? ["", ...baseEfforts] : [];
   }
-  return sortEffortsAscending(mm ? (mm.efforts || []) : ["low", "medium", "high", "xhigh", "max", "ultra"]);
+  return sortEffortsAscending(mm ? (mm.efforts || []) : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+}
+function effectiveEfforts(efforts, effortVal, hasDefaultEffort) {
+  const list = Array.isArray(efforts) ? efforts : [];
+  const val = String(effortVal || "").trim().toLowerCase();
+  if (!val || !list.length || list.includes(val)) return list;
+  return hasDefaultEffort ? ["", ...sortEffortsAscending([...list, val])] : sortEffortsAscending([...list, val]);
 }
 
 const input = $("input");
@@ -2805,18 +2822,18 @@ function renderComposer() {
   pc.className = "tool-chip icon" + (p && (p.warn || p.id === "full" || p.id === "bypassPermissions") ? " warn" : "");
   pc.setAttribute("aria-label", (S.provider === "antigravity" || S.provider === "grok" ? "Execution Mode: " : "Permissions: ") + (p ? p.name : "Unknown"));
   const models = conn()?.models?.models || [];
-  const mm = models.find((x) => x.slug === m.model || x.resolved === m.model);
+  const mm = findModel(m.model, models);
   const modelText = m.model ? modelDisplayName(m.model, models) : "Model";
   const mc = $("model-chip");
   mc.innerHTML = `<b>${esc(modelText)}</b>${I.down}`;
   mc.title = modelText;
-  const efforts = providerEfforts(mm, S.provider);
   const hasDefaultEffort = S.provider === "antigravity" || S.provider === "grok";
-  const effortVal = hasDefaultEffort ? (m.effort || "") : m.effort;
-  const lvl = Math.max(0, efforts.indexOf(effortVal));
-  $("effort-btn").innerHTML = gauge(efforts.length > 1 ? lvl / (efforts.length - 1) : 1);
+  const effortVal = String(m.effort || "").trim().toLowerCase();
+  const efforts = effectiveEfforts(providerEfforts(mm, S.provider), effortVal, hasDefaultEffort);
+  const lvl = efforts.length ? Math.max(0, efforts.indexOf(effortVal)) : 0;
+  $("effort-btn").innerHTML = gauge(efforts.length > 1 ? lvl / (efforts.length - 1) : 0);
   if (typeof renderChangesChip === "function") renderChangesChip();
-  $("effort-btn").setAttribute("aria-label", "Intelligence: " + (m.effort ? effortName(m.effort) : hasDefaultEffort ? "Default" : "Unknown"));
+  $("effort-btn").setAttribute("aria-label", "Intelligence: " + (effortVal ? effortName(effortVal) : hasDefaultEffort ? "Default" : "Unknown"));
   if (!mm && conn() && !conn().models?.models?.length && !conn().models?.error) conn().send({ op: "models" });
 }
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.38) + "px"; }
@@ -3922,9 +3939,9 @@ const SHEETS = {
     const draw = () => {
       const m = S.meta || {};
       const models = (conn().models && conn().models.models) || [];
-      const selected=models.find(x=>x.slug===m.model) || models.find(x=>x.slug!=='default'&&x.resolved===m.model) || models.find(x=>x.resolved===m.model);
+      const selected = findModel(m.model, models);
       sh.innerHTML = `<div class="grip"></div><h2>Model</h2>` +
-        (models.length ? models.map((x) => mi("m:" + x.slug, "", esc(typeof sessionModelLabel === "function" ? sessionModelLabel(x) : (x.name || shortModel(x.slug))), esc(x.description || ""), x===selected ? I.check : "")).join("") : conn().models?.error ? `<p class="hint">Could not load models.</p><button class="btn" data-model-retry>Try Again</button>` : `<p class="hint">${loadingHTML("Loading Models")}</p>`);
+        (models.length ? models.map((x) => mi("m:" + x.slug, "", esc(typeof sessionModelLabel === "function" ? sessionModelLabel(x) : modelDisplayName(x.slug, [x])), esc(x.description || ""), x===selected ? I.check : "")).join("") : conn().models?.error ? `<p class="hint">Could not load models.</p><button class="btn" data-model-retry>Try Again</button>` : `<p class="hint">${loadingHTML("Loading Models")}</p>`);
     };
     S.redraw = draw;
     conn().send({ op: "models" });
@@ -3937,11 +3954,11 @@ const SHEETS = {
       closeSheet();
       const m = S.meta || {};
       if (slug === m.model) return;
-      const mm = ((conn().models && conn().models.models) || []).find((x) => x.slug === slug);
+      const mm = findModel(slug, (conn().models && conn().models.models) || []);
       const ch = { model: slug };
       // Keep the intelligence level when the new model supports it.
       if (mm && m.effort && !(mm.efforts || []).includes(m.effort)) ch.effort = mm.defaultEffort;
-      applySettings(ch, "Model: " + (mm ? (typeof sessionModelLabel === "function" ? sessionModelLabel(mm) : mm.name) : shortModel(slug)));
+      applySettings(ch, "Model: " + (mm ? (typeof sessionModelLabel === "function" ? sessionModelLabel(mm) : modelDisplayName(mm.slug, [mm])) : shortModel(slug)));
     };
   },
 
@@ -3949,11 +3966,11 @@ const SHEETS = {
   // the ChatGPT app. Drag or tap a stop; the level applies on release.
   effort(sh) {
     const m = S.meta || {};
-    const mm = ((conn().models && conn().models.models) || []).find((x) => x.slug === m.model || x.resolved === m.model);
+    const mm = findModel(m.model, conn()?.models?.models);
     const hasDefaultEffort = S.provider === "antigravity" || S.provider === "grok";
-    const efforts = hasDefaultEffort ? providerEfforts(mm, S.provider) : sortEffortsAscending(mm ? mm.efforts : ["low", "medium", "high", "xhigh"]);
+    const currentEffort = String(m.effort || "").trim().toLowerCase();
+    const efforts = effectiveEfforts(providerEfforts(mm, S.provider), currentEffort, hasDefaultEffort);
     if(!efforts?.length){sh.innerHTML='<div class="grip"></div><h2>Intelligence</h2><p class="hint">Set automatically for this model.</p>';return;}
-    const currentEffort = hasDefaultEffort ? (m.effort || "") : m.effort;
     let idx = Math.max(0, efforts.indexOf(currentEffort));
     const start = idx;
     sh.innerHTML = `<div class="eo-label"><b id="eo-level"></b> Intelligence</div>` +

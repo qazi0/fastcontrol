@@ -503,7 +503,7 @@ textarea, input { caret-color: var(--ink); }
 :root { --eo: #2f6bef; --eo-soft: #a9c3ff; }
 .sheet.effort { background: transparent; border-radius: 0; padding: 0 16px; max-height: none; overflow: visible; animation: eo-in 220ms var(--ease); }
 @keyframes eo-in { from { transform: translateY(12px) scale(0.98); opacity: 0; } }
-.eo-label { text-align: center; font-size: 26px; font-weight: 400; color: #ededed; margin-bottom: 18px; }
+.eo-label { text-align: center; font-size: clamp(20px, 6vw, 26px); font-weight: 400; color: #ededed; margin-bottom: 18px; }
 .eo-label b { font-weight: 500; color: var(--eo-soft); }
 .eo-track { position: relative; height: 72px; border-radius: 36px; background: #262626; touch-action: none; cursor: pointer; outline: none; }
 .eo-track:focus-visible { box-shadow: 0 0 0 2px var(--eo-soft); }

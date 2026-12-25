@@ -1346,3 +1346,42 @@ func TestGrokStatePersistenceAndOrganization(t *testing.T) {
 		t.Fatalf("expected cleared title to be empty")
 	}
 }
+
+func TestGrokEffortRankUltraPersistentAndValidation(t *testing.T) {
+	if r := grokEffortRank("ultra"); r != 6 {
+		t.Fatalf("grokEffortRank(ultra) = %d, want 6", r)
+	}
+	if r := grokEffortRank("persistent"); r != 7 {
+		t.Fatalf("grokEffortRank(persistent) = %d, want 7", r)
+	}
+	if r := grokEffortRank(" PERSISTENT "); r != 7 {
+		t.Fatalf("grokEffortRank(padded PERSISTENT) = %d, want 7", r)
+	}
+	if r := grokEffortRank("turbo"); r != 100 {
+		t.Fatalf("grokEffortRank(turbo) = %d, want 100", r)
+	}
+
+	got := sortGrokEfforts([]string{"turbo", "PERSISTENT", "ultra", "max", "xhigh", "high", "medium", "low", "minimal", "ULTRA"})
+	want := "minimal,low,medium,high,xhigh,max,ultra,persistent,turbo"
+	if strings.Join(got, ",") != want {
+		t.Fatalf("sortGrokEfforts = %v, want %s", got, want)
+	}
+
+	m := newGrokManager(NewHub(NewIPCClient(""), ""))
+	for _, eff := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", " ULTRA ", "Persistent"} {
+		if !m.validEffort(eff) {
+			t.Fatalf("expected Grok validEffort(%q) = true", eff)
+		}
+	}
+	for _, bad := range []string{"", "   ", "turbo", "unknown"} {
+		if m.validEffort(bad) {
+			t.Fatalf("expected Grok validEffort(%q) = false before catalog load", bad)
+		}
+	}
+	m.mu.Lock()
+	m.catalog.Models = []Model{{Slug: "grok-4.7", Efforts: []string{"low", "high", "turbo"}}}
+	m.mu.Unlock()
+	if !m.validEffort(" TURBO ") {
+		t.Fatal("expected catalog-advertised effort turbo to be accepted")
+	}
+}
