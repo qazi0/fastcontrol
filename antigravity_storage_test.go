@@ -1367,3 +1367,93 @@ func TestAntigravityTranscriptAndDBStripXMLEnvelopes(t *testing.T) {
 		t.Fatalf("unexpected turn 1 user item:\ngot:  %q\nwant: %q", view.Turns[1].Items[0].Text, wantTurn1User)
 	}
 }
+
+func TestAntigravityEffortParsingRankingAndValidation(t *testing.T) {
+	// 1. Ranking covers minimal..persistent and sorts unknown after known.
+	gotSorted := sortAntigravityEfforts([]string{"persistent", "turbo", "ULTRA", "max", "xhigh", "high", "medium", "low", "minimal", "ultra", ""})
+	wantSorted := "minimal,low,medium,high,xhigh,max,ultra,persistent,turbo"
+	if strings.Join(gotSorted, ",") != wantSorted {
+		t.Fatalf("sortAntigravityEfforts = %v, want %s", gotSorted, wantSorted)
+	}
+	if r, ok := antigravityEffortRank("ultra"); !ok || r != 6 {
+		t.Fatalf("antigravityEffortRank(ultra) = (%d,%v), want (6,true)", r, ok)
+	}
+	if r, ok := antigravityEffortRank("persistent"); !ok || r != 7 {
+		t.Fatalf("antigravityEffortRank(persistent) = (%d,%v), want (7,true)", r, ok)
+	}
+
+	// 2. Slug splitting handles -ultra, -persistent, and all canonical suffixes safely.
+	slugCases := []struct {
+		in         string
+		wantBase   string
+		wantEffort string
+	}{
+		{"gemini-4-neon-ultra", "gemini-4-neon", "ultra"},
+		{"gemini-4-neon-persistent", "gemini-4-neon", "persistent"},
+		{"gemini-4-neon-xhigh", "gemini-4-neon", "xhigh"},
+		{"gemini-4-neon-max", "gemini-4-neon", "max"},
+		{"gemini-4-neon-minimal", "gemini-4-neon", "minimal"},
+		{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon", ""},
+		{"-ultra", "-ultra", ""},
+		{"-persistent", "-persistent", ""},
+	}
+	for _, tc := range slugCases {
+		base, eff := splitAntigravityModelEffortSlug(tc.in)
+		if base != tc.wantBase || eff != tc.wantEffort {
+			t.Fatalf("splitAntigravityModelEffortSlug(%q) = (%q,%q), want (%q,%q)", tc.in, base, eff, tc.wantBase, tc.wantEffort)
+		}
+	}
+
+	// 3. Label stripping handles (Ultra) and (Persistent) as well as prior suffixes.
+	labelCases := []struct {
+		in   string
+		want string
+	}{
+		{"Gemini 4 Neon (Ultra)", "Gemini 4 Neon"},
+		{"Gemini 4 Neon (Persistent)", "Gemini 4 Neon"},
+		{"Gemini 4 Neon (Extra High)", "Gemini 4 Neon"},
+		{"Gemini 4 Neon (Max)", "Gemini 4 Neon"},
+		{"Gemini 4 Neon (Minimal)", "Gemini 4 Neon"},
+		{"Orchestrator (Neon)", "Orchestrator (Neon)"},
+	}
+	for _, tc := range labelCases {
+		if got := stripAntigravityModelEffortLabel(tc.in); got != tc.want {
+			t.Fatalf("stripAntigravityModelEffortLabel(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 4. Transcript extraction splits -ultra and -persistent suffixes cleanly.
+	dir := t.TempDir()
+	tp := filepath.Join(dir, "transcript.jsonl")
+	writeTestTranscript(t, tp, []string{
+		`{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T00:00:00Z","content":"hi"}`,
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T00:00:01Z","model":"gemini-4-neon-persistent","content":"done"}`,
+	}, time.Now())
+	v, err := readAntigravityTranscriptWithOptions(tp, antigravityTranscriptOptions{Limit: 10})
+	if err != nil {
+		t.Fatalf("readAntigravityTranscriptWithOptions: %v", err)
+	}
+	if v.Meta.Model != "gemini-4-neon" || v.Meta.Effort != "persistent" {
+		t.Fatalf("transcript meta = (%q,%q), want (gemini-4-neon,persistent)", v.Meta.Model, v.Meta.Effort)
+	}
+
+	// 5. validEffort accepts minimal..persistent (case/whitespace insensitive) before catalog loads,
+	// plus any catalog-advertised effort after catalog loads.
+	m := newAntigravityManager(NewHub(NewIPCClient(""), ""))
+	for _, eff := range []string{"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", " ULTRA ", "Persistent", " MINIMAL "} {
+		if !m.validEffort(eff) {
+			t.Fatalf("expected validEffort(%q) = true before catalog load", eff)
+		}
+	}
+	for _, bad := range []string{"", "   ", "turbo", "unknown"} {
+		if m.validEffort(bad) {
+			t.Fatalf("expected validEffort(%q) = false before catalog load", bad)
+		}
+	}
+	m.mu.Lock()
+	m.catalog.Models = []Model{{Slug: "gemini-4-neon", Efforts: []string{"low", "high", "turbo"}}}
+	m.mu.Unlock()
+	if !m.validEffort(" TURBO ") {
+		t.Fatal("expected catalog-advertised effort turbo to be accepted")
+	}
+}

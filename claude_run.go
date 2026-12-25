@@ -60,10 +60,12 @@ func (m *ClaudeManager) start(id, cwd string, p claudePreference, resume bool) (
 	if m.bin == "" {
 		return nil, errors.New("Install Claude Code On This Mac")
 	}
+	p.Model = strings.TrimSpace(p.Model)
+	p.Effort = strings.ToLower(strings.TrimSpace(p.Effort))
 	if p.Permission != "" && !contains([]string{"default", "acceptEdits", "plan", "auto", "bypassPermissions", "dontAsk"}, p.Permission) {
 		return nil, errors.New("Unknown Claude Permission Mode")
 	}
-	if p.Effort != "" && !contains([]string{"low", "medium", "high", "xhigh", "max"}, p.Effort) {
+	if p.Effort != "" && !m.validClaudeEffort(p.Effort) {
 		return nil, errors.New("Unknown Claude Effort")
 	}
 
@@ -78,7 +80,7 @@ func (m *ClaudeManager) start(id, cwd string, p claudePreference, resume bool) (
 	m.mu.Unlock()
 	view := newClaudeTranscript()
 	view.Meta.Cwd = cwd
-	view.Meta.Model = p.Model
+	view.Meta.Model = m.resolvedModel(p.Model)
 	view.Meta.Effort = p.Effort
 	view.Meta.Mode = "live"
 	if resume {
@@ -519,7 +521,9 @@ func (r *ClaudeRun) consume(m map[string]any) {
 	switch str(m, "type") {
 	case "system":
 		if str(m, "subtype") == "init" {
-			r.view.Meta.Model = str(m, "model")
+			if model := str(m, "model"); model != "" {
+				r.view.Meta.Model = model
+			}
 			if mode := str(m, "permissionMode"); mode != "" {
 				r.options.Permission = mode
 			}
@@ -690,6 +694,86 @@ func (r *ClaudeRun) kill() {
 		terminateProcess(r.cmd.Process)
 	}
 }
+func claudeEffortRank(effort string) (int, bool) {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "minimal":
+		return 0, true
+	case "low":
+		return 1, true
+	case "medium":
+		return 2, true
+	case "high":
+		return 3, true
+	case "xhigh":
+		return 4, true
+	case "max":
+		return 5, true
+	case "ultra":
+		return 6, true
+	case "persistent":
+		return 7, true
+	default:
+		return 0, false
+	}
+}
+
+func sortClaudeEfforts(efforts []string) []string {
+	if len(efforts) == 0 {
+		return []string{}
+	}
+	type item struct {
+		val   string
+		rank  int
+		known bool
+		order int
+	}
+	seen := make(map[string]bool, len(efforts))
+	items := make([]item, 0, len(efforts))
+	for _, raw := range efforts {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		r, ok := claudeEffortRank(v)
+		items = append(items, item{val: v, rank: r, known: ok, order: len(items)})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].known != items[j].known {
+			return items[i].known
+		}
+		if items[i].known {
+			return items[i].rank < items[j].rank
+		}
+		return items[i].order < items[j].order
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.val
+	}
+	return out
+}
+
+func (m *ClaudeManager) validClaudeEffort(effort string) bool {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		return false
+	}
+	if _, ok := claudeEffortRank(effort); ok {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, model := range m.models {
+		for _, e := range model.Efforts {
+			if strings.ToLower(strings.TrimSpace(e)) == effort {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (m *ClaudeManager) setModels(raw []any) {
 	var models []Model
 	for _, v := range raw {
@@ -700,6 +784,7 @@ func (m *ClaudeManager) setModels(raw []any) {
 				efforts = append(efforts, s)
 			}
 		}
+		efforts = sortClaudeEfforts(efforts)
 		if supported, known := x["supportsEffort"].(bool); known && !supported {
 			efforts = []string{}
 		}
