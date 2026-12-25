@@ -567,7 +567,15 @@ var (
 	grokSessionCache   = map[string]grokSessionCacheEntry{}
 )
 
+func grokStampStable(scanStart time.Time, s grokFileStamp) bool {
+	if !s.exists {
+		return true
+	}
+	return fsMtimeStable(scanStart, time.Unix(0, s.modNano))
+}
+
 func grokLoadOneRecord(sessionDir, encodedCwd, dirID, fallbackCwd string) (grokRecord, bool) {
+	scanStart := time.Now()
 	summaryPath := filepath.Join(sessionDir, "summary.json")
 	updatesPath := filepath.Join(sessionDir, "updates.jsonl")
 	eventsPath := filepath.Join(sessionDir, "events.jsonl")
@@ -597,13 +605,20 @@ func grokLoadOneRecord(sessionDir, encodedCwd, dirID, fallbackCwd string) (grokR
 		updates:     updatesStamp,
 		subagents:   subagentsStamp,
 	}
+	stampStable := grokStampStable(scanStart, summaryStamp) &&
+		grokStampStable(scanStart, signalsStamp) &&
+		grokStampStable(scanStart, updatesStamp) &&
+		grokStampStable(scanStart, eventsStamp) &&
+		grokStampStable(scanStart, subagentsStamp)
 
-	grokSessionCacheMu.Lock()
-	if cached, hit := grokSessionCache[sessionDir]; hit && cached.stamp == stamp {
+	if stampStable {
+		grokSessionCacheMu.Lock()
+		if cached, hit := grokSessionCache[sessionDir]; hit && cached.stamp == stamp {
+			grokSessionCacheMu.Unlock()
+			return cached.rec, cached.ok
+		}
 		grokSessionCacheMu.Unlock()
-		return cached.rec, cached.ok
 	}
-	grokSessionCacheMu.Unlock()
 
 	var summary grokSummaryWire
 	hasSummary := false
@@ -612,10 +627,14 @@ func grokLoadOneRecord(sessionDir, encodedCwd, dirID, fallbackCwd string) (grokR
 	}
 	if !hasSummary && !hasUpdates && !hasEvents {
 		grokSessionCacheMu.Lock()
-		if len(grokSessionCache) >= grokSessionCacheMax {
-			grokSessionCache = map[string]grokSessionCacheEntry{}
+		if stampStable {
+			if len(grokSessionCache) >= grokSessionCacheMax {
+				grokSessionCache = map[string]grokSessionCacheEntry{}
+			}
+			grokSessionCache[sessionDir] = grokSessionCacheEntry{stamp: stamp, ok: false}
+		} else {
+			delete(grokSessionCache, sessionDir)
 		}
-		grokSessionCache[sessionDir] = grokSessionCacheEntry{stamp: stamp, ok: false}
 		grokSessionCacheMu.Unlock()
 		return grokRecord{}, false
 	}
@@ -717,10 +736,14 @@ func grokLoadOneRecord(sessionDir, encodedCwd, dirID, fallbackCwd string) (grokR
 		}
 	}
 	grokSessionCacheMu.Lock()
-	if len(grokSessionCache) >= grokSessionCacheMax {
-		grokSessionCache = map[string]grokSessionCacheEntry{}
+	if stampStable {
+		if len(grokSessionCache) >= grokSessionCacheMax {
+			grokSessionCache = map[string]grokSessionCacheEntry{}
+		}
+		grokSessionCache[sessionDir] = grokSessionCacheEntry{stamp: stamp, ok: true, rec: rec}
+	} else {
+		delete(grokSessionCache, sessionDir)
 	}
-	grokSessionCache[sessionDir] = grokSessionCacheEntry{stamp: stamp, ok: true, rec: rec}
 	grokSessionCacheMu.Unlock()
 	return rec, true
 }
@@ -923,19 +946,23 @@ func grokScanEventsTailBuf(buf []byte, trimmedFirstLine bool) (grokEventsTailSta
 // grokInspectEventsTail inspects the tail of <sessionDir>/events.jsonl for an
 // unpaired turn_started without a subsequent turn_ended.
 func grokInspectEventsTail(eventsPath string) grokEventsTailState {
+	scanStart := time.Now()
 	st, ok := grokStatRegular(eventsPath)
 	if !ok || st.Size() == 0 {
 		return grokEventsTailState{}
 	}
 	size := st.Size()
 	modNano := st.ModTime().UnixNano()
+	stable := fsMtimeStable(scanStart, st.ModTime())
 
-	grokEventsTailCacheMu.Lock()
-	if cached, hit := grokEventsTailCache[eventsPath]; hit && cached.size == size && cached.modNano == modNano {
+	if stable {
+		grokEventsTailCacheMu.Lock()
+		if cached, hit := grokEventsTailCache[eventsPath]; hit && cached.size == size && cached.modNano == modNano {
+			grokEventsTailCacheMu.Unlock()
+			return cached.state
+		}
 		grokEventsTailCacheMu.Unlock()
-		return cached.state
 	}
-	grokEventsTailCacheMu.Unlock()
 
 	f, err := os.Open(eventsPath)
 	if err != nil {
@@ -969,13 +996,17 @@ func grokInspectEventsTail(eventsPath string) grokEventsTailState {
 	}
 
 	grokEventsTailCacheMu.Lock()
-	if len(grokEventsTailCache) >= grokEventsTailCacheMax {
-		grokEventsTailCache = map[string]grokEventsTailCacheEntry{}
-	}
-	grokEventsTailCache[eventsPath] = grokEventsTailCacheEntry{
-		size:    size,
-		modNano: modNano,
-		state:   state,
+	if stable {
+		if len(grokEventsTailCache) >= grokEventsTailCacheMax {
+			grokEventsTailCache = map[string]grokEventsTailCacheEntry{}
+		}
+		grokEventsTailCache[eventsPath] = grokEventsTailCacheEntry{
+			size:    size,
+			modNano: modNano,
+			state:   state,
+		}
+	} else {
+		delete(grokEventsTailCache, eventsPath)
 	}
 	grokEventsTailCacheMu.Unlock()
 	return state

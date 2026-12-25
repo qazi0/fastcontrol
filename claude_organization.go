@@ -104,6 +104,7 @@ func claudeOrgStateFor(r *OrganizationReader) *claudeOrgState {
 }
 
 func (st *claudeOrgState) metaPaths(root string) ([]string, error) {
+	scanStart := time.Now()
 	if root != st.rootCached {
 		st.rootCached = root
 		st.rootValid = false
@@ -163,7 +164,7 @@ func (st *claudeOrgState) metaPaths(root string) ([]string, error) {
 		}
 		st.orgDirs = nextOrgs
 		st.rootMod = rootInfo.ModTime()
-		st.rootValid = true
+		st.rootValid = fsMtimeStable(scanStart, rootInfo.ModTime())
 	}
 	for _, orgDir := range st.orgDirs {
 		orgInfo, statErr := os.Stat(orgDir)
@@ -205,7 +206,11 @@ func (st *claudeOrgState) metaPaths(root string) ([]string, error) {
 				}
 			}
 			st.acctDirsByOrg[orgDir] = nextAccts
-			st.orgDirMods[orgDir] = orgInfo.ModTime()
+			if fsMtimeStable(scanStart, orgInfo.ModTime()) {
+				st.orgDirMods[orgDir] = orgInfo.ModTime()
+			} else {
+				delete(st.orgDirMods, orgDir)
+			}
 		}
 		for _, acctDir := range st.acctDirsByOrg[orgDir] {
 			acctInfo, acctErr := os.Stat(acctDir)
@@ -234,7 +239,11 @@ func (st *claudeOrgState) metaPaths(root string) ([]string, error) {
 					}
 				}
 				st.filesByAcct[acctDir] = files
-				st.acctDirMods[acctDir] = acctInfo.ModTime()
+				if fsMtimeStable(scanStart, acctInfo.ModTime()) {
+					st.acctDirMods[acctDir] = acctInfo.ModTime()
+				} else {
+					delete(st.acctDirMods, acctDir)
+				}
 			}
 			paths = append(paths, st.filesByAcct[acctDir]...)
 			if len(paths) > organizationRowLimit {
@@ -246,6 +255,7 @@ func (st *claudeOrgState) metaPaths(root string) ([]string, error) {
 }
 
 func (st *claudeOrgState) storePaths(store string) ([]string, error) {
+	scanStart := time.Now()
 	if store != st.storeCached {
 		st.storeCached = store
 		st.storeValid = false
@@ -269,7 +279,7 @@ func (st *claudeOrgState) storePaths(store string) ([]string, error) {
 	}
 	st.storeFiles = paths
 	st.storeMod = storeInfo.ModTime()
-	st.storeValid = true
+	st.storeValid = fsMtimeStable(scanStart, storeInfo.ModTime())
 	return paths, nil
 }
 

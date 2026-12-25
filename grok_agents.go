@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // grokSubagentMeta mirrors <parentDir>/subagents/<subagent-id>/meta.json.
@@ -50,27 +51,31 @@ func grokReadSubagentMetas(parentSessionDir string) []grokSubagentMeta {
 	if strings.TrimSpace(parentSessionDir) == "" {
 		return nil
 	}
+	scanStart := time.Now()
 	subRoot := filepath.Join(parentSessionDir, "subagents")
 	dirStat, err := os.Stat(subRoot)
 	if err != nil || !dirStat.IsDir() {
 		return nil
 	}
 	dirModNano := dirStat.ModTime().UnixNano()
+	dirStable := fsMtimeStable(scanStart, dirStat.ModTime())
 
-	grokSubagentMetasCacheMu.Lock()
-	cached, hasCached := grokSubagentMetasCache[parentSessionDir]
-	grokSubagentMetasCacheMu.Unlock()
-	if hasCached && cached.dirModNano == dirModNano {
-		allMatch := true
-		for _, ms := range cached.metaStamps {
-			st, ok := grokStatRegular(ms.path)
-			if !ok || st.Size() != ms.size || st.ModTime().UnixNano() != ms.modNano {
-				allMatch = false
-				break
+	if dirStable {
+		grokSubagentMetasCacheMu.Lock()
+		cached, hasCached := grokSubagentMetasCache[parentSessionDir]
+		grokSubagentMetasCacheMu.Unlock()
+		if hasCached && cached.dirModNano == dirModNano {
+			allMatch := true
+			for _, ms := range cached.metaStamps {
+				st, ok := grokStatRegular(ms.path)
+				if !ok || st.Size() != ms.size || st.ModTime().UnixNano() != ms.modNano || !fsMtimeStable(scanStart, st.ModTime()) {
+					allMatch = false
+					break
+				}
 			}
-		}
-		if allMatch {
-			return append([]grokSubagentMeta(nil), cached.metas...)
+			if allMatch {
+				return append([]grokSubagentMeta(nil), cached.metas...)
+			}
 		}
 	}
 
@@ -80,6 +85,7 @@ func grokReadSubagentMetas(parentSessionDir string) []grokSubagentMeta {
 	}
 	out := make([]grokSubagentMeta, 0, len(entries))
 	stamps := make([]grokSubagentMetaStamp, 0, len(entries))
+	allStable := dirStable
 	for _, e := range entries {
 		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
@@ -92,6 +98,9 @@ func grokReadSubagentMetas(parentSessionDir string) []grokSubagentMeta {
 		st, ok := grokStatRegular(metaPath)
 		if !ok || st.Size() > grokSmallJSONMaxBytes {
 			continue
+		}
+		if !fsMtimeStable(scanStart, st.ModTime()) {
+			allStable = false
 		}
 		raw, readErr := grokReadRegularFile(metaPath, grokSmallJSONMaxBytes)
 		if readErr != nil || len(bytes.TrimSpace(raw)) == 0 {
@@ -119,13 +128,17 @@ func grokReadSubagentMetas(parentSessionDir string) []grokSubagentMeta {
 	}
 
 	grokSubagentMetasCacheMu.Lock()
-	if len(grokSubagentMetasCache) >= grokSessionCacheMax {
-		grokSubagentMetasCache = map[string]grokSubagentMetasCacheEntry{}
-	}
-	grokSubagentMetasCache[parentSessionDir] = grokSubagentMetasCacheEntry{
-		dirModNano: dirModNano,
-		metaStamps: stamps,
-		metas:      append([]grokSubagentMeta(nil), out...),
+	if allStable {
+		if len(grokSubagentMetasCache) >= grokSessionCacheMax {
+			grokSubagentMetasCache = map[string]grokSubagentMetasCacheEntry{}
+		}
+		grokSubagentMetasCache[parentSessionDir] = grokSubagentMetasCacheEntry{
+			dirModNano: dirModNano,
+			metaStamps: stamps,
+			metas:      append([]grokSubagentMeta(nil), out...),
+		}
+	} else {
+		delete(grokSubagentMetasCache, parentSessionDir)
 	}
 	grokSubagentMetasCacheMu.Unlock()
 	return out

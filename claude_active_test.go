@@ -960,3 +960,103 @@ func TestClaudeRecencyUsesLastMessageNotFileMtime(t *testing.T) {
 		t.Fatalf("recency = %d, want last turn %d (file mtime would be %d)", entry.Info.Recency, want, fileTime.UnixMilli())
 	}
 }
+
+func TestClaudeExternalGuardSameTickCoarseMtime(t *testing.T) {
+	dir := t.TempDir()
+	projectsDir := filepath.Join(dir, "projects")
+	sessionsDir := filepath.Join(dir, "sessions")
+	if err := os.MkdirAll(sessionsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dirBefore, err := os.Stat(sessionsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id := uuid()
+	writeClaudeSessionJSONL(t, projectsDir, "proj", id, []map[string]any{
+		{"type": "user", "uuid": uuid(), "sessionId": id, "cwd": dir, "message": map[string]any{"content": "Hello"}},
+	}, time.Now())
+
+	h := NewHub(NewIPCClient(""), "")
+	h.organization = nil
+	m := newClaudeManager(h)
+	m.root = projectsDir
+	m.sessionsDir = sessionsDir
+	m.preferencesPath = filepath.Join(dir, "prefs.json")
+	m.bin = ""
+	m.pidAlive = func(pid int) bool { return pid == 65197 }
+	m.refresh()
+
+	// Prime the sessionsDir cache while the directory is empty.
+	m.refreshActiveRoutine()
+
+	// Create 65197.json and restore sessionsDir mtime to simulate Linux ext4's
+	// coarse ~4ms timestamp tick where MkdirAll + WriteFile share one mtime.
+	liveSessPath := filepath.Join(sessionsDir, "65197.json")
+	if err := os.WriteFile(liveSessPath, mustJSON(map[string]any{
+		"pid": 65197, "sessionId": id, "status": "busy", "startedAt": int64(1795652928486),
+	}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(sessionsDir, dirBefore.ModTime(), dirBefore.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both routine poll and on-demand handle("send") must detect the external session.
+	m.refreshActiveRoutine()
+	m.mu.Lock()
+	gotActive := m.active[id]
+	m.mu.Unlock()
+	if !gotActive.present() || gotActive.normalizedState() != "running" {
+		t.Fatalf("routine poll missed same-tick session file: %+v", gotActive)
+	}
+
+	// Overwrite busy -> idle with identical byte length and identical mtime.
+	fileBefore, err := os.Stat(liveSessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveSessPath, mustJSON(map[string]any{
+		"pid": 65197, "sessionId": id, "status": "idle", "startedAt": int64(1795652928486),
+	}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(liveSessPath, fileBefore.ModTime(), fileBefore.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	m.refreshActiveRoutine()
+	m.mu.Lock()
+	gotActive = m.active[id]
+	m.mu.Unlock()
+	if !gotActive.present() || gotActive.normalizedState() != "idle" {
+		t.Fatalf("routine poll missed same-tick same-size status change: %+v", gotActive)
+	}
+
+	// Clear m.active and verify handle("send") without takeover still enforces the external guard.
+	m.mu.Lock()
+	m.active = map[string]claudeActive{}
+	m.mu.Unlock()
+	c := &Client{out: make(chan []byte, 16), done: make(chan struct{})}
+	h.addClient(c)
+	for len(c.out) > 0 {
+		<-c.out
+	}
+	m.handle(c, mustJSON(map[string]any{"op": "send", "id": id, "text": "hello", "nonce": "coarse-send"}))
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case raw := <-c.out:
+			var msg map[string]any
+			_ = json.Unmarshal(raw, &msg)
+			if str(msg, "t") == "ack" && str(msg, "nonce") == "coarse-send" {
+				if msg["ok"] != false || !strings.Contains(str(msg, "msg"), "Take Over") {
+					t.Fatalf("send without takeover escaped external guard: %+v", msg)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("ack coarse-send timed out")
+		}
+	}
+}

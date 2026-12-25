@@ -337,6 +337,9 @@ func antigravityListRecords(ctx context.Context, geminiDir string, liveCheck fun
 	}
 
 	if !foundAnyDB {
+		antigravityListCacheMu.Lock()
+		delete(antigravityListCache, geminiDir)
+		antigravityListCacheMu.Unlock()
 		return []antigravityRecord{}, nil
 	}
 
