@@ -60,20 +60,30 @@ try {
     Copy-Item licenses (Join-Path $Package 'licenses') -Recurse
     $ModuleLicenses = Join-Path $Package 'licenses/go-modules'
     New-Item -ItemType Directory $ModuleLicenses -Force | Out-Null
-    foreach ($Module in (& go list -m -f '{{.Path}}|{{.Dir}}' all)) {
-        $Parts = $Module -split '\|', 2
-        if ($Parts.Count -eq 2 -and $Parts[1]) {
-            foreach ($License in Get-ChildItem $Parts[1] -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE)' }) {
-                $Name = ($Parts[0] -replace '[^a-zA-Z0-9.-]', '_') + '_' + $License.Name
-                Copy-Item $License.FullName (Join-Path $ModuleLicenses $Name)
+    $LegacyGo = Join-Path $Root 'legacy-go'
+    $LegacyWeb = Join-Path $LegacyGo 'web'
+    if (Test-Path $LegacyWeb) { Remove-Item $LegacyWeb -Recurse -Force }
+    Copy-Item (Join-Path $Root 'web') $LegacyWeb -Recurse
+    Push-Location $LegacyGo
+    try {
+        foreach ($Module in (& go list -m -f '{{.Path}}|{{.Dir}}' all)) {
+            $Parts = $Module -split '\|', 2
+            if ($Parts.Count -eq 2 -and $Parts[1]) {
+                foreach ($License in Get-ChildItem $Parts[1] -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE)' }) {
+                    $Name = ($Parts[0] -replace '[^a-zA-Z0-9.-]', '_') + '_' + $License.Name
+                    Copy-Item $License.FullName (Join-Path $ModuleLicenses $Name)
+                }
             }
         }
+        Copy-Item (Join-Path $Root 'contrib/run-windows.ps1') $Package
+        $env:CGO_ENABLED = '0'
+        $env:GOARCH = $Architecture
+        go build -trimpath -ldflags '-s -w' -o (Join-Path $Package 'fastcontrol.exe') .
+        if ($LASTEXITCODE -ne 0) { throw 'Relay Build Failed' }
+    } finally {
+        Pop-Location
+        if (Test-Path $LegacyWeb) { Remove-Item $LegacyWeb -Recurse -Force }
     }
-    Copy-Item contrib/run-windows.ps1 $Package
-    $env:CGO_ENABLED = '0'
-    $env:GOARCH = $Architecture
-    go build -trimpath -ldflags '-s -w' -o (Join-Path $Package 'fastcontrol.exe') .
-    if ($LASTEXITCODE -ne 0) { throw 'Relay Build Failed' }
     & (Join-Path $Package 'speech/whisper-cli.exe') --version
     if ($LASTEXITCODE -ne 0) { throw 'Packaged Speech Runtime Failed' }
     & (Join-Path $Package 'fastcontrol.exe') -speech-status

@@ -26,10 +26,12 @@ test("Home separates user vs collapsed CLI And Automated, supports All Agents, d
   assert.match(orgSource, /window\.expandedTrees/);
   assert.match(orgSource, /window\.handleTreeInteraction/);
   assert.match(orgSource, /data-tree-toggle=/);
-  assert.match(agentsSource, /genericAgentName/);
+  assert.match(agentsSource, /isPlaceholderAgentText/);
   assert.match(agentsSource, /window\.readSubsessions/);
+  const swarmSource = fs.readFileSync(path.join(root, "web/swarm.js"), "utf8");
+  assert.match(swarmSource, /op:\s*"swarm"/);
   // Guardrail: zero em or en dashes in modified web files.
-  for (const [name, src] of [["index.html", htmlSource], ["style.css", cssSource], ["app.js", appSource], ["organization.js", orgSource], ["agents.js", agentsSource]]) {
+  for (const [name, src] of [["index.html", htmlSource], ["style.css", cssSource], ["app.js", appSource], ["organization.js", orgSource], ["agents.js", agentsSource], ["swarm.js", swarmSource]]) {
     assert.ok(!/[\u2013\u2014]/.test(src), `unexpected em/en dash in ${name}`);
   }
 });

@@ -76,7 +76,7 @@ test("HTML, CSS, service worker, and guardrails support 3-provider Antigravity l
   assert.match(htmlSource, /data-provider="antigravity"/);
   assert.match(htmlSource, /id="slash-menu"/);
   assert.match(htmlSource, /Usage And Limits/);
-  assert.match(swSource, /const CACHE = "fastcontrol-v33";/);
+  assert.match(swSource, /const CACHE = "fastcontrol-v35";/);
   assert.match(cssSource, /\.slash-menu\s*\{\s*position:\s*absolute;/);
   assert.match(cssSource, /\.usage-providers\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.match(cssSource, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
@@ -804,7 +804,7 @@ test("Antigravity subagent view uses Antigravity labels, stays isolated, and rem
 
   assert.equal(vm.runInContext('agentLabel({ provider: "antigravity", agentName: "Planner Worker", title: "Fallback" })', ctx), "Planner Worker");
   assert.equal(vm.runInContext('agentLabel({ provider: "antigravity", title: "Subtask Title" })', ctx), "Subtask Title");
-  assert.equal(vm.runInContext('agentLabel({ provider: "antigravity" })', ctx), "Subagent");
+  assert.equal(vm.runInContext('agentLabel({ provider: "antigravity" })', ctx), "Subsession");
 
   // Verify cache isolation across all 3 providers.
   const agList = await ctx.readAgents("mac", "parent-1", false, "antigravity");
@@ -814,7 +814,7 @@ test("Antigravity subagent view uses Antigravity labels, stays isolated, and rem
   assert.deepEqual(requests.slice(0, 2).map((r) => r.provider), ["antigravity", "claude"]);
 
   ctx.SHEETS.agents(sh, { server: "mac", parent: "parent-1", provider: "antigravity" });
-  assert.match(sh.innerHTML, /<h2>Antigravity Subagents<\/h2>/);
+  assert.match(sh.innerHTML, /<h2>Subsessions<\/h2>/);
 
   ctx.S.sheet = "agent";
   await ctx.SHEETS.agent(sh, {
@@ -1472,7 +1472,7 @@ test("window.handleAndroidBack unwinds slash menu, nested sheets, thread, projec
   // 7. On-screen .back buttons delegate to window.handleAndroidBack() before falling back to history.back(),
   //    and popstate to home clears navStack cleanly.
   assert.match(appSource, /querySelectorAll\("\.back"\)\) b\.onclick = \(\) => \{ if \(!window\.handleAndroidBack\?\.\(\)\) history\.back\(\); \};/);
-  assert.match(appSource, /else if \(!st\.sheet\) \{ navStack = \[\]; leaveThread\(\); show\("home"\); renderHome\(\); \}/);
+  assert.match(appSource, /else if \(!st\.sheet\) \{ navStack = \[\]; (?:window\.closeSwarmView\?\.\(\); )?leaveThread\(\); show\("home"\); renderHome\(\); \}/);
 
   // 8. Swipe-dismiss closeSheet preserves dragged translateY into exit animation before hiding and resetting styles.
   const animFrames = [];

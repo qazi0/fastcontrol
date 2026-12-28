@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['*.go', 'go.*', 'web/**', 'licenses/**', 'install.sh', 'scripts/package-linux.sh', 'scripts/test-linux.sh', 'contrib/fastcontrol.service', '.github/workflows/linux.yml']
+    paths: ['CMakeLists.txt', 'include/**', 'src/**', 'third_party/**', 'tests/**', 'web/**', 'licenses/**', 'install.sh', 'scripts/embed_web.py', 'scripts/package-linux.sh', 'scripts/test-linux.sh', 'contrib/fastcontrol.service', '.github/workflows/linux.yml']
   pull_request:
-    paths: ['*.go', 'go.*', 'web/**', 'licenses/**', 'install.sh', 'scripts/package-linux.sh', 'scripts/test-linux.sh', 'contrib/fastcontrol.service', '.github/workflows/linux.yml']
+    paths: ['CMakeLists.txt', 'include/**', 'src/**', 'third_party/**', 'tests/**', 'web/**', 'licenses/**', 'install.sh', 'scripts/embed_web.py', 'scripts/package-linux.sh', 'scripts/test-linux.sh', 'contrib/fastcontrol.service', '.github/workflows/linux.yml']
 permissions:
   contents: read
 concurrency:
@@ -26,13 +26,10 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Install Build Tools
-        run: apt-get update -qq && apt-get install -y -qq git ca-certificates curl build-essential cmake file ripgrep ffmpeg python3 systemd
+        run: apt-get update -qq && apt-get install -y -qq git ca-certificates curl build-essential cmake file ripgrep ffmpeg python3 systemd libssl-dev libsqlite3-dev zlib1g-dev nodejs
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.23.x'
-      - name: Test Linux Contracts
-        run: make test && go test -race ./...
+      - name: Build And Test C17 On Linux
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j 4 && ./build/test_core && ./build/test_session_sync
       - name: Build Linux Release
         run: scripts/package-linux.sh
       - name: Verify Installed Package
