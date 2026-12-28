@@ -38,6 +38,7 @@ typedef struct MdFecSender {
     size_t ring_cap;
     size_t ring_head;
     uint32_t current_loss_permille;
+    uint32_t current_rtt_us;
 } MdFecSender;
 
 typedef MdStatus (*MdEmitShardFn)(void *ctx,
@@ -47,6 +48,7 @@ typedef MdStatus (*MdEmitShardFn)(void *ctx,
 MdStatus md_fec_sender_init(MdFecSender *sender);
 void md_fec_sender_reset(MdFecSender *sender);
 void md_fec_sender_destroy(MdFecSender *sender);
+void md_fec_sender_set_network(MdFecSender *sender, uint32_t loss_permille, uint32_t rtt_us);
 void md_fec_sender_set_loss(MdFecSender *sender, uint32_t loss_permille);
 
 MdStatus md_fec_sender_send_frame(MdFecSender *sender,
@@ -111,6 +113,7 @@ typedef struct MdVideoReassembler {
     uint64_t last_loss_sample_us;
     uint32_t loss_permille;
     uint32_t consecutive_drops;
+    uint32_t rtt_us;
 } MdVideoReassembler;
 
 typedef void (*MdReasmEmitFrameFn)(void *ctx,
@@ -128,6 +131,7 @@ typedef void (*MdReasmEmitNackFn)(void *ctx, const MdVideoNack *nack);
 MdStatus md_video_reasm_init(MdVideoReassembler *r);
 void md_video_reasm_reset(MdVideoReassembler *r);
 void md_video_reasm_destroy(MdVideoReassembler *r);
+void md_video_reasm_set_rtt_us(MdVideoReassembler *r, uint32_t rtt_us);
 
 void md_video_reasm_push_shard(MdVideoReassembler *r,
                                const MdVideoShardHeader *hdr,

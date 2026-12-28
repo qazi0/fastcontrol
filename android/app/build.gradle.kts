@@ -36,7 +36,7 @@ android {
         applicationId = "net.siraj.fastcontrol"
         minSdk = 26
         targetSdk = 36
-        versionCode = 154
+        versionCode = 155
         versionName = "0.4.0"
 
         ndk {

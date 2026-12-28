@@ -447,7 +447,17 @@ internal class VideoDecoderCore(
 
     companion object {
         const val MAX_PENDING_FRAMES = 12
-        private const val IDR_REQUEST_COOLDOWN_NS = 300_000_000L
+        internal const val IDR_REQUEST_COOLDOWN_NS = 600_000_000L
+
+        /**
+         * Returns the single output buffer index that should be rendered for latest-frame drain
+         * (dropping all older ready frames so the decoder never builds visual backlog), or -1
+         * if rendering is disallowed or no frames are ready.
+         */
+        internal fun selectRenderIndexForLatestDrain(readyCount: Int, allowRender: Boolean): Int {
+            if (!allowRender || readyCount <= 0) return -1
+            return readyCount - 1
+        }
     }
 }
 
@@ -594,27 +604,11 @@ private class AndroidMediaCodecBackend(
             if (readyCount == 0) {
                 return DrainResult.OK
             }
-            val shouldRender = allowRender()
-            if (!shouldRender) {
-                for (i in 0 until readyCount) {
-                    active.releaseOutputBuffer(readyIndices[i], false)
-                    onRenderedPts(readyPts[i])
-                }
-                return DrainResult.OK
-            }
-            if (readyCount == 1) {
-                active.releaseOutputBuffer(readyIndices[0], true)
-                onRenderedPts(readyPts[0])
-                return DrainResult.OK
-            }
-            // Drop any queued stale frames immediately and render only the latest frame for zero visual lag.
-            val lastIdx = readyCount - 1
-            for (i in 0 until lastIdx) {
-                active.releaseOutputBuffer(readyIndices[i], false)
+            val renderIdx = VideoDecoderCore.selectRenderIndexForLatestDrain(readyCount, allowRender())
+            for (i in 0 until readyCount) {
+                active.releaseOutputBuffer(readyIndices[i], i == renderIdx)
                 onRenderedPts(readyPts[i])
             }
-            active.releaseOutputBuffer(readyIndices[lastIdx], true)
-            onRenderedPts(readyPts[lastIdx])
             DrainResult.OK
         } catch (ex: Exception) {
             Log.w(TAG, "drainLatest failed", ex)

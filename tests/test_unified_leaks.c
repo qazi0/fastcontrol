@@ -10,6 +10,7 @@
  */
 
 #include "types.h"
+#include "md_internal.h"
 #include "screen/md_agent.h"
 #include "screen/md_crypto.h"
 #include "screen/md_input.h"
@@ -728,6 +729,266 @@ static void test_speech_dictate_stream_fd_and_cap_cleanup(void) {
     remove_tmp_tree(tmp_home);
 }
 
+/* 6. FEC RTT-Aware NACK Spacing, Congestion-Safe Parity, And RTT-Scaled IDR Cooldown */
+typedef struct FecEmitCapture {
+    uint16_t data_shards;
+    uint16_t parity_shards;
+    size_t data_emitted;
+    size_t parity_emitted;
+} FecEmitCapture;
+
+static MdStatus capture_fec_emit(void *ctx,
+                                 const MdVideoShardHeader *hdr,
+                                 const uint8_t *payload) {
+    FecEmitCapture *cap = (FecEmitCapture *)ctx;
+    (void)payload;
+    cap->data_shards = hdr->data_shards;
+    cap->parity_shards = hdr->parity_shards;
+    if ((hdr->flags & MD_VIDEO_FLAG_PARITY) != 0u) {
+        cap->parity_emitted++;
+    } else {
+        cap->data_emitted++;
+    }
+    return MD_OK;
+}
+
+typedef struct NackCapture {
+    size_t total_nacks;
+    size_t idr_nacks;
+    MdVideoNack last_nack;
+} NackCapture;
+
+static void capture_reasm_nack(void *ctx, const MdVideoNack *nack) {
+    NackCapture *nc = (NackCapture *)ctx;
+    nc->total_nacks++;
+    nc->last_nack = *nack;
+    if ((nack->flags & MD_NACK_FLAG_FORCE_IDR) != 0u) {
+        nc->idr_nacks++;
+    }
+}
+
+static void noop_reasm_frame(void *ctx,
+                             const uint8_t *frame_data,
+                             size_t frame_len,
+                             uint32_t frame_id,
+                             uint64_t pts_us,
+                             MdVideoCodec codec,
+                             uint16_t width,
+                             uint16_t height,
+                             uint8_t flags) {
+    (void)ctx;
+    (void)frame_data;
+    (void)frame_len;
+    (void)frame_id;
+    (void)pts_us;
+    (void)codec;
+    (void)width;
+    (void)height;
+    (void)flags;
+}
+
+static void test_fec_rtt_aware_nack_parity_and_idr_cooldown(void) {
+    /* A. Congestion-safe parity density under high RTT vs low-RTT RF loss */
+    MdFecSender sender;
+    CHECK(md_fec_sender_init(&sender) == MD_OK, "md_fec_sender_init failed");
+
+    const size_t frame_len = 24u * MD_MAX_VIDEO_DATA_SHARD;
+    uint8_t *frame_buf = (uint8_t *)malloc(frame_len);
+    CHECK(frame_buf != NULL, "malloc frame_buf failed");
+    memset(frame_buf, 0xA5, frame_len);
+
+    /* At 200 ms RTT + 50 permille loss: P-frame stays conservative target_group=8 (parity=3, not 8) */
+    md_fec_sender_set_network(&sender, 50u, 200000u);
+    FecEmitCapture cap_cong_p;
+    memset(&cap_cong_p, 0, sizeof(cap_cong_p));
+    CHECK(md_fec_sender_send_frame(&sender, frame_buf, frame_len, 1u, 1000u,
+                                   MD_CODEC_HEVC, 1920u, 1080u, 0u,
+                                   capture_fec_emit, &cap_cong_p) == MD_OK,
+          "congestion P-frame send failed");
+    CHECK(cap_cong_p.data_shards == 24u && cap_cong_p.parity_shards == 3u && cap_cong_p.parity_emitted == 3u,
+          "expected conservative target_group=8 (3 parity shards) at 200 ms RTT + 50 permille loss");
+
+    /* Compatibility wrapper md_fec_sender_set_loss preserves existing current_rtt_us (200 ms) */
+    md_fec_sender_set_loss(&sender, 50u);
+    FecEmitCapture cap_compat;
+    memset(&cap_compat, 0, sizeof(cap_compat));
+    CHECK(md_fec_sender_send_frame(&sender, frame_buf, frame_len, 2u, 2000u,
+                                   MD_CODEC_HEVC, 1920u, 1080u, 0u,
+                                   capture_fec_emit, &cap_compat) == MD_OK,
+          "compat set_loss send failed");
+    CHECK(cap_compat.parity_shards == 3u, "md_fec_sender_set_loss must preserve existing RTT");
+
+    /* At 200 ms RTT + 50 permille loss: keyframe uses target_group=6 (parity=4) */
+    FecEmitCapture cap_cong_k;
+    memset(&cap_cong_k, 0, sizeof(cap_cong_k));
+    CHECK(md_fec_sender_send_frame(&sender, frame_buf, frame_len, 3u, 3000u,
+                                   MD_CODEC_HEVC, 1920u, 1080u, MD_VIDEO_FLAG_KEYFRAME,
+                                   capture_fec_emit, &cap_cong_k) == MD_OK,
+          "congestion keyframe send failed");
+    CHECK(cap_cong_k.parity_shards == 4u && cap_cong_k.parity_emitted == 4u,
+          "expected target_group=6 (4 parity shards) for keyframe at 200 ms RTT");
+
+    /* At 15 ms LAN RTT + 50 permille RF loss: P-frame preserves aggressive target_group=3 (parity=8) */
+    md_fec_sender_set_network(&sender, 50u, 15000u);
+    FecEmitCapture cap_lan_p;
+    memset(&cap_lan_p, 0, sizeof(cap_lan_p));
+    CHECK(md_fec_sender_send_frame(&sender, frame_buf, frame_len, 4u, 4000u,
+                                   MD_CODEC_HEVC, 1920u, 1080u, 0u,
+                                   capture_fec_emit, &cap_lan_p) == MD_OK,
+          "LAN RF loss P-frame send failed");
+    CHECK(cap_lan_p.parity_shards == 8u && cap_lan_p.parity_emitted == 8u,
+          "expected target_group=3 (8 parity shards) on low-RTT RF loss");
+
+    free(frame_buf);
+    md_fec_sender_destroy(&sender);
+
+    /* B. RTT-aware NACK spacing (at 100 ms RTT: suppressed at 40 ms, fires at 115 ms) */
+    MdVideoReassembler reasm;
+    CHECK(md_video_reasm_init(&reasm) == MD_OK, "md_video_reasm_init failed");
+    md_video_reasm_set_rtt_us(&reasm, 100000u);
+
+    NackCapture nc;
+    memset(&nc, 0, sizeof(nc));
+    uint8_t shard_bytes[64];
+    memset(shard_bytes, 0x55, sizeof(shard_bytes));
+
+    MdVideoShardHeader shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    shdr.frame_id = 10u;
+    shdr.pts_us = 1000000u;
+    shdr.width = 1280u;
+    shdr.height = 720u;
+    shdr.data_shards = 6u;
+    shdr.parity_shards = 0u;
+    shdr.payload_len = (uint16_t)sizeof(shard_bytes);
+    shdr.codec = (uint8_t)MD_CODEC_HEVC;
+
+    /* Push shard 0 then shard 3 at t=1,000,000 us -> immediate gap-triggered NACK #1 */
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, shard_bytes, 1000000u,
+                              noop_reasm_frame, NULL, capture_reasm_nack, &nc);
+    shdr.shard_idx = 3u;
+    md_video_reasm_push_shard(&reasm, &shdr, shard_bytes, 1000000u,
+                              noop_reasm_frame, NULL, capture_reasm_nack, &nc);
+    CHECK(nc.total_nacks == 1u && nc.idr_nacks == 0u, "expected initial gap NACK at t=0");
+
+    /* At +40 ms (t=1,040,000 us): both tick and another shard gap must suppress second NACK */
+    md_video_reasm_tick(&reasm, 1040000u, capture_reasm_nack, &nc);
+    shdr.shard_idx = 4u;
+    md_video_reasm_push_shard(&reasm, &shdr, shard_bytes, 1040000u,
+                              noop_reasm_frame, NULL, capture_reasm_nack, &nc);
+    CHECK(nc.total_nacks == 1u, "second NACK must be suppressed at 40 ms when RTT is 100 ms");
+
+    /* At +114 ms (just under 100 ms + 15 ms = 115 ms): still suppressed */
+    md_video_reasm_tick(&reasm, 1114000u, capture_reasm_nack, &nc);
+    CHECK(nc.total_nacks == 1u, "second NACK must stay suppressed at 114 ms");
+
+    /* At +115 ms (t=1,115,000 us): second NACK fires */
+    md_video_reasm_tick(&reasm, 1115000u, capture_reasm_nack, &nc);
+    CHECK(nc.total_nacks == 2u && nc.idr_nacks == 0u, "second NACK must fire at 115 ms when RTT is 100 ms");
+
+    /* C. RTT-scaled IDR cooldown (at 250 ms RTT: cooldown = 500 ms, suppressing at 350 ms and firing at 550 ms) */
+    md_video_reasm_reset(&reasm);
+    CHECK(reasm.rtt_us == 0u, "md_video_reasm_reset must clear rtt_us");
+    md_video_reasm_set_rtt_us(&reasm, 250000u);
+    memset(&nc, 0, sizeof(nc));
+
+    /* Frame 20 arrives at t=1,000,000 us, expires at t=1,240,000 us -> IDR #1 */
+    shdr.frame_id = 20u;
+    shdr.shard_idx = 0u;
+    shdr.data_shards = 4u;
+    md_video_reasm_push_shard(&reasm, &shdr, shard_bytes, 1000000u,
+                              noop_reasm_frame, NULL, capture_reasm_nack, &nc);
+    md_video_reasm_tick(&reasm, 1240000u, capture_reasm_nack, &nc);
+    CHECK(nc.idr_nacks == 1u, "expected first IDR on frame 20 deadline drop");
+
+    /* Frame 21 expires at t=1,590,000 us (+350 ms after IDR #1 < 500 ms scaled cooldown) -> IDR suppressed */
+    shdr.frame_id = 21u;
+    md_video_reasm_push_shard(&reasm, &shdr, shard_bytes, 1350000u,
+                              noop_reasm_frame, NULL, capture_reasm_nack, &nc);
+    md_video_reasm_tick(&reasm, 1590000u, capture_reasm_nack, &nc);
+    CHECK(nc.idr_nacks == 1u, "second IDR must be suppressed at 350 ms when RTT is 250 ms (500 ms cooldown)");
+
+    /* Frame 22 expires at t=1,790,000 us (+550 ms after IDR #1 >= 500 ms scaled cooldown) -> IDR #2 fires */
+    shdr.frame_id = 22u;
+    md_video_reasm_push_shard(&reasm, &shdr, shard_bytes, 1550000u,
+                              noop_reasm_frame, NULL, capture_reasm_nack, &nc);
+    md_video_reasm_tick(&reasm, 1790000u, capture_reasm_nack, &nc);
+    CHECK(nc.idr_nacks == 2u, "second IDR must fire after 500 ms RTT-scaled cooldown");
+
+    md_video_reasm_destroy(&reasm);
+}
+
+/* 7. Host UDP Socket SO_SNDBUF Bounded (<= 512 KB, Not 4 MB) And SO_RCVBUF Preserved */
+static void test_host_udp_sndbuf_bounded(void) {
+    int fd_before = count_open_fds();
+    char tmp_dir[] = "/tmp/fc-sndbuf-leak-XXXXXX";
+    CHECK(mkdtemp(tmp_dir) != NULL, "mkdtemp failed");
+
+    char store_path[640];
+    (void)snprintf(store_path, sizeof(store_path), "%s/screen_devices.dat", tmp_dir);
+
+    MdIdentity host_id;
+    CHECK(md_identity_generate(&host_id) == MD_OK, "md_identity_generate failed");
+    MdDeviceStore store;
+    md_device_store_init(&store, store_path);
+    md_device_store_set_token_fp(&store, "0123456789ab");
+
+    MdHostTransportConfig hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.listen_port = 0u;
+    hcfg.host_identity = &host_id;
+    hcfg.device_store = &store;
+    (void)snprintf(hcfg.host_name, sizeof(hcfg.host_name), "SndBufHost");
+
+    MdTransport *host_tr = NULL;
+    CHECK(md_transport_host_create(&hcfg, &host_tr) == MD_OK && host_tr != NULL, "host create failed");
+    CHECK(md_transport_host_start(host_tr) == MD_OK, "host start failed");
+    uint16_t bound_port = md_transport_get_bound_port(host_tr);
+    CHECK(bound_port > 0u, "bound port is 0");
+
+    int found_fd = -1;
+    int sndbuf = 0;
+    int rcvbuf = 0;
+    for (int fd = 3; fd < 1024; fd++) {
+        int stype = 0;
+        socklen_t tlen = (socklen_t)sizeof(stype);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &tlen) != 0 || stype != SOCK_DGRAM) {
+            continue;
+        }
+        struct sockaddr_storage ss;
+        socklen_t sslen = (socklen_t)sizeof(ss);
+        if (getsockname(fd, (struct sockaddr *)&ss, &sslen) != 0) {
+            continue;
+        }
+        uint16_t p = 0u;
+        if (ss.ss_family == AF_INET) {
+            p = ntohs(((struct sockaddr_in *)&ss)->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+            p = ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+        }
+        if (p == bound_port) {
+            found_fd = fd;
+            socklen_t slen = (socklen_t)sizeof(sndbuf);
+            socklen_t rlen = (socklen_t)sizeof(rcvbuf);
+            (void)getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &slen);
+            (void)getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &rlen);
+            break;
+        }
+    }
+
+    md_transport_stop(host_tr);
+    md_transport_destroy(host_tr);
+    md_identity_wipe(&host_id);
+    remove_tmp_tree(tmp_dir);
+
+    CHECK(found_fd >= 0, "could not locate bound host UDP socket FD");
+    printf("  [OK] Host UDP Socket Buffers: SO_SNDBUF=%d B, SO_RCVBUF=%d B\n", sndbuf, rcvbuf);
+    CHECK(sndbuf > 0 && sndbuf <= 524288, "host SO_SNDBUF must be bounded <= 512 KB (not 4 MB)");
+    CHECK(rcvbuf >= 1048576, "host SO_RCVBUF must remain >= 1 MB for RX burst absorption");
+    CHECK(count_open_fds() == fd_before, "FD leak after SO_SNDBUF check");
+}
+
 int main(void) {
     printf("=== Unified Leak And Ownership Test Suite ===\n");
     RUN_TEST(test_grok_auth_configured_matrix);
@@ -735,6 +996,8 @@ int main(void) {
     RUN_TEST(test_hub_control_panel_and_agents_leaks);
     RUN_TEST(test_screen_transport_connect_roam_disconnect_leaks);
     RUN_TEST(test_speech_dictate_stream_fd_and_cap_cleanup);
+    RUN_TEST(test_fec_rtt_aware_nack_parity_and_idr_cooldown);
+    RUN_TEST(test_host_udp_sndbuf_bounded);
     printf("Unified Leak Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

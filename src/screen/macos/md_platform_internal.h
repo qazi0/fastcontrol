@@ -109,6 +109,10 @@ MdStatus md_macos_validate_named_clipboard_roundtrip(void);
 bool md_capture_has_retained_resources(const MdCapturePipeline *pipe);
 void md_capture_simulate_stream_error(MdCapturePipeline *pipe);
 
+/* Latency-critical NSProcessInfo activity assertion (held strictly while streaming). */
+void *md_macos_begin_latency_critical_activity(void);
+void md_macos_end_latency_critical_activity(void *token);
+
 #ifdef __cplusplus
 }
 #endif

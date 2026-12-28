@@ -1474,3 +1474,29 @@ void md_capture_destroy(MdCapturePipeline *pipe) {
         delete pipe;
     }
 }
+
+void *md_macos_begin_latency_critical_activity(void) {
+    @autoreleasepool {
+        NSActivityOptions opts =
+            NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+        id<NSObject> activity =
+            [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                           reason:@"FastControl Live Screen Streaming"];
+        if (activity == nil) {
+            return NULL;
+        }
+        return (void *)CFBridgingRetain(activity);
+    }
+}
+
+void md_macos_end_latency_critical_activity(void *token) {
+    if (!token) {
+        return;
+    }
+    @autoreleasepool {
+        id<NSObject> activity = CFBridgingRelease(token);
+        if (activity != nil) {
+            [[NSProcessInfo processInfo] endActivity:activity];
+        }
+    }
+}

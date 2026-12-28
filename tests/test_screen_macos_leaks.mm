@@ -15,6 +15,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 #include "types.h"
+#include "md_platform_internal.h"
 #include "screen/md_crypto.h"
 #include "screen/md_host.h"
 #include "screen/md_pairing.h"
@@ -426,11 +427,39 @@ static void test_screen_host_viewer_teardown_10x(void) {
     remove_tmp_tree(tmp_home);
 }
 
+/* --- 4. Latency-Critical NSProcessInfo Activity Assertion 50x Zero-Leak Check --- */
+static void *latency_critical_c_pthread_worker(void *arg) {
+    std::atomic<bool> *ok_out = (std::atomic<bool> *)arg;
+    bool ok = true;
+
+    md_macos_end_latency_critical_activity(NULL);
+    for (int i = 0; i < 50; i++) {
+        void *tok = md_macos_begin_latency_critical_activity();
+        if (tok == NULL) {
+            ok = false;
+            break;
+        }
+        md_macos_end_latency_critical_activity(tok);
+    }
+
+    ok_out->store(ok, std::memory_order_release);
+    return NULL;
+}
+
+static void test_latency_critical_activity_50x_zero_leak(void) {
+    std::atomic<bool> ok{false};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, latency_critical_c_pthread_worker, &ok) == 0, "pthread_create failed");
+    (void)pthread_join(th, NULL);
+    CHECK(ok.load(std::memory_order_acquire), "latency-critical activity 50x cycle failed");
+}
+
 int main(void) {
     std::printf("=== macOS ScreenCaptureKit, VideoToolbox, And Autorelease Leak Suite ===\n");
     RUN_TEST(test_direct_cvpixelbuffer_vt_zero_retention);
     RUN_TEST(test_pure_c_pthread_capture_and_autorelease_churn);
     RUN_TEST(test_screen_host_viewer_teardown_10x);
+    RUN_TEST(test_latency_critical_activity_50x_zero_leak);
     std::printf("macOS Screen Leak Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

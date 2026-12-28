@@ -138,7 +138,11 @@ struct MdTransport {
     uint32_t fast_mouse_rx_seq;
     bool fast_mouse_rx_seen;
     uint64_t rtt_epoch_us;
+    /* Host video shard micro-pacing state (protected by tx_mu). */
     uint32_t shard_pace_counter;
+    uint32_t shard_pace_frame_id;
+    uint32_t shard_pace_accum_us;
+    bool shard_pace_has_frame;
 
     /* Client multi-path racing state (protected by mu). */
     MdResolvedPath paths[MD_MAX_PATHS];
@@ -287,9 +291,10 @@ static MdStatus md_open_udp_socket(uint16_t bind_port, int *out_fd, uint16_t *ou
         buf_sz = 1024 * 1024;
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     }
-    buf_sz = 4 * 1024 * 1024;
+    /* Bound SO_SNDBUF to 256 KB (128 KB fallback) so kernel TX queues never hoard stale video. */
+    buf_sz = 262144;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz)) != 0) {
-        buf_sz = 1024 * 1024;
+        buf_sz = 131072;
         (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     }
 
@@ -616,15 +621,44 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
         return st;
     }
     st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
-    /* Micro-burst pacing ONLY for truly large frames (>36 shards, e.g. 160 KB IDR keyframes):
-     * normal 10-35 KB P-frames send immediately with zero spin-wait CPU burn, while big keyframes
-     * still pace across ~0.9 ms so they never slam the Wi-Fi AP buffer. */
-    if (st == MD_OK && hdr->data_shards > 36u) {
+    /* Smooth ABR-scaled micro-pacing for medium and large frames (>= 10 shards) so P-frames
+     * and keyframes spread evenly across Wi-Fi queues without stalling the encoder thread. */
+    if (st == MD_OK && hdr->data_shards >= 10u) {
+        if (!tr->shard_pace_has_frame || tr->shard_pace_frame_id != hdr->frame_id) {
+            tr->shard_pace_has_frame = true;
+            tr->shard_pace_frame_id = hdr->frame_id;
+            tr->shard_pace_counter = 0u;
+            tr->shard_pace_accum_us = 0u;
+        }
         tr->shard_pace_counter += 1u;
-        if ((tr->shard_pace_counter % 12u) == 0u) {
-            uint64_t deadline = md_now_us() + 70u;
+        uint32_t cur_kbps = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
+        uint32_t burst_shards = 4u;
+        uint32_t pace_us = 110u;
+        if (cur_kbps == 0u || cur_kbps >= 16000u) {
+            burst_shards = 8u;
+            pace_us = 35u;
+        } else if (cur_kbps >= 6000u) {
+            burst_shards = 6u;
+            pace_us = 60u;
+        }
+        if ((tr->shard_pace_counter % burst_shards) == 0u &&
+            tr->shard_pace_accum_us < 3000u) {
+            uint32_t remain_us = 3000u - tr->shard_pace_accum_us;
+            uint32_t wait_us = (pace_us <= remain_us) ? pace_us : remain_us;
+            uint64_t start_us = md_now_us();
+            uint64_t deadline = start_us + (uint64_t)wait_us;
             while (md_now_us() < deadline) {
                 sched_yield();
+            }
+            uint64_t end_us = md_now_us();
+            uint64_t actual = (end_us >= start_us) ? (end_us - start_us) : (uint64_t)wait_us;
+            if (actual < (uint64_t)wait_us) {
+                actual = (uint64_t)wait_us;
+            }
+            if (actual >= (uint64_t)remain_us) {
+                tr->shard_pace_accum_us = 3000u;
+            } else {
+                tr->shard_pace_accum_us += (uint32_t)actual;
             }
         }
     }
@@ -1248,6 +1282,10 @@ static void md_host_handle_hs_init(MdTransport *tr,
 
     pthread_mutex_lock(&tr->tx_mu);
     md_fec_sender_reset(&tr->fec_sender);
+    tr->shard_pace_counter = 0u;
+    tr->shard_pace_frame_id = 0u;
+    tr->shard_pace_accum_us = 0u;
+    tr->shard_pace_has_frame = false;
     pthread_mutex_lock(&tr->sess_mu);
     replacing_active = tr->sess.valid;
     md_crypto_session_wipe(&tr->sess);
@@ -1587,6 +1625,7 @@ static void md_client_handle_hs_resp(MdTransport *tr,
             md_crypto_session_wipe(&new_sess);
 
             md_video_reasm_reset(&tr->reassembler);
+            md_video_reasm_set_rtt_us(&tr->reassembler, rtt_us);
             atomic_store_explicit(&tr->t_rtt_us, rtt_us, memory_order_relaxed);
             atomic_store_explicit(&tr->t_reconnect_last_us, reconnect_us, memory_order_relaxed);
             atomic_store_explicit(&tr->t_active_path, (uint32_t)won_kind, memory_order_relaxed);
@@ -1679,6 +1718,7 @@ static void md_client_handle_resume_ack(MdTransport *tr,
         tr->rtt_epoch_us = now_us;
         pthread_mutex_unlock(&tr->sess_mu);
 
+        md_video_reasm_set_rtt_us(&tr->reassembler, rtt_us);
         atomic_store_explicit(&tr->t_rtt_us, rtt_us, memory_order_relaxed);
         atomic_store_explicit(&tr->t_reconnect_last_us, reconnect_us, memory_order_relaxed);
         atomic_store_explicit(&tr->t_active_path, (uint32_t)won_kind, memory_order_relaxed);
@@ -1811,6 +1851,15 @@ static void md_handle_keepalive(MdTransport *tr,
                                   ? sample
                                   : ((prev * 3u + sample) / 4u);
             atomic_store_explicit(&tr->t_rtt_us, smoothed, memory_order_relaxed);
+            if (!tr->is_host) {
+                md_video_reasm_set_rtt_us(&tr->reassembler, smoothed);
+            } else {
+                pthread_mutex_lock(&tr->tx_mu);
+                md_fec_sender_set_network(&tr->fec_sender,
+                                          tr->fec_sender.current_loss_permille,
+                                          smoothed);
+                pthread_mutex_unlock(&tr->tx_mu);
+            }
             pthread_mutex_lock(&tr->mu);
             md_reliable_set_rtt_us(&tr->reliable, smoothed);
             pthread_mutex_unlock(&tr->mu);
@@ -2051,8 +2100,11 @@ static void md_handle_data_pkt(MdTransport *tr,
                     md_reliable_set_rtt_us(&tr->reliable, rtt_us);
                     pthread_mutex_unlock(&tr->mu);
                 }
+                uint32_t eff_rtt_us = (rtt_us > 0u)
+                                          ? rtt_us
+                                          : atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
                 pthread_mutex_lock(&tr->tx_mu);
-                md_fec_sender_set_loss(&tr->fec_sender, loss_pm);
+                md_fec_sender_set_network(&tr->fec_sender, loss_pm, eff_rtt_us);
                 pthread_mutex_unlock(&tr->tx_mu);
 
                 uint32_t new_kbps = 0u;
@@ -2437,7 +2489,7 @@ static void *md_io_thread_main(void *arg) {
                 if (inactive_trip) {
                     md_emit_state_cb(tr, MD_STATE_DISCONNECTED, disc_seq);
                 } else {
-                    if (now_us >= tr->last_keepalive_tx_us + 500000u) {
+                    if (now_us >= tr->last_keepalive_tx_us + 150000u) {
                         uint8_t ka[MD_KEEPALIVE_PT_LEN];
                         memset(ka, 0, sizeof(ka));
                         ka[0u] = 1u;
@@ -2446,7 +2498,7 @@ static void *md_io_thread_main(void *arg) {
                         (void)md_send_encrypted_pkt(tr, MD_PKT_KEEPALIVE, 0u, ka, sizeof(ka), NULL);
                         tr->last_keepalive_tx_us = now_us;
                     }
-                    if (now_us >= tr->last_telemetry_tx_us + 200000u) {
+                    if (now_us >= tr->last_telemetry_tx_us + 150000u) {
                         uint8_t tm[1u + MD_CLIENT_TELEMETRY_LEN];
                         tm[0u] = (uint8_t)MD_MSG_TELEMETRY;
                         md_put_u32_le(tm + 1u, tr->reassembler.loss_permille);
@@ -2800,6 +2852,10 @@ void md_transport_host_disconnect_peer(MdTransport *tr) {
     atomic_fetch_add_explicit(&tr->session_gen, 1u, memory_order_acq_rel);
     pthread_mutex_unlock(&tr->sess_mu);
     md_fec_sender_reset(&tr->fec_sender);
+    tr->shard_pace_counter = 0u;
+    tr->shard_pace_frame_id = 0u;
+    tr->shard_pace_accum_us = 0u;
+    tr->shard_pace_has_frame = false;
     pthread_mutex_unlock(&tr->tx_mu);
     md_reliable_reset(&tr->reliable);
     atomic_store_explicit(&tr->t_video_active, false, memory_order_relaxed);
@@ -2911,6 +2967,10 @@ MdStatus md_transport_host_revoke_device(MdTransport *tr, const uint8_t x25519_p
     pthread_mutex_unlock(&tr->sess_mu);
     if (disconnect_active) {
         md_fec_sender_reset(&tr->fec_sender);
+        tr->shard_pace_counter = 0u;
+        tr->shard_pace_frame_id = 0u;
+        tr->shard_pace_accum_us = 0u;
+        tr->shard_pace_has_frame = false;
     }
     pthread_mutex_unlock(&tr->tx_mu);
 

@@ -84,6 +84,7 @@ MdStatus md_fec_sender_init(MdFecSender *sender) {
     sender->ring_cap = MD_FEC_TX_RING_SHARDS;
     sender->ring_head = 0u;
     sender->current_loss_permille = 0u;
+    sender->current_rtt_us = 0u;
     return MD_OK;
 }
 
@@ -96,6 +97,7 @@ void md_fec_sender_reset(MdFecSender *sender) {
     }
     sender->ring_head = 0u;
     sender->current_loss_permille = 0u;
+    sender->current_rtt_us = 0u;
 }
 
 void md_fec_sender_destroy(MdFecSender *sender) {
@@ -106,11 +108,19 @@ void md_fec_sender_destroy(MdFecSender *sender) {
     memset(sender, 0, sizeof(*sender));
 }
 
-void md_fec_sender_set_loss(MdFecSender *sender, uint32_t loss_permille) {
+void md_fec_sender_set_network(MdFecSender *sender, uint32_t loss_permille, uint32_t rtt_us) {
     if (!sender) {
         return;
     }
     sender->current_loss_permille = loss_permille;
+    sender->current_rtt_us = rtt_us;
+}
+
+void md_fec_sender_set_loss(MdFecSender *sender, uint32_t loss_permille) {
+    if (!sender) {
+        return;
+    }
+    md_fec_sender_set_network(sender, loss_permille, sender->current_rtt_us);
 }
 
 static void md_fec_ring_store(MdFecSender *sender,
@@ -149,14 +159,29 @@ MdStatus md_fec_sender_send_frame(MdFecSender *sender,
     }
     uint16_t data_shards = (uint16_t)d_count;
 
-    /* Choose interleaved parity density: stronger on keyframes or lossy Wi-Fi links. */
+    /* Choose congestion-safe interleaved parity density: keep parity conservative during
+     * Wi-Fi queue bloat (>= 140 ms RTT) so FEC never inflates congestion, while preserving
+     * strong 0-RTT XOR protection for keyframes and RF loss on low-RTT links (< 120 ms). */
+    bool is_keyframe = (flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
     uint16_t target_group = 8u;
-    if ((flags & MD_VIDEO_FLAG_KEYFRAME) != 0u || sender->current_loss_permille >= 40u) {
-        target_group = 3u;
-    } else if (sender->current_loss_permille >= 15u) {
-        target_group = 4u;
-    } else if (sender->current_loss_permille >= 5u) {
-        target_group = 6u;
+    if (sender->current_rtt_us >= 140000u) {
+        target_group = is_keyframe ? 6u : 8u;
+    } else if (sender->current_rtt_us >= 120000u) {
+        if (is_keyframe) {
+            target_group = 4u;
+        } else if (sender->current_loss_permille >= 15u) {
+            target_group = 6u;
+        } else {
+            target_group = 8u;
+        }
+    } else {
+        if (is_keyframe || sender->current_loss_permille >= 40u) {
+            target_group = 3u;
+        } else if (sender->current_loss_permille >= 15u) {
+            target_group = 4u;
+        } else if (sender->current_loss_permille >= 5u) {
+            target_group = 6u;
+        }
     }
 
     uint32_t p_calc = ((uint32_t)data_shards + (uint32_t)target_group - 1u) / (uint32_t)target_group;
@@ -338,6 +363,48 @@ void md_video_reasm_reset(MdVideoReassembler *r) {
     r->last_loss_sample_us = 0u;
     r->loss_permille = 0u;
     r->consecutive_drops = 0u;
+    r->rtt_us = 0u;
+}
+
+void md_video_reasm_set_rtt_us(MdVideoReassembler *r, uint32_t rtt_us) {
+    if (!r) {
+        return;
+    }
+    r->rtt_us = rtt_us;
+}
+
+static inline uint64_t md_reasm_nack_interval_us(const MdVideoReassembler *r) {
+    uint64_t interval = (uint64_t)r->rtt_us + 15000u;
+    if (interval < 30000u) {
+        interval = 30000u;
+    }
+    if (interval > 150000u) {
+        interval = 150000u;
+    }
+    return interval;
+}
+
+static inline uint64_t md_reasm_initial_tick_wait_us(const MdVideoReassembler *r) {
+    if (r->rtt_us > 25000u) {
+        uint64_t half = (uint64_t)(r->rtt_us / 2u);
+        return (half < 60000u) ? half : 60000u;
+    }
+    return 12000u;
+}
+
+static inline uint8_t md_reasm_max_nack_rounds(const MdVideoReassembler *r) {
+    return (r->rtt_us >= 120000u) ? 3u : 6u;
+}
+
+static inline uint64_t md_reasm_idr_cooldown_us(const MdVideoReassembler *r) {
+    uint64_t cooldown = (uint64_t)r->rtt_us * 2u;
+    if (cooldown < MD_FEC_IDR_COOLDOWN_US) {
+        cooldown = MD_FEC_IDR_COOLDOWN_US;
+    }
+    if (cooldown > 1200000u) {
+        cooldown = 1200000u;
+    }
+    return cooldown;
 }
 
 void md_video_reasm_destroy(MdVideoReassembler *r) {
@@ -413,7 +480,8 @@ static void md_reasm_discard_slot(MdVideoReassembler *r,
     md_reasm_update_loss(r, now_us);
 
     if (allow_idr && on_nack && (was_key || r->consecutive_drops >= 1u)) {
-        if (r->last_idr_nack_us == 0u || now_us >= r->last_idr_nack_us + MD_FEC_IDR_COOLDOWN_US) {
+        uint64_t idr_cooldown_us = md_reasm_idr_cooldown_us(r);
+        if (r->last_idr_nack_us == 0u || now_us >= r->last_idr_nack_us + idr_cooldown_us) {
             MdVideoNack idr;
             idr.frame_id = dropped_id;
             idr.base_shard = 0u;
@@ -779,9 +847,12 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
     }
 
     /* Fast gap-triggered selective NACK whenever a strided group already has >= 2 missing shards
-     * (unrecoverable by 1-parity XOR FEC -> NACK immediately without waiting for end-of-frame). */
-    if (on_nack && slot->nack_rounds < 6u &&
-        (slot->last_nack_us == 0u || now_us >= slot->last_nack_us + 25000u)) {
+     * (unrecoverable by 1-parity XOR FEC -> NACK immediately without waiting for end-of-frame),
+     * paced by RTT so retries never outrun in-flight retransmissions. */
+    uint8_t max_rounds = md_reasm_max_nack_rounds(r);
+    uint64_t nack_interval_us = md_reasm_nack_interval_us(r);
+    if (on_nack && slot->nack_rounds < max_rounds &&
+        (slot->last_nack_us == 0u || now_us >= slot->last_nack_us + nack_interval_us)) {
         if (slot->parity_shards > 0u) {
             uint16_t g = is_parity ? hdr->fec_group_id
                                    : md_shard_to_group(hdr->shard_idx, slot->parity_shards);
@@ -821,6 +892,9 @@ void md_video_reasm_tick(MdVideoReassembler *r,
     if (!r) {
         return;
     }
+    uint64_t init_wait_us = md_reasm_initial_tick_wait_us(r);
+    uint64_t nack_interval_us = md_reasm_nack_interval_us(r);
+    uint8_t max_rounds = md_reasm_max_nack_rounds(r);
     for (size_t i = 0u; i < MD_FEC_RX_SLOTS; ++i) {
         MdRxFrameSlot *slot = &r->slots[i];
         if (!slot->active || slot->completed) {
@@ -829,8 +903,8 @@ void md_video_reasm_tick(MdVideoReassembler *r,
         uint64_t age_us = (now_us >= slot->first_rx_us) ? (now_us - slot->first_rx_us) : 0u;
         if (age_us >= MD_FEC_FRAME_DEADLINE_US) {
             md_reasm_discard_slot(r, slot, now_us, true, on_nack, nack_ctx);
-        } else if (age_us >= 12000u && slot->nack_rounds < 6u &&
-                   (slot->last_nack_us == 0u || now_us >= slot->last_nack_us + 30000u)) {
+        } else if (age_us >= init_wait_us && slot->nack_rounds < max_rounds &&
+                   (slot->last_nack_us == 0u || now_us >= slot->last_nack_us + nack_interval_us)) {
             (void)md_reasm_emit_nack_for_slot(slot, now_us, false, on_nack, nack_ctx);
         }
     }

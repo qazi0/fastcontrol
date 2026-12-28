@@ -6,6 +6,7 @@ set(_FC_TEST_LIBS relay_lib)
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_unified_leaks.c")
     add_executable(test_unified_leaks tests/test_unified_leaks.c)
+    target_include_directories(test_unified_leaks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/core")
     target_compile_options(test_unified_leaks PRIVATE ${STRICT_WARNINGS} ${SANITIZER_FLAGS})
     target_link_libraries(test_unified_leaks PRIVATE ${_FC_TEST_LIBS})
     if(SANITIZER_FLAGS)
@@ -41,6 +42,7 @@ if(APPLE AND (NOT DEFINED ENABLE_SCREEN_HOST OR ENABLE_SCREEN_HOST))
     get_property(_FC_ENABLED_LANGS GLOBAL PROPERTY ENABLED_LANGUAGES)
     if("OBJCXX" IN_LIST _FC_ENABLED_LANGS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_screen_macos_leaks.mm")
         add_executable(test_screen_macos_leaks tests/test_screen_macos_leaks.mm)
+        target_include_directories(test_screen_macos_leaks PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/macos")
         set_target_properties(test_screen_macos_leaks PROPERTIES
             CXX_STANDARD 17
             CXX_STANDARD_REQUIRED ON

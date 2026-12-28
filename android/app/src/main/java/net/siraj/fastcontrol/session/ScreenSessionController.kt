@@ -1271,6 +1271,7 @@ class ScreenSessionController(
         val scope = sessionScope ?: return
         telemetryJob?.cancel()
         telemetryJob = scope.launch {
+            var lastStatsLogMs = 0L
             while (isActive && attemptTracker.isCurrent(attemptId)) {
                 delay(TELEMETRY_POLL_MS)
                 val h = nativeHandle
@@ -1301,6 +1302,22 @@ class ScreenSessionController(
                         videoWidth = if (t.videoWidth > 0) t.videoWidth else cur.videoWidth,
                         videoHeight = if (t.videoHeight > 0) t.videoHeight else cur.videoHeight,
                     )
+                }
+                val curState = _state.value
+                if (curState.phase == ScreenPhase.LIVE) {
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    if (nowMs - lastStatsLogMs >= TELEMETRY_LOG_INTERVAL_MS) {
+                        lastStatsLogMs = nowMs
+                        val lossPct = String.format(java.util.Locale.US, "%.1f", t.packetLossPermille / 10f)
+                        val resW = if (t.videoWidth > 0) t.videoWidth else curState.videoWidth
+                        val resH = if (t.videoHeight > 0) t.videoHeight else curState.videoHeight
+                        Log.i(
+                            TAG,
+                            "stream stats fps=$fps rtt=${rttMs}ms enc=${encMs}ms dec=${decMs}ms " +
+                                "kbps=${t.bitrateKbps.coerceAtLeast(0)} loss=${lossPct}% " +
+                                "res=${resW}x${resH} path=$pathLabel",
+                        )
+                    }
                 }
                 emitScreenStateToWeb(force = false)
             }
@@ -2005,18 +2022,22 @@ class ScreenSessionController(
         }
     }
 
-    private fun streamProfileFor(preset: Int, @Suppress("UNUSED_PARAMETER") targetFps: Int): Triple<Int, Int, Int> = when (preset) {
-        // Exact 16-aligned LightDesk profiles proven for sustained 60-120 FPS on Apple Silicon + Snapdragon.
-        MdConstants.QUALITY_CRISP_TEXT -> Triple(2048, 1328, 25_000)
-        MdConstants.QUALITY_LOW_BANDWIDTH -> Triple(1280, 800, 6_000)
-        else -> Triple(1664, 1072, 14_000)
-    }
-
     companion object {
         private const val TAG = "FastControlScreen"
         private const val TELEMETRY_POLL_MS = 500L
+        private const val TELEMETRY_LOG_INTERVAL_MS = 5_000L
         private const val POSTER_COPY_TIMEOUT_MS = 50L
         private const val POSTER_CLEAR_DELAY_MS = 380L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        internal fun streamProfileFor(
+            preset: Int,
+            @Suppress("UNUSED_PARAMETER") targetFps: Int = 60,
+        ): Triple<Int, Int, Int> = when (preset) {
+            // Exact 16-aligned LightDesk profiles proven for sustained 60 to 120 FPS on Apple Silicon + Snapdragon.
+            MdConstants.QUALITY_CRISP_TEXT -> Triple(2048, 1328, 25_000)
+            MdConstants.QUALITY_LOW_BANDWIDTH -> Triple(1280, 800, 6_000)
+            else -> Triple(1664, 1072, 14_000)
+        }
     }
 }

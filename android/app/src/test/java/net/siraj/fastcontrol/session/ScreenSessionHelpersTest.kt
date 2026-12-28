@@ -98,4 +98,22 @@ class ScreenSessionHelpersTest {
         assertEquals("m5-macbook-pro.local", endpoints[2].host)
         assertEquals(MdConstants.PATH_LAN, endpoints[2].pathKind)
     }
+
+    @Test
+    fun streamProfilesMatchLightDesk16AlignedParity() {
+        val crisp = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_CRISP_TEXT, 120)
+        assertEquals(Triple(2048, 1328, 25_000), crisp)
+        assertEquals(0, crisp.first % 16)
+        assertEquals(0, crisp.second % 16)
+
+        val balanced = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_BALANCED, 60)
+        assertEquals(Triple(1664, 1072, 14_000), balanced)
+        assertEquals(0, balanced.first % 16)
+        assertEquals(0, balanced.second % 16)
+
+        val lowBw = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_LOW_BANDWIDTH, 30)
+        assertEquals(Triple(1280, 800, 6_000), lowBw)
+        assertEquals(0, lowBw.first % 16)
+        assertEquals(0, lowBw.second % 16)
+    }
 }

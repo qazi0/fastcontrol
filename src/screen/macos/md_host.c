@@ -37,6 +37,7 @@ struct ScreenHost {
 
     /* Lazy-allocated ONLY while a screen viewer is actively connected; destroyed immediately on disconnect. */
     MdCapturePipeline *capture;
+    void *latency_activity;
 
     pthread_mutex_t lock;
     MdStreamConfig stream_cfg;
@@ -676,6 +677,39 @@ static int host_open_freefall_event_sock(const char *data_dir, char *out_path, s
     return fd;
 }
 
+static void host_set_latency_activity(ScreenHost *sh, bool active) {
+    if (!sh) {
+        return;
+    }
+    if (active) {
+        pthread_mutex_lock(&sh->lock);
+        bool already = (sh->latency_activity != NULL);
+        pthread_mutex_unlock(&sh->lock);
+        if (!already) {
+            void *tok = md_macos_begin_latency_critical_activity();
+            if (tok != NULL) {
+                pthread_mutex_lock(&sh->lock);
+                if (sh->latency_activity == NULL) {
+                    sh->latency_activity = tok;
+                    tok = NULL;
+                }
+                pthread_mutex_unlock(&sh->lock);
+                if (tok != NULL) {
+                    md_macos_end_latency_critical_activity(tok);
+                }
+            }
+        }
+    } else {
+        pthread_mutex_lock(&sh->lock);
+        void *tok = sh->latency_activity;
+        sh->latency_activity = NULL;
+        pthread_mutex_unlock(&sh->lock);
+        if (tok != NULL) {
+            md_macos_end_latency_critical_activity(tok);
+        }
+    }
+}
+
 static void host_destroy_capture_locked_release(ScreenHost *sh) {
     pthread_mutex_lock(&sh->lock);
     MdCapturePipeline *cap = sh->capture;
@@ -740,6 +774,9 @@ static void *host_bg_thread_main(void *arg) {
                         has_cap = true;
                     }
                 }
+                if (has_cap) {
+                    host_set_latency_activity(sh, true);
+                }
                 MdStatus start_st = has_cap ? md_capture_start(cap) : MD_ERR_IO;
                 if (start_st == MD_OK) {
                     uint32_t cur_wid = 0u;
@@ -754,6 +791,7 @@ static void *host_bg_thread_main(void *arg) {
                     next_retry_us = 0u;
                     is_running = true;
                 } else {
+                    host_set_latency_activity(sh, false);
                     next_retry_us = now_us + retry_backoff_us;
                     if (retry_backoff_us < 2000000u) {
                         retry_backoff_us *= 2u;
@@ -817,8 +855,10 @@ static void *host_bg_thread_main(void *arg) {
                 (void)md_capture_force_keyframe(cap);
             }
         } else if (!want_cap && has_cap) {
-            /* Always destroy capture when viewer leaves (even if didStopWithError set is_running=false). */
+            /* Always destroy capture and release QoS assertion when viewer leaves
+             * (even if didStopWithError set is_running=false). */
             host_destroy_capture_locked_release(sh);
+            host_set_latency_activity(sh, false);
             cap = NULL;
             has_cap = false;
             is_running = false;
@@ -831,6 +871,7 @@ static void *host_bg_thread_main(void *arg) {
             next_retry_us = 0u;
             clip_seeded = false;
         } else if (!want_cap) {
+            host_set_latency_activity(sh, false);
             retry_backoff_us = 250000u;
             next_retry_us = 0u;
             clip_seeded = false;
@@ -954,6 +995,7 @@ static void *host_bg_thread_main(void *arg) {
     }
 
     host_destroy_capture_locked_release(sh);
+    host_set_latency_activity(sh, false);
     if (sh->transport != NULL) {
         md_transport_host_set_video_active(sh->transport, false);
     }
@@ -1100,6 +1142,7 @@ void screen_host_stop(ScreenHost *sh) {
         sh->bg_thread_started = false;
     }
     host_destroy_capture_locked_release(sh);
+    host_set_latency_activity(sh, false);
 
     if (sh->transport != NULL) {
         md_transport_host_set_video_active(sh->transport, false);
@@ -1120,6 +1163,7 @@ void screen_host_destroy(ScreenHost *sh) {
     }
     screen_host_stop(sh);
     host_destroy_capture_locked_release(sh);
+    host_set_latency_activity(sh, false);
     if (sh->transport != NULL) {
         md_transport_destroy(sh->transport);
         sh->transport = NULL;
