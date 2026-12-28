@@ -145,10 +145,11 @@ make
 Mac commands:
 
 ```sh
-make install          # Start the relay at login
+make install          # Start the C17 relay at login
 make android          # Debug APK
 make android-release  # Signed APK
 make package          # Mac archive and checksums
+make legacy-go        # Build legacy Go fallback binary in legacy-go/
 ```
 
 Android builds use Java 17 and Android SDK 36. The Makefile builds Gradle offline; populate the dependency cache with a normal Gradle build on a new machine. Linux packaging uses `scripts/package-linux.sh`, GCC and CMake. Windows packaging uses `scripts/build-windows.ps1`, CMake and Visual Studio with Clang and the C++ tools for the target architecture.

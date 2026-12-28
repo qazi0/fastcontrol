@@ -1,7 +1,7 @@
 BUILD_DIR ?= build
 JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
-.PHONY: all run test clean install uninstall android android-install android-release package
+.PHONY: all run test clean install uninstall android android-install android-release package legacy-go legacy-go-test
 
 all: fastcontrol
 
@@ -21,7 +21,17 @@ test:
 	node --test tests/*.test.cjs
 
 clean:
-	rm -rf $(BUILD_DIR) fastcontrol
+	rm -rf $(BUILD_DIR) fastcontrol legacy-go/web legacy-go/fastcontrol legacy-go/fastcontrol.exe
+
+legacy-go:
+	mkdir -p legacy-go/web
+	rsync -a --delete web/ legacy-go/web/
+	cd legacy-go && go build -trimpath -ldflags '-s -w' -o fastcontrol .
+
+legacy-go-test:
+	mkdir -p legacy-go/web
+	rsync -a --delete web/ legacy-go/web/
+	cd legacy-go && go vet ./... && go test ./...
 
 # Installs a per-user LaunchAgent so the relay starts at login and restarts on crash.
 install: fastcontrol
