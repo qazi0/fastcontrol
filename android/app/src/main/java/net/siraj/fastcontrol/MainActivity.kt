@@ -965,7 +965,12 @@ class MainActivity : ComponentActivity() {
                 }
                 v.setPadding(lastInsetLeft, lastInsetTop, lastInsetRight, lastInsetBottom)
             }
-            insets
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowInsets.CONSUMED
+            else insets
+        }
+        webView.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowInsets.CONSUMED
+            else insets.consumeSystemWindowInsets()
         }
         rootContainer.requestApplyInsets()
     }
