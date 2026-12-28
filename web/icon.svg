@@ -1,5 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="96" fill="#0a0a0a"/>
-  <path d="M150 190 L236 256 L150 322" fill="none" stroke="#ededed" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M266 330 H362" stroke="#e9b04f" stroke-width="40" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="bg" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#17191E"/>
+      <stop offset="100%" stop-color="#08090B"/>
+    </linearGradient>
+    <linearGradient id="beam" x1="164" y1="422" x2="452" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C97B14"/>
+      <stop offset="55%" stop-color="#F3B74E"/>
+      <stop offset="100%" stop-color="#FFF2CC"/>
+    </linearGradient>
+    <mask id="cut">
+      <rect width="512" height="512" fill="#fff"/>
+      <path d="M158 428 L458 78" stroke="#000" stroke-width="62" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)"/>
+  <g mask="url(#cut)">
+    <rect x="84" y="122" width="344" height="268" rx="38" fill="none" stroke="#EDEDED" stroke-width="24"/>
+  </g>
+  <path d="M134 198 L192 242 L134 286" fill="none" stroke="#F8F9FA" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M162 426 C202 372, 274 278, 454 84 C344 234, 280 318, 222 388 C202 410, 182 420, 162 426 Z" fill="url(#beam)"/>
 </svg>

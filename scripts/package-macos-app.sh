@@ -68,6 +68,10 @@ if [[ -f "${REPO_ROOT}/src/speech/parakeet_ane.swift" ]]; then
     chmod 755 "${APP_PATH}/Contents/MacOS/parakeet-ane"
 fi
 
+if [[ -f "${REPO_ROOT}/assets/FastControl.icns" ]]; then
+    cp -p "${REPO_ROOT}/assets/FastControl.icns" "${APP_PATH}/Contents/Resources/FastControl.icns"
+fi
+
 if [[ -f "${REPO_ROOT}/scripts/freefall_bridge.py" ]]; then
     cp -p "${REPO_ROOT}/scripts/freefall_bridge.py" "${APP_PATH}/Contents/Resources/freefall_bridge.py"
     chmod 755 "${APP_PATH}/Contents/Resources/freefall_bridge.py"
@@ -88,6 +92,8 @@ cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
     <string>FastControl</string>
     <key>CFBundleExecutable</key>
     <string>fastcontrol</string>
+    <key>CFBundleIconFile</key>
+    <string>FastControl</string>
     <key>CFBundleIdentifier</key>
     <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -135,9 +141,15 @@ if otool -L "${APP_PATH}/Contents/MacOS/fastcontrol" | tail -n +2 | awk '{print 
     exit 1
 fi
 
-SIGN_ID="${CODESIGN_IDENTITY:--}"
+SIGN_ID="${CODESIGN_IDENTITY:-}"
+if [[ -z "${SIGN_ID}" ]]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:|Developer ID Application:/ {print $2; exit}')"
+fi
+if [[ -z "${SIGN_ID}" ]]; then
+    SIGN_ID="-"
+fi
 codesign --force --deep --sign "${SIGN_ID}" "${APP_PATH}"
-codesign --verify --strict --verbose=1 "${APP_PATH}"
+codesign --verify --deep --strict --verbose=1 "${APP_PATH}"
 
 if [[ -d "${DESTINATION}" ]]; then
     BACKUP="${STAGE}/old.app"
