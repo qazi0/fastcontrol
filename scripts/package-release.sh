@@ -24,7 +24,10 @@ fi
 cp contrib/com.fastcontrol.plist "$folder/"
 cp contrib/fastcontrol-repair.command "$folder/"
 cp -R licenses "$folder/"
-tar -czf dist/fastcontrol_darwin_arm64.tar.gz -C "$folder" fastcontrol com.fastcontrol.plist fastcontrol-repair.command licenses speech
+tar_entries=(fastcontrol com.fastcontrol.plist fastcontrol-repair.command licenses speech)
+[[ -x "$folder/parakeet-ane" ]] && tar_entries+=(parakeet-ane)
+[[ -f "$folder/freefall_bridge.py" ]] && tar_entries+=(freefall_bridge.py)
+tar -czf dist/fastcontrol_darwin_arm64.tar.gz -C "$folder" "${tar_entries[@]}"
 if [[ -f android/app/build/outputs/apk/release/app-release.apk ]]; then
   apk_version="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' android/app/build.gradle.kts)"
   [[ -n "$apk_version" ]]
@@ -32,5 +35,9 @@ if [[ -f android/app/build/outputs/apk/release/app-release.apk ]]; then
   cp android/app/build/outputs/apk/release/app-release.apk "dist/$apk_name"
 fi
 cd dist
-shasum -a 256 fastcontrol_darwin_arm64.tar.gz > SHA256SUMS
-[[ -z "${apk_name:-}" ]] || shasum -a 256 "$apk_name" >> SHA256SUMS
+shasum -a 256 fastcontrol_darwin_arm64.tar.gz > SHA256SUMS_darwin_arm64
+cp SHA256SUMS_darwin_arm64 SHA256SUMS
+if [[ -n "${apk_name:-}" ]]; then
+  shasum -a 256 "$apk_name" > SHA256SUMS_android
+  cat SHA256SUMS_android >> SHA256SUMS
+fi

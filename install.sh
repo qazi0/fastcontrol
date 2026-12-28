@@ -49,6 +49,14 @@ if [[ "$platform" == Darwin ]]; then mkdir -p "$HOME/Library/LaunchAgents"; fi
 chmod 700 "$dir"
 install -m 755 fastcontrol "$dir/fastcontrol.next"
 mv "$dir/fastcontrol.next" "$dir/fastcontrol"
+if [[ -x parakeet-ane ]]; then
+  install -m 755 parakeet-ane "$dir/parakeet-ane.next"
+  mv "$dir/parakeet-ane.next" "$dir/parakeet-ane"
+fi
+if [[ -f freefall_bridge.py ]]; then
+  install -m 755 freefall_bridge.py "$dir/freefall_bridge.py.next"
+  mv "$dir/freefall_bridge.py.next" "$dir/freefall_bridge.py"
+fi
 mkdir -p "$dir/speech" "$dir/models"
 install -m 755 speech/whisper-cli "$dir/speech/whisper-cli.next"
 "$dir/speech/whisper-cli.next" --version >/dev/null
