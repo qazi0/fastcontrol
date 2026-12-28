@@ -127,6 +127,7 @@ class ScreenSessionController(
     @Volatile private var telemetryJob: Job? = null
     @Volatile private var reconnectJob: Job? = null
     @Volatile private var dialInProgress: Boolean = false
+    @Volatile private var suspendedForBackground: Boolean = false
     @Volatile private var cursorPredX: Float = -1f
     @Volatile private var cursorPredY: Float = -1f
     @Volatile private var cursorDispW: Float = 0f
@@ -460,6 +461,9 @@ class ScreenSessionController(
 
     fun isScreenVisible(): Boolean = _state.value.visible
 
+    fun activeScreenServerIdForRestore(): String? =
+        if (_state.value.visible) (lastOpenParams?.serverId ?: activeServer?.id) else null
+
     fun openScreen(
         serverId: String?,
         origin: ScreenOrigin = ScreenOrigin(),
@@ -467,7 +471,9 @@ class ScreenSessionController(
         qualityPreset: Int? = null,
         targetFps: Int? = null,
         codec: String? = null,
+        preservePoster: Boolean = false,
     ) {
+        suspendedForBackground = false
         val server = resolveServer(serverId)
         if (server == null) {
             _state.update {
@@ -500,8 +506,17 @@ class ScreenSessionController(
         )
         lastOpenParams = params
 
+        val retainedPoster = if (preservePoster) {
+            _state.value.posterBitmap?.takeIf { !it.isRecycled }
+        } else {
+            null
+        }
         // Cleanly release any prior active session before creating the fresh on-demand pipeline.
-        teardownActiveTransport(capturePoster = false, notifyHostStop = false)
+        teardownActiveTransport(
+            capturePoster = false,
+            notifyHostStop = false,
+            keepVisible = preservePoster && _state.value.visible,
+        )
         mainHandler.removeCallbacks(clearPosterRunnable)
         if (normalizedBase != null) {
             activeBaseUrl = normalizedBase
@@ -575,9 +590,9 @@ class ScreenSessionController(
                 serverId = server.id,
                 hostName = server.name,
                 origin = origin,
-                phase = ScreenPhase.OPENING,
+                phase = if (preservePoster) ScreenPhase.RECONNECTING else ScreenPhase.OPENING,
                 firstFrameRendered = false,
-                posterBitmap = null,
+                posterBitmap = retainedPoster,
                 fps = 0,
                 latencyMs = 0,
                 pathKind = "",
@@ -606,22 +621,47 @@ class ScreenSessionController(
     }
 
     fun closeScreen(capturePoster: Boolean = true) {
+        suspendedForBackground = false
         if (!_state.value.visible && nativeHandle == 0L && decoder == null) {
             return
         }
-        teardownActiveTransport(capturePoster = capturePoster, notifyHostStop = true)
+        teardownActiveTransport(capturePoster = capturePoster, notifyHostStop = true, keepVisible = false)
     }
 
     fun onHostStopped() {
         voiceCallManager.onHostPaused()
         dictationController.onHostPaused()
-        if (_state.value.visible || nativeHandle != 0L || decoder != null) {
-            teardownActiveTransport(capturePoster = false, notifyHostStop = true)
+        val stayInScreen = _state.value.visible && lastOpenParams != null
+        if (stayInScreen) {
+            // Keep the Live Screen overlay mounted so returning from Recents or another app
+            // stays right on the Mac screen and immediately reconnects, while cleanly stopping
+            // Mac capture and Android MediaCodec for 0% background CPU/battery use.
+            suspendedForBackground = true
+            teardownActiveTransport(capturePoster = true, notifyHostStop = true, keepVisible = true)
+        } else if (_state.value.visible || nativeHandle != 0L || decoder != null) {
+            suspendedForBackground = false
+            teardownActiveTransport(capturePoster = false, notifyHostStop = true, keepVisible = false)
         }
     }
 
     fun onHostResumed() {
         voiceCallManager.onHostResumed()
+        if (suspendedForBackground && _state.value.visible) {
+            val params = lastOpenParams
+            suspendedForBackground = false
+            if (params != null) {
+                Log.i(TAG, "Resuming Live Screen after background for server=${params.serverId}")
+                openScreen(
+                    serverId = params.serverId,
+                    origin = params.origin,
+                    preferredBaseUrl = params.preferredBaseUrl,
+                    qualityPreset = params.qualityPreset,
+                    targetFps = params.targetFps,
+                    codec = params.codec,
+                    preservePoster = true,
+                )
+            }
+        }
     }
 
     fun onFastNetworkChange(event: NetworkEvent) {
@@ -1459,7 +1499,11 @@ class ScreenSessionController(
         emitScreenStateToWeb(force = true)
     }
 
-    private fun teardownActiveTransport(capturePoster: Boolean, notifyHostStop: Boolean) {
+    private fun teardownActiveTransport(
+        capturePoster: Boolean,
+        notifyHostStop: Boolean,
+        keepVisible: Boolean = false,
+    ) {
         attemptTracker.invalidate()
         touchEngine.cancelTimers()
 
@@ -1527,10 +1571,10 @@ class ScreenSessionController(
         _viewportTransform.value = ViewportTransform()
         _state.update {
             it.copy(
-                visible = false,
-                phase = ScreenPhase.IDLE,
+                visible = keepVisible,
+                phase = if (keepVisible) ScreenPhase.RECONNECTING else ScreenPhase.IDLE,
                 firstFrameRendered = false,
-                posterBitmap = poster,
+                posterBitmap = poster ?: if (keepVisible) it.posterBitmap?.takeIf { b -> !b.isRecycled } else null,
                 fps = 0,
                 latencyMs = 0,
                 isZoomed = false,
@@ -1540,7 +1584,7 @@ class ScreenSessionController(
         }
         emitScreenStateToWeb(force = true)
 
-        if (poster != null) {
+        if (poster != null && !keepVisible) {
             mainHandler.removeCallbacks(clearPosterRunnable)
             mainHandler.postDelayed(clearPosterRunnable, POSTER_CLEAR_DELAY_MS)
         }

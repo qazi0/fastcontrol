@@ -499,6 +499,10 @@ class MainActivity : ComponentActivity() {
         } else {
             pendingLaunch = savedInstanceState.getString("pendingLaunch", "")
             if (webView.restoreState(savedInstanceState) == null) webView.loadUrl(START_URL)
+            val resumeScreenSid = savedInstanceState.getString("screenResumeServerId", "").trim()
+            if (resumeScreenSid.isNotEmpty()) {
+                screenController.openScreen(serverId = resumeScreenSid)
+            }
         }
 
         networkMonitor = NetworkMonitor(
@@ -550,6 +554,7 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("awaitingMic", awaitingMic)
         outState.putBoolean("awaitingCamera", awaitingCamera)
         outState.putBoolean("voiceCompressed", voiceCompressed)
+        outState.putString("screenResumeServerId", screenController.activeScreenServerIdForRestore().orEmpty())
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -564,6 +569,7 @@ class MainActivity : ComponentActivity() {
         }
         val launch = describeIntent(intent)
         if (launch.isNotEmpty()) {
+            screenController.closeScreen(capturePoster = false)
             pendingLaunch = launch
             evalWeb("window.onAndroidIntent && window.onAndroidIntent()")
         }
