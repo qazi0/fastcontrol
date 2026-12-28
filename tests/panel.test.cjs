@@ -9,10 +9,17 @@ const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const appSource = read("web/app.js"), panelSource = read("web/panel.js"), htmlSource = read("web/index.html"), cssSource = read("web/style.css"), swSource = read("web/sw.js");
 
 function element(id = "") {
-  const classes = new Set(), listeners = {};
+  const classes = new Set(), listeners = {}, attrs = {};
   return {
-    id, innerHTML: "", scrollTop: 0, scrollHeight: 0, dataset: {}, listeners, parts: {},
-    classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); return on; }, contains: (name) => classes.has(name) },
+    id, innerHTML: "", scrollTop: 0, scrollHeight: 0, dataset: {}, listeners, attrs, parts: {}, disabled: false,
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    classList: {
+      add(name) { classes.add(name); },
+      remove(name) { classes.delete(name); },
+      toggle(name, on) { if (on === undefined) { if (classes.has(name)) { classes.delete(name); return false; } classes.add(name); return true; } if (on) classes.add(name); else classes.delete(name); return on; },
+      contains: (name) => classes.has(name),
+    },
     addEventListener(type, fn) { listeners[type] = fn; },
     querySelector(selector) { const name = /data-part="(\w+)"/.exec(selector)?.[1]; return name ? (this.parts[name] ||= element(name)) : null; },
     contains: () => false,
@@ -45,7 +52,7 @@ function harness({ native = true, caps = CAPS, ok = true, threads = [], report =
     providerName: (p) => p, providerLogoSVG: (p) => `[${p}]`, serverName: () => "Work Mac", computerDotClass: (x) => (x?.ok ? "on" : "off"), recoveryChoices: () => [{ helper: { s: { id: "m2" } }, peer: { id: "peer-1" } }],
     recoverComputer: (...args) => calls.push(["recover", ...args]), contextUsage: () => null, weeklyQuota: () => ({}), readUsage: async () => null, openUsage: (id) => calls.push(["usage", id]),
     openSheet: (name, opts) => opened.push([name, opts]), closeSheet() {}, copyText() {}, toast: (m) => toasts.push(m), buzz() {}, store: { set() {} }, saveServers() {}, syncConns() {}, syncActiveConns() {}, renderHome() {}, leaveThread() {}, pushNavSnapshot() {},
-    currentViewEntry: () => ({ view: S.view }), viewURL: (hash = "") => "/" + hash, show: (view) => { S.view = view; }, scheduleRender() { if (S.view === "panel") c.renderPanel?.(); },
+    currentViewEntry: () => ({ view: S.view }), viewURL: (hash = "") => "/" + hash, show: (view) => { S.view = view; }, scheduleRender() { if (S.view === "panel") c.renderPanel?.(); else if (S.view === "home") c.renderHomeChrome?.(); },
     openThread: (...args) => opened.push(["thread", ...args]), captureReadingPlace: () => ({ top: 40 }), restoreReadingPlace: (_, place) => calls.push(["restore", place]), pauseChatAudio() {},
     history: { pushState: (state, _, url) => calls.push(["push", state, url]), replaceState() {} }, location: { hash: "" }, navigator: { userAgent: "Mac" }, CSS: { escape: (s) => s }, setTimeout: () => 1, clearTimeout() {},
     document: { hidden: false, activeElement: null, documentElement: element("html") }, fetch: async () => ({ ok: true, json: async () => report }),
@@ -157,7 +164,9 @@ test("Live Screen opens with its origin, and covering the page keeps the reading
 });
 
 test("shell wiring, service worker and design tokens follow DESIGN.md", () => {
-  for (const id of ["panel", "panel-head", "panel-body", "hostbar", "callbar", "screen-btn", "swarm-screen"]) assert.ok(htmlSource.includes(`id="${id}"`), id);
+  for (const id of ["panel", "panel-head", "panel-body", "computer-switch", "home-screen-btn", "home-shell", "home-nav", "home-side", "home-dock", "dock-call", "dock-dictate", "dock-controls", "callbar", "screen-btn", "swarm-screen"]) assert.ok(htmlSource.includes(`id="${id}"`), id);
+  assert.ok(!htmlSource.includes('id="hostbar"'), "legacy hostbar replaced by Option A top Screen button");
+  assert.ok(!htmlSource.includes('id="provider-switch"'), "top bar agent picker removed from Home");
   assert.ok(htmlSource.indexOf('id="t-ring"') > htmlSource.indexOf('id="composer-bar"'), "context ring sits beside the composer");
   assert.ok(htmlSource.indexOf('src="usage.js"') < htmlSource.indexOf('src="panel.js"'));
   assert.doesNotMatch(appSource, /connection\(sh,|data-connection|confirm\(/);
@@ -171,4 +180,135 @@ test("shell wiring, service worker and design tokens follow DESIGN.md", () => {
   }
   assert.doesNotMatch(cssSource, /gradient\(|text-transform:\s*uppercase|letter-spacing/);
   for (const [name, text] of [["panel.js", panelSource], ["DESIGN.md", read("DESIGN.md")], ["panel.test.cjs", read("tests/panel.test.cjs")]]) assert.ok(!/[\u2013\u2014]/.test(text), `${name} must not contain em or en dashes`);
+});
+
+test("Refined Option A Home Screen button states, All Computers fallback, and single primary invariant", async () => {
+  // 1. Android ready: top Screen button is the single filled primary; all 4 dock keys are neutral.
+  const h = harness();
+  h.c.renderHomeChrome();
+  await h.settle();
+  const screenBtn = h.get("home-screen-btn");
+  const askBtn = h.get("ask");
+  assert.equal(screenBtn.classList.contains("hidden"), false);
+  assert.equal(screenBtn.classList.contains("primary"), true);
+  assert.equal(screenBtn.dataset.homeScreenAct, "screen");
+  assert.equal(askBtn.classList.contains("primary"), false);
+  assert.equal(h.get("dock-call").classList.contains("hidden"), false);
+  assert.equal(h.get("dock-dictate").classList.contains("hidden"), false);
+  assert.equal(h.get("dock-controls").classList.contains("hidden"), false);
+  assert.equal(h.get("home-dock").classList.contains("compact-pair"), false);
+
+  // Clicking top Screen button opens Live Screen directly.
+  screenBtn.listeners.click();
+  assert.deepEqual(h.bridge.at(-1), ["openScreen", { server: "m1", base: "http://192.168.1.101:8787", origin: { view: "home", label: "Back To Home" } }]);
+
+  // 2. All Computers mode (with 2+ computers) targets last-selected Mac in one tap.
+  h.S.servers.push({ id: "m2", name: "Dev Mac", url: "http://192.168.1.110:8787", token: "tok2", platform: "darwin" });
+  h.S.machine = "all";
+  h.S.lastMac = "m1";
+  h.c.renderHomeChrome();
+  assert.equal(screenBtn.dataset.homeScreenTarget, "m1");
+  assert.match(screenBtn.attrs["aria-label"], /Work Mac/);
+  assert.match(h.get("computer-switch").innerHTML, /All Computers/);
+
+  // 3. Permission missing shifts Screen button to amber dot neutral and makes New Chat the single primary.
+  const perm = harness({ report: { ...REPORT, screen: { ...REPORT.screen, permissions: { screenRecording: false, accessibility: true } } } });
+  perm.c.renderHomeChrome();
+  await perm.settle();
+  assert.equal(perm.get("home-screen-btn").classList.contains("primary"), false);
+  assert.equal(perm.get("home-screen-btn").dataset.homeScreenAct, "panel");
+  assert.match(perm.get("home-screen-btn").innerHTML, /dot wait/);
+  assert.equal(perm.get("ask").classList.contains("primary"), true);
+
+  // 4. Offline shows Reconnect state and triggers reconnect on click.
+  const off = harness({ ok: false });
+  off.c.renderHomeChrome();
+  assert.equal(off.get("home-screen-btn").classList.contains("hidden"), false);
+  assert.equal(off.get("home-screen-btn").classList.contains("primary"), false);
+  assert.equal(off.get("home-screen-btn").dataset.homeScreenAct, "reconnect");
+  assert.match(off.get("home-screen-btn").innerHTML, /Reconnect/);
+  assert.equal(off.get("ask").classList.contains("primary"), true);
+  off.get("home-screen-btn").listeners.click();
+  assert.deepEqual(off.calls.at(-1), ["connect", true]);
+
+  // 5. Desktop browser hides Screen, Voice Call, and Dictate, and makes New Chat primary.
+  const desktop = harness({ native: false });
+  desktop.c.renderHomeChrome();
+  await desktop.settle();
+  assert.equal(desktop.get("home-screen-btn").classList.contains("hidden"), true);
+  assert.equal(desktop.get("dock-call").classList.contains("hidden"), true);
+  assert.equal(desktop.get("dock-dictate").classList.contains("hidden"), true);
+  assert.equal(desktop.get("dock-controls").classList.contains("hidden"), false);
+  assert.equal(desktop.get("ask").classList.contains("primary"), true);
+  assert.equal(desktop.get("home-dock").classList.contains("compact-pair"), true);
+
+  // 6. Legacy host without capabilities hides Screen, Voice Call, and Dictate, and makes New Chat primary.
+  const legacy = harness({ caps: null });
+  legacy.c.renderHomeChrome();
+  assert.equal(legacy.get("home-screen-btn").classList.contains("hidden"), true);
+  assert.equal(legacy.get("dock-call").classList.contains("hidden"), true);
+  assert.equal(legacy.get("dock-dictate").classList.contains("hidden"), true);
+  assert.equal(legacy.get("ask").classList.contains("primary"), true);
+});
+
+test("Home Running ignores agent filter while Recent honors S.agentFilter", () => {
+  const agThreads = [
+    { id: "sw1", title: "Active Swarm", running: true, hasSwarm: true, swarmWorking: 3, turnAt: 50, recency: 50, cwd: "/p/proj" },
+    { id: "ag2", title: "Old Antigravity", running: false, recency: 30, cwd: "/p/proj" },
+  ];
+  const codexThreads = [
+    { id: "cx1", title: "Running Codex", running: true, turnAt: 40, recency: 40, cwd: "/p/app" },
+    { id: "cx2", title: "Recent Codex", running: false, recency: 35, cwd: "/p/app" },
+  ];
+  const elements = {};
+  const get = (id) => (elements[id] ||= element(id));
+  const server = { id: "m1", name: "m5p", url: "http://192.168.1.101:8787", token: "tok" };
+  const conn = {
+    s: server, ok: true, state: "on", helloReceived: true,
+    capabilities: { codex: true, claude: true, antigravity: true, grok: false },
+    byProvider: { antigravity: { threads: agThreads, projects: [] }, codex: { threads: codexThreads, projects: [] }, claude: { threads: [], projects: [] }, grok: { threads: [], projects: [] } },
+    threads: codexThreads, projects: [],
+  };
+  const S = {
+    view: "home", servers: [server], machine: "m1", lastMac: "m1", provider: "codex", agentFilter: "codex",
+    query: "", searchRemote: [], searchPending: false, showAllProjects: false, showAllCliProjects: false,
+    cliOpen: false, cliRecentLimit: 20, pinnedClosed: false, recentLimit: 40,
+  };
+  const ctx = vm.createContext({
+    Map, Set, Array, Date, Math, JSON, Number, String, Object, URL, URLSearchParams,
+    Native: null, S, conns: new Map([["m1", conn]]), PROVIDERS: ["codex", "claude", "antigravity", "grok"],
+    $: get, I: { mac: "M", chev: ">", down: "v", folder: "F", qr: "Q" },
+    esc: (s) => String(s ?? "").replace(/</g, "&lt;"), base: (p) => String(p || "").split("/").pop(),
+    ago: () => "1m", dur: () => "5s", serverName: () => "m5p", hostOf: (u) => u,
+    providerName: (p) => ({ codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok" }[p] || p),
+    providerShortName: (p) => p, providerLogoSVG: (p) => `[${p}]`, providerSupported: (p) => p !== "grok",
+    computerDotClass: () => "on", store: { get: (_, d) => d, set() {} },
+    syncActiveConns() {}, triggerSearch() {}, openSheet() {}, openThread() {}, openProject() {}, openNativeGroup() {},
+    activateConcreteProvider() {}, loadingHTML: (s) => s, shortModel: (m) => m,
+    history: { replaceState() {} }, location: { href: "http://127.0.0.1:8787/", search: "" },
+    setInterval() { return 1; }, clearTimeout() {}, setTimeout() { return 1; },
+    document: { visibilityState: "visible" },
+  });
+  ctx.window = ctx;
+  const start = appSource.indexOf("// All threads visible under the current machine");
+  const end = appSource.indexOf("// ---------------------------------------------------------------- project --");
+  vm.runInContext(appSource.slice(start, end) + "\nglobalThis.renderHome = renderHome; globalThis.setAgentFilter = setAgentFilter;", ctx);
+
+  ctx.renderHome();
+  const codexHtml = get("home-list").innerHTML;
+  // Running shows BOTH Antigravity Active Swarm and Running Codex despite agentFilter === "codex".
+  assert.match(codexHtml, /Active Swarm[\s\S]*Swarm, 3 Working/);
+  assert.match(codexHtml, /Running Codex/);
+  // Recent honors agentFilter === "codex" (shows Recent Codex, hides Old Antigravity).
+  assert.match(codexHtml, /Recent Codex/);
+  assert.doesNotMatch(codexHtml, /Old Antigravity/);
+  // Recent appears before Projects, and section headings omit vanity counts.
+  assert.ok(codexHtml.indexOf("Running") < codexHtml.indexOf("Recent"));
+  assert.ok(codexHtml.indexOf("Recent") < codexHtml.indexOf("Projects"));
+
+  // Switching filter to "all" reveals Old Antigravity in Recent too.
+  ctx.setAgentFilter("all");
+  const allHtml = get("home-list").innerHTML;
+  assert.match(allHtml, /Old Antigravity/);
+  assert.match(allHtml, /Recent Codex/);
 });

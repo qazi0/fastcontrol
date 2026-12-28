@@ -1,6 +1,6 @@
 // Network-first cache for the app shell only. Relay responses are never cached,
 // because they can hold chat data and their URLs can carry the pairing token.
-const CACHE = "fastcontrol-v36";
+const CACHE = "fastcontrol-v37";
 const SHELL = ["./", "index.html", "messages.js", "app.js", "new-chat.js", "organization.js", "transcripts.js", "transcript-worker.js", "agents.js", "swarm.js", "usage.js", "panel.js", "documents.js", "style.css", "manifest.json", "icon.svg", "fonts/Ubuntu-R.woff2", "fonts/Ubuntu-M.woff2", "fonts/Ubuntu-B.woff2", "fonts/UbuntuMono-R.woff2"];
 const SHELL_URLS = new Set(SHELL.map((path) => new URL(path, self.location.href).href));
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));

@@ -84,11 +84,22 @@ function syncProviderButtons() {
 // ------------------------------------------------------------------ state --
 
 const savedProvider = store.get("provider", "codex");
+const savedAgentFilter = (() => {
+  try {
+    const q = new URLSearchParams(location.search || "").get("agent");
+    if (q === "all" || PROVIDERS.includes(q)) return q;
+  } catch {}
+  const stored = store.get("agentFilter", "all");
+  return (stored === "all" || PROVIDERS.includes(stored)) ? stored : "all";
+})();
 const savedMachine = store.get("machine", null);
+const savedLastMac = store.get("lastMac", "");
 const S = {
   provider: (savedProvider === "all" || PROVIDERS.includes(savedProvider)) ? savedProvider : "codex",
+  agentFilter: savedAgentFilter,
   servers: store.get("servers", []),
   machine: savedMachine, // "all" or a server id
+  lastMac: savedLastMac, // last concrete server id selected on Home
   query: "",
   searchRemote: [],
   searchPending: false,
@@ -107,7 +118,7 @@ const S = {
   cliRecentLimit: 20,
   projectCliOpen: false,
   pinnedClosed: store.get("pinnedClosed", false),
-  recentLimit: 40,
+  recentLimit: 6,
 };
 if (!S.servers.length && Native?.getServers) {
   try { S.servers = JSON.parse(Native.getServers()); } catch {}
@@ -115,7 +126,19 @@ if (!S.servers.length && Native?.getServers) {
 if (!S.machine || (S.machine !== "all" && !S.servers.some((s) => s.id === S.machine))) {
   S.machine = S.servers[0]?.id || "all";
 }
+if (S.machine && S.machine !== "all") {
+  S.lastMac = S.machine;
+} else if (!S.lastMac || !S.servers.some((s) => s.id === S.lastMac)) {
+  S.lastMac = S.servers[0]?.id || "";
+}
 const conns = new Map(); // server id -> Conn
+function activeMacId() {
+  if (S.machine && S.machine !== "all" && S.servers.some((s) => s.id === S.machine)) return S.machine;
+  if (S.lastMac && S.servers.some((s) => s.id === S.lastMac)) return S.lastMac;
+  const ready = S.servers.find((s) => conns.get(s.id)?.ok);
+  return ready?.id || S.servers[0]?.id || "";
+}
+window.activeMacId = activeMacId;
 
 function sid() { return Math.random().toString(36).slice(2, 10); }
 function hostOf(url) { try { return new URL(url).hostname; } catch { return url; } }
@@ -180,7 +203,13 @@ function adoptPairingLink() {
   let legacy = null;
   try { legacy = localStorage.getItem("token"); legacy = legacy && legacy.replace(/"/g, ""); } catch {}
   if (fromRelay && (m || (legacy && !S.servers.length))) {
-    addServer({ url: location.origin, token: m ? m[1] : legacy, name: "", pin: Native ? new URLSearchParams(location.hash.slice(1)).get("pin") || "" : "" });
+    const added = addServer({ url: location.origin, token: m ? m[1] : legacy, name: "", pin: Native ? new URLSearchParams(location.hash.slice(1)).get("pin") || "" : "" });
+    if (added && S.servers.length === 1) {
+      S.machine = added.id;
+      S.lastMac = added.id;
+      store.set("machine", S.machine);
+      store.set("lastMac", S.lastMac);
+    }
     if (m) history.replaceState(null, "", location.pathname);
   }
 }
@@ -468,6 +497,7 @@ class Conn {
     }
   }
   refreshAllProviders() {
+    if (typeof PROVIDERS === "undefined") return;
     for (const p of PROVIDERS) {
       if (p === "codex" ? this.capabilities?.codex !== false : !!this.capabilities?.[p]) {
         this.send({ op: "threads", provider: p });
@@ -509,8 +539,8 @@ class Conn {
         return;
       }
       if (provider !== S.provider) {
-        // The Control Panel lists every agent, not only the selected one.
-        if (S.view === "panel" && m.t === "threads") scheduleRender();
+        // Home and Control Panel list every agent, not only the active chat provider.
+        if ((S.view === "panel" || S.view === "home") && (m.t === "threads" || m.t === "projects")) scheduleRender();
         return;
       }
     }
@@ -527,7 +557,7 @@ class Conn {
         this.desktop = m.desktop;
         const caps = m.providers && typeof m.providers === "object" ? m.providers : { codex: true, claude: false, antigravity: false, grok: false };
         this.capabilities = { codex: caps.codex !== false, claude: !!caps.claude, antigravity: !!caps.antigravity, grok: !!caps.grok };
-        if (S.provider === "all") this.refreshAllProviders();
+        this.refreshAllProviders();
         if (typeof syncProviderButtons === "function") syncProviderButtons();
         if (S.sheet === "providers") S.redraw?.();
         if (S.view === "thread" && S.sid === this.s.id && S.meta && typeof renderMeta === "function") renderMeta();
@@ -616,10 +646,10 @@ class Conn {
       }
       case "projects": this.projects = m.projects; this.home = m.home; if (S.redraw) S.redraw(); scheduleRender(); break;
       case "project":
-        if (S.provider === "all") {
+        if (S.provider === "all" || S.agentFilter === "all") {
           this.byCwd[m.cwd] = (this.byCwd[m.cwd] || []).filter((t) => (t.provider || "codex") !== provider).concat((m.threads || []).map((t) => ({ ...t, provider: t.provider || provider })));
           if (S.view === "project" && S.cwd === m.cwd) renderProject();
-        } else if (provider === S.provider) {
+        } else if (provider === S.provider || provider === S.agentFilter) {
           this.byCwd[m.cwd] = m.threads || [];
           if (S.view === "project" && S.cwd === m.cwd) renderProject();
         }
@@ -944,8 +974,13 @@ function selectProvider(provider, push = true) {
 // Switches agent state without navigating, so Back can also restore the filter.
 function applyProvider(provider) {
   S.provider = provider;
-  $("provider-switch").innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
-  $("ask").querySelector("span").textContent = provider === "all" ? "Ask An Agent" : "Ask " + providerShortName(provider);
+  const providerSwitch = $("provider-switch");
+  if (providerSwitch) providerSwitch.innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
+  const askEl = $("ask");
+  const askSpan = askEl?.querySelector?.("span");
+  if (askSpan && !askEl.classList?.contains?.("dock-key")) {
+    askSpan.textContent = provider === "all" ? "Ask An Agent" : "Ask " + providerShortName(provider);
+  }
   syncProviderButtons();
   for (const c of conns.values()) {
     if (provider === "all") {
@@ -963,7 +998,8 @@ function applyProvider(provider) {
     }
   }
 }
-$('provider-switch').onclick=()=>openSheet('providers');
+const providerSwitchEl = $("provider-switch");
+if (providerSwitchEl) providerSwitchEl.onclick = () => openSheet("providers");
 $('provider-macs').onclick=()=>openSheet('macs');
 for(const button of document.querySelectorAll('[data-provider]'))button.onclick=()=>selectProvider(button.dataset.provider);
 for (const b of document.querySelectorAll(".back")) b.onclick = () => { if (!window.handleAndroidBack?.()) history.back(); };
@@ -983,21 +1019,20 @@ function scheduleRender() {
 }
 
 // All threads visible under the current machine and agent filter, tagged with server and provider.
-function allThreads() {
+function allThreads(filter = null) {
   const out = [];
+  const activeFilter = filter || (S.view === "home" || S.view === "project" ? (S.agentFilter || S.provider) : S.provider);
+  const provs = activeFilter === "all" ? PROVIDERS : [activeFilter];
   for (const [id, c] of conns) {
     if (S.machine !== "all" && S.machine !== id) continue;
     const live = c.ok && c.state !== "wait";
-    if (S.provider === "all") {
-      for (const p of PROVIDERS) {
-        const list = c.byProvider[p]?.threads || store.get("threads:" + id + ":" + p, []);
-        for (const t of list) if (!t.subagent) {
-          out.push({ ...t, provider: t.provider || p, sid: id, running: !!t.running && live, attention: !!t.attention && live });
-        }
-      }
-    } else {
-      for (const t of c.threads) if (!t.subagent) {
-        out.push({ ...t, provider: t.provider || S.provider, sid: id, running: !!t.running && live, attention: !!t.attention && live });
+    for (const p of provs) {
+      const cached = c.byProvider?.[p]?.threads;
+      const list = cached && cached.length
+        ? cached
+        : (S.provider === p && Array.isArray(c.threads) && c.threads.length ? c.threads : (typeof store !== "undefined" ? store.get("threads:" + id + ":" + p, []) : []));
+      for (const t of list) if (!t.subagent) {
+        out.push({ ...t, provider: t.provider || p, sid: id, running: !!t.running && live, attention: !!t.attention && live });
       }
     }
   }
@@ -1037,7 +1072,8 @@ function triggerSearch(raw, force = false) {
   renderHome();
   searchTimer = setTimeout(async () => {
     const reqs = [];
-    const provs = S.provider === "all" ? PROVIDERS : [S.provider];
+    const filter = S.agentFilter || "all";
+    const provs = filter === "all" ? PROVIDERS : [filter];
     for (const [id, c] of conns) {
       if (S.machine !== "all" && S.machine !== id) continue;
       if (!c.ok) continue;
@@ -1058,6 +1094,35 @@ function triggerSearch(raw, force = false) {
   }, 180);
 }
 
+function setHomeMachine(id) {
+  if (id !== "all" && !S.servers.some((s) => s.id === id)) return;
+  S.machine = id;
+  store.set("machine", S.machine);
+  if (id !== "all") {
+    S.lastMac = id;
+    store.set("lastMac", id);
+  }
+  syncActiveConns(false);
+  if (S.query) triggerSearch(S.query);
+  else renderHome();
+}
+window.setHomeMachine = setHomeMachine;
+
+function setAgentFilter(filter) {
+  if (filter !== "all" && !PROVIDERS.includes(filter)) return;
+  S.agentFilter = filter;
+  store.set("agentFilter", filter);
+  try {
+    const u = new URL(location.href);
+    if (filter === "all") u.searchParams.delete("agent");
+    else u.searchParams.set("agent", filter);
+    history.replaceState(history.state || { view: S.view, provider: S.provider }, "", u.pathname + u.search + u.hash);
+  } catch {}
+  if (S.query) triggerSearch(S.query, true);
+  else renderHome();
+}
+window.setAgentFilter = setAgentFilter;
+
 $("search-btn").onclick = () => {
   const r = $("search-row");
   r.classList.toggle("hidden");
@@ -1068,32 +1133,28 @@ $("search").addEventListener("input", (e) => triggerSearch(e.target.value));
 $("search").addEventListener("search", (e) => triggerSearch(e.target.value));
 $("search").addEventListener("change", (e) => triggerSearch(e.target.value));
 $("macs-btn").onclick = () => openSheet("macs");
+if ($("computer-switch")) $("computer-switch").onclick = () => {
+  if (!S.servers.length) openSheet("macs");
+  else openSheet("computers");
+};
 $("ask").onclick = () => {
-  if (S.provider === "all") openSheet("providers", { forNew: true });
-  else openSheet("new", {});
+  if (S.agentFilter && S.agentFilter !== "all") {
+    activateConcreteProvider(S.agentFilter);
+    openSheet("new", {});
+  } else {
+    openSheet("providers", { forNew: true });
+  }
 };
 
 function renderMachines() {
-  let h = "";
-  if (S.servers.length > 1) {
-    h = `<button class="chip ${S.machine === "all" ? "on" : ""}" data-m="all" aria-pressed="${S.machine === "all"}">All Computers</button>`;
-    for (const s of S.servers) {
-      const c = conns.get(s.id);
-      h += `<button class="chip ${S.machine === s.id ? "on" : ""}" data-m="${esc(s.id)}" aria-pressed="${S.machine === s.id}"><span class="dot ${computerDotClass(c)}"></span>${esc(s.name || hostOf(s.url))}</button>`;
-    }
+  if ($("usage-launch")) $("usage-launch").classList.toggle("hidden", true);
+  if (typeof window.renderHomeChrome === "function") {
+    window.renderHomeChrome();
+  } else if ($("computer-switch")) {
+    const label = !S.servers.length ? "FastControl" : S.machine === "all" ? "All Computers" : serverName(S.machine);
+    $("computer-switch").innerHTML = `<span class="computer-switch-name">${esc(label)}</span>${S.servers.length ? I.down : ""}`;
   }
-  $("machines").innerHTML = h;
-  $("usage-launch").classList.toggle("hidden", S.servers.length < 2 || S.machine !== "all");
-  window.renderHostBar?.();
 }
-$("machines").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-m]");
-  if (!b) return;
-  S.machine = b.dataset.m; store.set("machine", S.machine);
-  syncActiveConns(false);
-  if (S.query) triggerSearch(S.query);
-  else renderHome();
-});
 
 function cleanThreadText(value) {
   const raw = String(value || "");
@@ -1123,9 +1184,9 @@ function threadModelBadge(t, prov) {
   const co = modelCompanyKey(t.model, prov);
   return `<span class="row-model" title="${esc(label)}">${providerLogoSVG(co, "agent-ico xs")}<span>${esc(label)}</span></span>`;
 }
-function threadRow(t, { project = true, showOrigin = false, bodyMatch = false } = {}) {
+function threadRow(t, { project = true, showOrigin = false, bodyMatch = false, chevron = false } = {}) {
   const multi = S.servers.length > 1 && S.machine === "all";
-  const allAgents = S.provider === "all";
+  const allAgents = (S.view === "home" || S.view === "project") ? S.agentFilter === "all" : S.provider === "all";
   const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
   const bits = [statusBadge(t)];
   if (allAgents) bits.push(`<span class="badge agent">${providerLogoSVG(prov, "agent-ico xs")}${esc(providerShortName(prov))}</span>`);
@@ -1138,17 +1199,34 @@ function threadRow(t, { project = true, showOrigin = false, bodyMatch = false } 
   const label = cleanThreadText(t.displayTitle) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Untitled";
   const modelHTML = threadModelBadge(t, prov);
   return `<button class="row" data-sid="${t.sid}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"><div class="main"><div class="t">${esc(label)}</div>` +
-    `<div class="s">${bits.join("")}${msg}</div></div><div class="row-meta"><span class="when">${ago(t.recency)}</span>${modelHTML}</div></button>`;
+    `<div class="s">${bits.join("")}${msg}</div></div><div class="row-meta"><span class="when">${ago(t.recency)}</span>${modelHTML}</div>${chevron ? `<span class="row-chev">${I.chev}</span>` : ""}</button>`;
 }
-function projectsOf(threads, withDB, excluded = new Set()) {
+function homeRunningRowHTML(t) {
+  const multi = S.servers.length > 1 && S.machine === "all";
+  const prov = t.provider || "codex";
+  const title = cleanThreadText(t.displayTitle) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Untitled";
+  const working = Number(t.swarmWorking) || 0;
+  const place = t.cwd ? base(t.cwd) : "";
+  const livePart = t.hasSwarm
+    ? `<span class="panel-sub-live"><span class="dot"></span>${working ? `Swarm, ${working} Working` : "Swarm"}</span>`
+    : t.attention
+      ? ""
+      : `<span class="panel-sub-live"><span class="dot"></span>${t.turnAt ? `<span data-since="${t.turnAt}">${dur(Date.now() - t.turnAt)}</span>` : "Running"}</span>`;
+  const metaBits = [place, multi ? serverName(t.sid) : ""].filter(Boolean);
+  if (!metaBits.length && !livePart) metaBits.push(providerName(prov));
+  const sub = `${livePart}${metaBits.length ? `<span class="panel-sub-sep">${esc(metaBits.join(", "))}</span>` : ""}`;
+  return `<button type="button" class="panel-row" data-sid="${esc(t.sid)}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"${t.hasSwarm ? ' data-swarm="1"' : ""}>${providerLogoSVG(prov)}<span class="panel-copy"><span class="panel-title">${esc(title)}</span><span class="panel-sub panel-sub-row">${sub}</span></span>${t.attention ? '<span class="badge need">Needs You</span>' : ""}${I.chev}</button>`;
+}
+function projectsOf(threads, withDB, excluded = new Set(), filter = null) {
   const by = new Map();
+  const activeFilter = filter || S.provider;
   if (withDB) {
     for (const [id, c] of conns) {
       if (S.machine !== "all" && S.machine !== id) continue;
-      const provs = S.provider === "all" ? PROVIDERS : [S.provider];
+      const provs = activeFilter === "all" ? PROVIDERS : [activeFilter];
       for (const prov of provs) {
         if (excluded.has(id + ":" + prov) || excluded.has(id)) continue;
-        const plist = S.provider === "all" ? (c.byProvider[prov]?.projects || []) : (c.projects || []);
+        const plist = c.byProvider?.[prov]?.projects || (S.provider === prov ? c.projects : []) || [];
         for (const p of plist) {
           const q = by.get(p.cwd) || { cwd: p.cwd, n: 0, recency: 0, running: 0, attention: 0, db: true, hasApp: false };
           q.n += p.threads; q.recency = Math.max(q.recency, p.recency);
@@ -1159,7 +1237,7 @@ function projectsOf(threads, withDB, excluded = new Set()) {
     }
   }
   for (const t of threads) {
-    const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
+    const prov = t.provider || (activeFilter === "all" ? "codex" : activeFilter);
     if (excluded.has(t.sid + ":" + prov) || excluded.has(t.sid)) continue;
     const k = t.cwd || "";
     if (!k) continue;
@@ -1176,21 +1254,30 @@ function projectsOf(threads, withDB, excluded = new Set()) {
 
 function projectCardHTML(p) {
   if (p.native) return nativeGroupRow(p.native);
-  return `<button class="row proj" data-cwd="${esc(p.cwd)}">${I.folder}<div class="main"><div class="t">${esc(base(p.cwd) || "Home")}</div><div class="s">${p.attention ? '<span class="badge need"><span class="dot"></span>Needs You</span>' : p.running ? `<span class="badge run"><span class="dot"></span>${p.running} Running</span>` : ""}<span>${p.n} ${p.n === 1 ? "Chat" : "Chats"}</span></div></div><div class="when">${ago(p.recency)}</div></button>`;
+  return `<button class="row proj" data-cwd="${esc(p.cwd)}">${I.folder}<div class="main"><div class="t">${esc(base(p.cwd) || "Home")}</div><div class="s">${p.attention ? '<span class="badge need"><span class="dot"></span>Needs You</span>' : p.running ? `<span class="badge run"><span class="dot"></span>${p.running} Running</span>` : ""}<span>${p.n} ${p.n === 1 ? "Chat" : "Chats"}</span></div></div><div class="when">${ago(p.recency)}</div><span class="row-chev">${I.chev}</span></button>`;
+}
+
+function recentFilterHTML() {
+  const filter = S.agentFilter || "all";
+  const label = filter === "all" ? "All Agents" : providerName(filter);
+  const opts = ["all", ...PROVIDERS.filter((p) => p === filter || providerSupported(p))];
+  return `<label class="sec-filter"><span>${esc(label)}</span>${I.down}<select data-home-filter aria-label="Filter Recent By Agent">${opts.map((p) => `<option value="${esc(p)}"${p === filter ? " selected" : ""}>${esc(p === "all" ? "All Agents" : providerName(p))}</option>`).join("")}</select></label>`;
 }
 
 function renderHome() {
   renderMachines();
   const list = $("home-list");
-  const threads = allThreads();
   if (!S.servers.length) {
     list.innerHTML = `<div class="empty"><b>Pair A Computer</b>Run fastcontrol on your computer, then ${Native?.scanPairingQr ? "scan its pairing QR code" : "add it in Settings"}.${Native?.scanPairingQr ? `<div class="empty-actions"><button type="button" class="btn primary scan-qr-btn" data-scan-qr>${I.qr}<span>Scan QR Code</span></button></div>` : ""}</div>`;
     return;
   }
+  const filter = S.agentFilter || "all";
+  const allProvThreads = allThreads("all");
+  const filteredThreads = filter === "all" ? allProvThreads : allThreads(filter);
   const q = S.query;
   if (q) {
     const byKey = new Map();
-    for (const t of threads) {
+    for (const t of filteredThreads) {
       if (threadMatchesQuery(t, q)) {
         const k = t.sid + ":" + (t.provider || S.provider) + ":" + t.id;
         byKey.set(k, { t, titleHit: true });
@@ -1203,7 +1290,7 @@ function renderHome() {
     }
     const hits = [...byKey.values()].sort((a, b) => (Number(b.titleHit) - Number(a.titleHit)) || ((b.t.recency || 0) - (a.t.recency || 0))).slice(0, 80);
     if (hits.length) {
-      list.innerHTML = `<div class="sec">Results<span class="n">${hits.length}</span>${S.searchPending ? '<span class="n">Searching</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit })).join("")}</div>`;
+      list.innerHTML = `<div class="sec">Results${S.searchPending ? '<span class="n">Searching</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit, chevron: true })).join("")}</div>`;
     } else if (S.searchPending) {
       list.innerHTML = `<div class="group-loading">${loadingHTML("Searching Sessions")}</div>`;
     } else {
@@ -1211,18 +1298,20 @@ function renderHome() {
     }
     return;
   }
-  const attention = threads.filter((t) => t.attention);
-  const running = threads.filter((t) => t.running && !t.attention && t.origin !== "cli").sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
-  const cliRunning = threads.filter((t) => t.running && !t.attention && t.origin === "cli").sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
-  const pinned = threads.filter((t) => t.pinned);
-  const recent = threads.filter((t) => !t.running && !t.attention && t.origin !== "cli").sort((a, b) => (b.recency || 0) - (a.recency || 0));
-  const cliThreads = threads.filter((t) => !t.attention && t.origin === "cli").sort((a, b) => (Number(!!b.running) - Number(!!a.running)) || ((b.recency || 0) - (a.recency || 0)));
 
-  const nativeGroups = window.nativeGroupsFor?.() || [];
-  // Enrich native groups with live thread count, recency, and running/attention stats.
+  // Running merges Needs You + active sessions across ALL providers and ignores the Recent filter.
+  const activeAll = allProvThreads
+    .filter((t) => (t.attention || t.running) && (t.origin !== "cli" || t.attention))
+    .sort((a, b) => Number(!!b.attention) - Number(!!a.attention) || ((b.turnAt || b.recency || 0) - (a.turnAt || a.recency || 0)));
+  const cliRunning = filteredThreads.filter((t) => t.running && !t.attention && t.origin === "cli").sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
+  const pinned = filteredThreads.filter((t) => t.pinned);
+  const recent = filteredThreads.filter((t) => !t.running && !t.attention && t.origin !== "cli").sort((a, b) => (b.recency || 0) - (a.recency || 0));
+  const cliThreads = filteredThreads.filter((t) => !t.attention && t.origin === "cli").sort((a, b) => (Number(!!b.running) - Number(!!a.running)) || ((b.recency || 0) - (a.recency || 0)));
+
+  const nativeGroups = window.nativeGroupsFor?.(filter) || [];
   const groupStats = new Map();
-  for (const t of threads) {
-    const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
+  for (const t of filteredThreads) {
+    const prov = t.provider || (filter === "all" ? "codex" : filter);
     for (const gid of t.groupIds || []) {
       const k = t.sid + ":" + prov + ":" + gid;
       let st = groupStats.get(k);
@@ -1235,7 +1324,7 @@ function renderHome() {
     }
   }
   const enrichedNative = nativeGroups.map((g) => {
-    const prov = g.provider || (S.provider === "all" ? "codex" : S.provider);
+    const prov = g.provider || (filter === "all" ? "codex" : filter);
     const st = groupStats.get(g.server + ":" + prov + ":" + g.id);
     const origin = g.origin || (st ? (st.hasApp ? "app" : "cli") : "app");
     return {
@@ -1251,7 +1340,7 @@ function renderHome() {
   const nativeProjects = enrichedNative.filter((group) => group.kind === "project");
   const nativeManual = enrichedNative.filter((group) => group.kind !== "project");
   const excludedForProjects = new Set(nativeProjects.map((group) => group.server + ":" + group.provider));
-  const projects = projectsOf(threads, true, excludedForProjects);
+  const projects = projectsOf(filteredThreads, true, excludedForProjects, filter);
   const allProjectCards = [
     ...nativeProjects.map((native) => ({ native, recency: native.recency || 0, origin: native.origin || "app", order: native.order || 0, name: native.name || "" })),
     ...projects.map((p) => ({ ...p, recency: p.recency || 0, origin: p.origin || "app", order: 1e9, name: base(p.cwd) || "" })),
@@ -1264,21 +1353,30 @@ function renderHome() {
   const shownCliProjects = S.showAllCliProjects ? cliProjectCards : cliProjectCards.slice(0, HOME_PROJECTS_LIMIT);
 
   let h = "";
-  if (attention.length) h += `<div class="sec">Needs You<span class="n">${attention.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(attention, threads) : attention.map((t) => threadRow(t)).join("")}</div>`;
-  if (running.length) h += `<div class="sec">Running<span class="n">${running.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(running, threads) : running.map((t) => threadRow(t)).join("")}</div>`;
-  if (nativeManual.length) h += `<div class="sec">Groups</div><div class="group">${nativeManual.map((group) => nativeGroupRow(group)).join("")}</div>`;
+  if (activeAll.length) {
+    h += `<div class="sec">Running</div><div class="group">${activeAll.map(homeRunningRowHTML).join("")}</div>`;
+  }
+  if (recent.length || filter !== "all") {
+    h += `<div class="sec with-filter"><span>Recent</span>${recentFilterHTML()}</div>`;
+    if (recent.length) {
+      const shownRecent = recent.slice(0, S.recentLimit);
+      h += `<div class="group">${window.sessionTreeRows ? sessionTreeRows(shownRecent, filteredThreads, { chevron: true }) : shownRecent.map((t) => threadRow(t, { chevron: true })).join("")}` +
+        (recent.length > S.recentLimit ? `<button class="show-more" data-x="recent">Show More</button>` : "") + "</div>";
+    } else {
+      h += `<div class="empty"><b>No ${esc(providerName(filter))} Chats</b>Switch the filter to All Agents or start a new chat.</div>`;
+    }
+  }
   if (userProjectCards.length) {
-    h += `<div class="sec">Projects<span class="n">${userProjectCards.length}</span></div><div class="group">` +
+    h += `<div class="sec">Projects</div><div class="group">` +
       shownProjects.map(projectCardHTML).join("") +
       (userProjectCards.length > HOME_PROJECTS_LIMIT ? `<button class="show-more" data-x="projects">${S.showAllProjects ? "Show Fewer" : `Show All ${userProjectCards.length} Projects`}</button>` : "") + "</div>";
   }
-  if (pinned.length) {
-    h += `<button class="sec ${S.pinnedClosed ? "closed" : ""}" data-x="pinned">Pinned<span class="n">${pinned.length}</span>${I.down}</button>`;
-    if (!S.pinnedClosed) h += `<div class="group">${pinned.map((t) => threadRow(t)).join("")}</div>`;
+  if (nativeManual.length) {
+    h += `<div class="sec">Groups</div><div class="group">${nativeManual.map((group) => nativeGroupRow(group)).join("")}</div>`;
   }
-  if (recent.length) {
-    h += `<div class="sec">Recent<span class="n">${recent.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(recent.slice(0, S.recentLimit), threads) : recent.slice(0, S.recentLimit).map((t) => threadRow(t)).join("")}` +
-      (recent.length > S.recentLimit ? `<button class="show-more" data-x="recent">Show More</button>` : "") + "</div>";
+  if (pinned.length) {
+    h += `<button class="sec ${S.pinnedClosed ? "closed" : ""}" data-x="pinned">Pinned${I.down}</button>`;
+    if (!S.pinnedClosed) h += `<div class="group">${pinned.map((t) => threadRow(t, { chevron: true })).join("")}</div>`;
   }
   if (cliThreads.length || cliProjectCards.length) {
     const cliSummaryParts = [];
@@ -1288,23 +1386,26 @@ function renderHome() {
     h += `<button type="button" class="sec ${S.cliOpen ? "" : "closed"}" data-x="cli">CLI And Automated<span class="n">${cliSummaryParts.join(", ")}</span>${cliRunBadge}${I.down}</button>`;
     if (S.cliOpen) {
       if (cliProjectCards.length) {
-        h += `<div class="sub-sec">CLI Projects<span class="n">${cliProjectCards.length}</span></div><div class="group">` +
+        h += `<div class="sub-sec">CLI Projects</div><div class="group">` +
           shownCliProjects.map(projectCardHTML).join("") +
           (cliProjectCards.length > HOME_PROJECTS_LIMIT ? `<button class="show-more" data-x="cli-projects">${S.showAllCliProjects ? "Show Fewer" : `Show All ${cliProjectCards.length} Projects`}</button>` : "") + "</div>";
       }
       if (cliThreads.length) {
-        h += `<div class="sub-sec">CLI Chats<span class="n">${cliThreads.length}</span></div><div class="group">${window.sessionTreeRows ? sessionTreeRows(cliThreads.slice(0, S.cliRecentLimit), threads) : cliThreads.slice(0, S.cliRecentLimit).map((t) => threadRow(t)).join("")}` +
+        h += `<div class="sub-sec">CLI Chats</div><div class="group">${window.sessionTreeRows ? sessionTreeRows(cliThreads.slice(0, S.cliRecentLimit), filteredThreads, { chevron: true }) : cliThreads.slice(0, S.cliRecentLimit).map((t) => threadRow(t, { chevron: true })).join("")}` +
           (cliThreads.length > S.cliRecentLimit ? `<button class="show-more" data-x="cli-recent">Show More</button>` : "") + "</div>";
       }
     }
   }
-  if (!threads.length) {
+  if (!allProvThreads.length && !userProjectCards.length) {
     const c = [...conns.values()].find((c) => S.machine === "all" || c.s.id === S.machine);
-    const unavailable = c?.ok && c.helloReceived && !providerSupported(S.provider);
-    h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : unavailable ? `${esc(providerName(S.provider))} Is Unavailable` : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : unavailable ? `Install or sign in to ${esc(providerName(S.provider))} on this computer and restart fastcontrol.` : "Make sure fastcontrol is running and this phone can reach it."}</div>`;
+    h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : "Make sure fastcontrol is running and this phone can reach it."}</div>`;
   }
   list.innerHTML = h;
 }
+$("home-list").addEventListener("change", (e) => {
+  const sel = e.target.closest?.("[data-home-filter]");
+  if (sel && sel.value) setAgentFilter(sel.value);
+});
 $("home-list").addEventListener("click", (e) => {
   if (e.target.closest("[data-scan-qr]")) {
     try { Native?.scanPairingQr?.(); } catch {}
@@ -1314,7 +1415,11 @@ $("home-list").addEventListener("click", (e) => {
   const native = e.target.closest("[data-native-group]");
   if (native) { if (typeof pushNavSnapshot === "function") pushNavSnapshot(); openNativeGroup(native.dataset.server, native.dataset.nativeGroup, true, native.dataset.groupProvider); return; }
   const r = e.target.closest("[data-id]");
-  if (r) { openThread(r.dataset.sid, r.dataset.id, true, r.dataset.provider); return; }
+  if (r) {
+    openThread(r.dataset.sid, r.dataset.id, true, r.dataset.provider);
+    if (r.dataset.swarm) window.openSwarm?.(r.dataset.sid, r.dataset.id, true, r.dataset.provider, "graph");
+    return;
+  }
   const p = e.target.closest("[data-cwd]");
   if (p) { openProject(p.dataset.cwd, true); return; }
   const x = e.target.closest("[data-x]");
@@ -1324,7 +1429,7 @@ $("home-list").addEventListener("click", (e) => {
   if (x.dataset.x === "cli") S.cliOpen = !S.cliOpen;
   if (x.dataset.x === "cli-recent") S.cliRecentLimit += 40;
   if (x.dataset.x === "pinned") { S.pinnedClosed = !S.pinnedClosed; store.set("pinnedClosed", S.pinnedClosed); }
-  if (x.dataset.x === "recent") S.recentLimit += 60;
+  if (x.dataset.x === "recent") S.recentLimit += 20;
   renderHome();
 });
 setInterval(() => { if (S.view !== "thread" && document.visibilityState === "visible") scheduleRender(); }, 30000);
@@ -1340,12 +1445,13 @@ function openProject(cwd, push) {
   $("p-search").value = "";
   for (const [id, c] of conns) {
     if (S.machine !== "all" && S.machine !== id) continue;
-    if (S.provider === "all") {
+    const filter = S.agentFilter || "all";
+    if (filter === "all") {
       for (const p of PROVIDERS) {
         if (p === "codex" ? c.capabilities?.codex !== false : !!c.capabilities?.[p]) c.send({ op: "project", cwd, provider: p });
       }
     } else {
-      c.send({ op: "project", cwd });
+      c.send({ op: "project", cwd, provider: filter });
     }
   }
   show("project");
@@ -4146,6 +4252,33 @@ const SHEETS = {
     };
   },
 
+  computers(sh) {
+    const draw = () => {
+      const multi = S.servers.length > 1;
+      const rows = S.servers.map((s) => {
+        const c = conns.get(s.id);
+        const healthy = c?.ok && c.state !== "wait";
+        const detail = healthy ? "" : computerStatus(c);
+        const side = S.machine === s.id ? I.check : `<span class="dot ${computerDotClass(c)}"></span>`;
+        return mi("m:" + s.id, I.mac, s.name || hostOf(s.url), detail, side);
+      }).join("");
+      const allRow = multi ? mi("m:all", I.mac, "All Computers", "", S.machine === "all" ? I.check : "") : "";
+      const activeId = activeMacId();
+      const panelRow = activeId && typeof window.openPanel === "function" ? mi("panel:" + activeId, I.mac, `Open ${serverName(activeId)} Control Panel`, "", I.chev) : "";
+      const addRow = mi("add", I.plus, "Add Computer", "", I.chev);
+      sh.innerHTML = `<div class="grip"></div><h2>Computers</h2>${rows}${allRow}${panelRow}${addRow}`;
+    };
+    S.redraw = draw;
+    draw();
+    sh.onclick = (event) => {
+      const button = event.target.closest("[data-act]");
+      if (!button) return;
+      const act = button.dataset.act;
+      if (act === "add") { closeSheet(true); openSheet("macs"); return; }
+      if (act.startsWith("panel:")) { window.openPanel?.(act.slice(6), true); return; }
+      if (act.startsWith("m:")) { closeSheet(true); setHomeMachine(act.slice(2)); }
+    };
+  },
   macs(sh) {
     const notifyItems = [
       { key: "completed", title: "Turn Completed", desc: "Notify When An Agent Finishes A Turn" },

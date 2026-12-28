@@ -5,32 +5,33 @@ window.treeChildLimits = window.treeChildLimits || new Map();
 
 const liveSubsessionPrefetchAt = new Map();
 
-window.nativeGroupsFor = () => {
+window.nativeGroupsFor = (filter = S.agentFilter || S.provider) => {
   const groups = [];
   for (const [server, c] of conns) {
     if (S.machine !== "all" && S.machine !== server) continue;
-    if (S.provider === "all") {
+    if (filter === "all") {
       for (const p of PROVIDERS) {
         const glist = c.byProvider?.[p]?.groups || store.get("groups:" + server + ":" + p, []);
         for (const group of glist) groups.push({ ...group, server, provider: p });
       }
     } else {
-      for (const group of c.groups || []) groups.push({ ...group, server, provider: S.provider });
+      const glist = c.byProvider?.[filter]?.groups || (S.provider === filter ? c.groups : []) || store.get("groups:" + server + ":" + filter, []);
+      for (const group of glist) groups.push({ ...group, server, provider: filter });
     }
   }
   return groups.sort((a, b) => (a.order || 0) - (b.order || 0) || a.name.localeCompare(b.name));
 };
 window.nativeGroupRow = group => {
   const multi = S.servers.length > 1 && S.machine === "all";
-  const allAgents = S.provider === "all" && group.provider && group.provider !== "all";
+  const allAgents = ((S.view === "home" || S.view === "project") ? S.agentFilter === "all" : S.provider === "all") && group.provider && group.provider !== "all";
   const bits = [];
   if (group.attention) bits.push('<span class="badge need"><span class="dot"></span>Needs You</span>');
   else if (group.running) bits.push(`<span class="badge run"><span class="dot"></span>${group.running} Running</span>`);
   if (allAgents) bits.push(`<span class="badge agent">${providerLogoSVG(group.provider, "agent-ico xs")}${esc(providerShortName(group.provider))}</span>`);
   if (typeof group.count === "number" && group.count > 0) bits.push(`<span>${group.count} ${group.count === 1 ? "Chat" : "Chats"}</span>`);
   if (multi || !bits.length) bits.push(`<span>${esc(serverName(group.server))}</span>`);
-  const when = group.recency ? `<span class="when">${ago(group.recency)}</span>` : I.chev;
-  return `<button class="row proj" data-native-group="${esc(group.id)}" data-server="${esc(group.server)}" data-group-provider="${esc(group.provider || S.provider)}">${I.folder}<span class="main"><span class="t">${esc(group.name)}</span><span class="s">${bits.join("")}</span></span>${when}</button>`;
+  const when = group.recency ? `<span class="when">${ago(group.recency)}</span>` : "";
+  return `<button class="row proj" data-native-group="${esc(group.id)}" data-server="${esc(group.server)}" data-group-provider="${esc(group.provider || S.provider)}">${I.folder}<span class="main"><span class="t">${esc(group.name)}</span><span class="s">${bits.join("")}</span></span>${when}<span class="row-chev">${I.chev}</span></button>`;
 };
 
 function renderSubsessionRow(parent, agent, provider) {

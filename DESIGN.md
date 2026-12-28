@@ -14,10 +14,10 @@ The palette is neutral gray with ink as the only action color. The typeface is U
 |---|---|
 | Below 600 | One pane, 16 outer margin |
 | 600 to 839 | One pane, 24 outer margin |
-| 840 to 1199 | Control Panel uses two columns: fluid main and 360 side |
-| 1200 and up | Control Panel uses three columns: 240 computers, fluid main, 360 side |
+| 840 to 1199 | Home and Control Panel use two columns: fluid main and 360 side |
+| 1200 and up | Home and Control Panel use three columns: 240 computers, fluid main, 360 side |
 
-- Reading and list views cap at 760 and center. Only the Control Panel widens.
+- Reading, Project, Thread, and Swarm views cap at 760 and center. Home and Control Panel widen to fill the window.
 - Column gap and outer margin are 24 from 840 up.
 - Reference sizes for review are 360x800, 390x844, and 1440x900.
 - Two older component breakpoints stay until those screens are redesigned: 620 for the Usage columns, and 680 height for the agent picker.
@@ -113,7 +113,10 @@ Cursor Highlight is the only glow. It is drawn on the video to locate the pointe
 
 ## Components
 
-- **Buttons:** one filled primary per view. Each label names the action, such as Open Live Screen.
+- **Home Top Bar:** Computer switcher on the left (`m5p` or `All Computers`) opening a computer picker sheet; on the right, a high-contrast Screen button beside Search and Settings. When ready on Android, the Screen button is the single filled primary button on Home (`--act` on `--act-ink`, 44px minimum target, crisp monitor icon and label, zero glow or gradient). When Screen Recording or Accessibility permission is missing, it shifts to a neutral raised surface with an amber dot and opens Control Panel. When the target Mac is offline or connecting, it shows Reconnect or Connecting with the matching status dot. It hides on desktop browsers and legacy hosts without screen capability. In `All Computers` mode, it targets the last-selected Mac in one tap.
+- **Home Body And Filter:** Running appears first across all providers (Antigravity swarms with a live green dot and `Swarm, N Working`, Codex, Claude Code, and Grok), Needs You first, then newest, ignoring the agent filter. Recent appears next with a right-aligned `All Agents` filter in its section header (persisted independently of active chat provider). Projects appear below Recent, capped at three with Show All. Section headings carry no vanity counts.
+- **Home Thumb Dock:** One compact 56px row on mobile and tablet widths with Voice Call, Dictate, Controls, and New Chat as neutral raised keys while the top Screen button is filled primary. On browsers and legacy hosts without voice or screen capability, Voice Call and Dictate hide and New Chat becomes the single filled primary button.
+- **Buttons:** one filled primary per view. Each label names the action, such as Open Live Screen or New Chat.
 - **Booleans:** always a switch, and the whole row toggles it.
 - **Choices:** a segmented control for two or three short options, and a select for longer lists.
 - **Rows that navigate:** the whole row is the target, with a trailing chevron visible before hover.

@@ -76,7 +76,7 @@ test("HTML, CSS, service worker, and guardrails support 3-provider Antigravity l
   assert.match(htmlSource, /data-provider="antigravity"/);
   assert.match(htmlSource, /id="slash-menu"/);
   assert.match(htmlSource, /Usage And Limits/);
-  assert.match(swSource, /const CACHE = "fastcontrol-v36";/);
+  assert.match(swSource, /const CACHE = "fastcontrol-v37";/);
   assert.match(cssSource, /\.slash-menu\s*\{\s*position:\s*absolute;/);
   assert.match(cssSource, /\.usage-providers\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.match(cssSource, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
@@ -149,7 +149,7 @@ test("Antigravity capability gating, provider switching, and Choose Agent sheet"
   const logoStart = appSource.indexOf("const AGENT_LOGOS =");
   const logoEnd = appSource.indexOf("// ------------------------------------------------------------------ state --");
   const selStart = appSource.indexOf("function selectProvider(");
-  const selEnd = appSource.indexOf("$('provider-switch').onclick=");
+  const selEnd = appSource.indexOf("const providerSwitchEl =");
   const provStart = appSource.indexOf(" providers(sh) {");
   const provEnd = appSource.indexOf("  image(sh,", provStart);
   vm.runInContext(

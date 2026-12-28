@@ -12,8 +12,10 @@ const PANEL_ICONS = {
   phoneEnd: svg('<path d="M3 14c5-5 13-5 18 0l-2.5 3-4-1.5V13a13 13 0 00-5 0v2.5l-4 1.5z"/>'),
   mic: svg('<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10v2a7 7 0 0014 0v-2M12 19v3M8 22h8"/>'),
   retry: svg('<path d="M20 8a8 8 0 10.2 7M20 3v5h-5"/>'),
+  screen: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+  sliders: svg('<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/>'),
 };
-const panelState = { data: new Map(), errors: new Map(), pending: new Map(), saving: new Map(), showAll: false, dictating: "", html: {}, removed: null, wasOk: null };
+const panelState = { data: new Map(), errors: new Map(), pending: new Map(), saving: new Map(), showAll: false, dictating: "", html: {}, homeUsageLoaded: new Set(), removed: null, wasOk: null };
 let voiceCallState = { active: false, server: "", listening: false, running: false, text: "" };
 let screenPrefs = null, coveredPlace = null;
 
@@ -62,8 +64,10 @@ window.onHostHello = (connection) => {
   // A restarted relay counts revisions from the start again.
   const known = panelState.data.get(connection.s.id);
   if (known) panelState.data.set(connection.s.id, { ...known, rev: 0 });
+  panelState.homeUsageLoaded.delete(connection.s.id);
   window.refreshScreenButtons();
   if (S.view === "panel" && S.panelServer === connection.s.id) { requestPanelThreads(connection.s.id); loadPanel(connection.s.id); }
+  else if (S.view === "home" && connection.s.id === homeTargetId()) { loadPanel(connection.s.id); scheduleRender(); }
 };
 function requestPanelThreads(id) {
   const c = conns.get(id);
@@ -193,9 +197,11 @@ function connectionHTML(id) {
   const c = conns.get(id), server = S.servers.find((s) => s.id === id);
   if (!server) return "";
   const mac = !server.platform || server.platform === "darwin", browserPhone = !Native && /Android/.test(navigator.userAgent || "");
+  const canPin = nativeScreen() && typeof Native.pinScreenShortcut === "function" && (!Native.canPinScreenShortcut || Native.canPinScreenShortcut()) && hostCan(id, "screen");
   const link = `fastcontrol://pair?url=${encodeURIComponent(server.url)}&t=${encodeURIComponent(server.token)}&name=${encodeURIComponent(server.name || "")}${server.pin ? "&pin=" + server.pin : ""}`;
   return `<h2>Connection</h2><div class="group">` +
     (c?.ok ? `<button type="button" class="panel-row" data-do="reconnect">${PANEL_ICONS.retry}<span class="panel-copy"><span class="panel-title">Reconnect</span><span class="panel-address">${esc(c.base)}</span></span></button>` : "") +
+    (canPin ? `<button type="button" class="panel-row" data-do="pin-shortcut">${PANEL_ICONS.screen}<span class="panel-copy"><span class="panel-title">Add Home Screen Shortcut</span></span></button>` : "") +
     (mac ? `<button type="button" class="panel-row" data-do="copy" title="Run It in Terminal on This Mac">${I.copy}<span class="panel-copy"><span class="panel-title">Copy Recovery Command</span></span></button>` : "") +
     (browserPhone ? `<a class="panel-row" href="${esc(link)}">${I.share}<span class="panel-copy"><span class="panel-title">Open In App</span></span></a>` : "") +
     `<button type="button" class="panel-row danger" data-do="remove">${I.trash}<span class="panel-copy"><span class="panel-title">Remove Computer</span></span></button></div>`;
@@ -243,13 +249,181 @@ function refreshPanel(id) {
   if (S.view === "panel" && (!id || id === S.panelServer || !conns.get(S.panelServer)?.ok)) scheduleRender();
   if (S.view === "home") scheduleRender();
 }
-window.renderHostBar = () => {
-  const bar = $("hostbar"), id = S.machine !== "all" ? S.machine : S.servers.length === 1 ? S.servers[0].id : "";
+function homeTargetId() {
+  if (typeof window.activeMacId === "function") return window.activeMacId();
+  if (S.machine && S.machine !== "all" && S.servers.some((s) => s.id === S.machine)) return S.machine;
+  if (S.lastMac && S.servers.some((s) => s.id === S.lastMac)) return S.lastMac;
+  return S.servers.find((s) => conns.get(s.id)?.ok)?.id || S.servers[0]?.id || "";
+}
+function homeNavHTML() {
+  if (!S.servers.length) return "";
+  const allRow = S.servers.length > 1
+    ? `<button type="button" class="panel-row${S.machine === "all" ? " on" : ""}" data-home-computer="all"${S.machine === "all" ? ' aria-current="page"' : ""}>${I.mac}<span class="panel-copy"><span class="panel-title">All Computers</span></span></button>`
+    : "";
+  const rows = S.servers.map((s) => `<button type="button" class="panel-row${S.machine === s.id ? " on" : ""}" data-home-computer="${esc(s.id)}"${S.machine === s.id ? ' aria-current="page"' : ""}>${I.mac}<span class="panel-copy"><span class="panel-title">${esc(serverName(s.id))}</span></span><span class="dot ${computerDotClass(conns.get(s.id))}"></span></button>`).join("");
+  return `<section class="panel-sec"><h2>Computers</h2><div class="group">${allRow}${rows}<button type="button" class="panel-row" data-do="add">${I.plus}<span class="panel-copy"><span class="panel-title">Add Computer</span></span></button></div></section>`;
+}
+function homeSideHTML(id, screenPrimary) {
+  if (!id) return "";
+  const c = conns.get(id), server = S.servers.find((s) => s.id === id);
+  const newChatBtn = `<button type="button" class="btn${screenPrimary ? "" : " primary"}" data-do="new-chat">${I.plus}New Chat</button>`;
+  const panelBtn = `<button type="button" class="btn" data-do="open-panel">${PANEL_ICONS.sliders}Control Panel</button>`;
+  const offline = c && !c.ok ? offlineHTML(id, c, server) : "";
+  const actionsBlock = `<section class="panel-sec home-side-actions">${offline || (newChatBtn + panelBtn)}</section>`;
+  const ctl = controlsHTML(id);
+  const lim = limitsHTML(id);
+  return actionsBlock + (ctl ? `<section class="panel-sec">${ctl}</section>` : "") + (lim ? `<section class="panel-sec">${lim}</section>` : "");
+}
+function ensureHomeData(id) {
+  if (!id) return;
+  const c = conns.get(id);
+  if (!c?.ok) return;
+  if (c.hostCaps && !panelState.data.has(id) && !panelState.pending.has(id) && !panelState.errors.has(id)) {
+    loadPanel(id);
+  }
+  if (!panelState.homeUsageLoaded.has(id)) {
+    panelState.homeUsageLoaded.add(id);
+    for (const provider of PROVIDERS) {
+      if (provider === "codex" ? c.capabilities?.codex !== false : !!c.capabilities?.[provider]) {
+        readUsage(id, false, provider).then(() => refreshPanel(id));
+      }
+    }
+  }
+}
+window.renderHomeChrome = () => {
+  if (S.servers.length === 1 && S.machine === "all") {
+    S.machine = S.servers[0].id;
+    S.lastMac = S.servers[0].id;
+  }
+  const id = homeTargetId();
   const c = id && conns.get(id);
-  const state = c && !(c.ok && c.state !== "wait") ? `<span class="hostbar-state"><span class="dot ${computerDotClass(c)}"></span>${c.state === "wait" ? "Connecting" : c.state === "rejected" ? "Pairing Token Rejected" : "Offline"}</span>` : "";
-  const html = c ? `<button type="button" class="hostbar-main" data-host-panel="${esc(id)}" aria-label="${esc(serverName(id))}, Control Panel" title="Control Panel">${I.mac}<span class="hostbar-copy"><span class="hostbar-name">${esc(serverName(id))}</span>${state}</span>${I.chev}</button>${canOpenScreen(id) ? `<button type="button" class="hostbar-screen" data-host-screen="${esc(id)}" aria-label="Open Live Screen">Live Screen</button>` : ""}` : "";
-  if (panelState.html.host !== html) { panelState.html.host = html; bar.innerHTML = html; }
+  if (id) ensureHomeData(id);
+
+  // 1. Top-left computer switcher
+  const switcher = $("computer-switch");
+  if (switcher) {
+    let swHtml = '<span class="computer-switch-name">FastControl</span>';
+    let swLabel = "Add Computer";
+    if (S.servers.length) {
+      if (S.machine === "all") {
+        swHtml = `<span class="computer-switch-name">All Computers</span>${I.down}`;
+        swLabel = "Switch Computer, All Computers";
+      } else {
+        const mc = conns.get(S.machine);
+        const dot = mc && !(mc.ok && mc.state !== "wait") ? `<span class="dot ${computerDotClass(mc)}"></span>` : "";
+        swHtml = `${dot}<span class="computer-switch-name">${esc(serverName(S.machine))}</span>${I.down}`;
+        swLabel = `Switch Computer, ${serverName(S.machine)}`;
+      }
+    }
+    if (panelState.html.switcher !== swHtml) {
+      panelState.html.switcher = swHtml;
+      switcher.innerHTML = swHtml;
+      switcher.setAttribute("aria-label", swLabel);
+    }
+  }
+
+  // 2. Top-right Screen button (single filled primary on Android when ready)
+  const screenBtn = $("home-screen-btn");
+  let screenPrimary = false;
+  if (screenBtn) {
+    const data = id ? panelState.data.get(id) : null;
+    const perms = data?.screen?.permissions || {};
+    const permMissing = !!(data?.screen && (perms.screenRecording === false || perms.accessibility === false));
+    let showBtn = false, btnHtml = "", btnAct = "", btnLabel = "Open Live Screen", btnDisabled = false;
+    if (nativeScreen() && id && c) {
+      if (!c.ok) {
+        showBtn = true;
+        const waiting = c.state === "wait";
+        btnDisabled = waiting;
+        btnAct = "reconnect";
+        btnLabel = waiting ? `Connecting To ${serverName(id)}` : `Reconnect ${serverName(id)}`;
+        btnHtml = `<span class="dot ${computerDotClass(c)}"></span><span>${waiting ? "Connecting" : "Reconnect"}</span>`;
+      } else if (hostCan(id, "screen")) {
+        showBtn = true;
+        if (permMissing) {
+          btnAct = "panel";
+          btnLabel = `Allow Screen Permission On ${serverName(id)}`;
+          btnHtml = `<span class="dot wait"></span>${PANEL_ICONS.screen}<span>Screen</span>`;
+        } else {
+          screenPrimary = true;
+          btnAct = "screen";
+          btnLabel = `Open Live Screen On ${serverName(id)}`;
+          btnHtml = `${PANEL_ICONS.screen}<span>Screen</span>`;
+        }
+      }
+    }
+    screenBtn.classList.toggle("hidden", !showBtn);
+    screenBtn.classList.toggle("primary", screenPrimary);
+    screenBtn.disabled = btnDisabled;
+    if (showBtn) {
+      screenBtn.dataset.homeScreenAct = btnAct;
+      screenBtn.dataset.homeScreenTarget = id;
+      screenBtn.setAttribute("aria-label", btnLabel);
+      screenBtn.setAttribute("title", btnLabel);
+      if (panelState.html.homeScreen !== btnHtml) {
+        panelState.html.homeScreen = btnHtml;
+        screenBtn.innerHTML = btnHtml;
+      }
+    }
+  }
+
+  // 3. Compact 56px bottom dock (strictly one filled primary on Home)
+  const dock = $("home-dock");
+  if (dock) {
+    const hasServers = S.servers.length > 0;
+    dock.classList.toggle("hidden", !hasServers);
+    const callBtn = $("dock-call"), dictBtn = $("dock-dictate"), ctlBtn = $("dock-controls"), askBtn = $("ask");
+    const showCall = !!(hasServers && nativeScreen() && Native.startVoiceCall && hostCan(id, "freefall"));
+    const showDict = !!(hasServers && nativeScreen() && Native.startMacDictation && hostCan(id, "voice"));
+    const showCtl = !!(hasServers && id);
+    if (callBtn) {
+      const mine = voiceCallState.active && voiceCallState.server === id;
+      callBtn.classList.toggle("hidden", !showCall);
+      callBtn.setAttribute("aria-pressed", String(mine));
+      callBtn.setAttribute("aria-label", mine ? "End Voice Call" : "Start Voice Call");
+      const html = `${mine ? PANEL_ICONS.phoneEnd : PANEL_ICONS.phone}<span>${mine ? "End Call" : "Voice Call"}</span>`;
+      if (panelState.html.dockCall !== html) { panelState.html.dockCall = html; callBtn.innerHTML = html; }
+    }
+    if (dictBtn) {
+      const dictating = panelState.dictating === id;
+      dictBtn.classList.toggle("hidden", !showDict);
+      dictBtn.setAttribute("aria-pressed", String(dictating));
+      dictBtn.setAttribute("aria-label", dictating ? "Finish Dictation" : "Dictate To Mac");
+      const html = `${PANEL_ICONS.mic}<span>${dictating ? "Finish" : "Dictate"}</span>`;
+      if (panelState.html.dockDict !== html) { panelState.html.dockDict = html; dictBtn.innerHTML = html; }
+    }
+    if (ctlBtn) {
+      ctlBtn.classList.toggle("hidden", !showCtl);
+      ctlBtn.setAttribute("aria-label", id ? `Open ${serverName(id)} Control Panel` : "Control Panel");
+      const html = `${PANEL_ICONS.sliders}<span>Controls</span>`;
+      if (panelState.html.dockCtl !== html) { panelState.html.dockCtl = html; ctlBtn.innerHTML = html; }
+    }
+    if (askBtn) {
+      askBtn.classList.toggle("primary", hasServers && !screenPrimary);
+    }
+    const visibleCount = (showCall ? 1 : 0) + (showDict ? 1 : 0) + (showCtl ? 1 : 0) + (hasServers ? 1 : 0);
+    dock.classList.toggle("compact-pair", visibleCount <= 2);
+  }
+
+  // 4. Desktop rails (240px Computers rail + 360px Controls and Weekly Limits rail)
+  const nav = $("home-nav");
+  if (nav) {
+    const html = homeNavHTML();
+    if (panelState.html.homeNav !== html) { panelState.html.homeNav = html; nav.innerHTML = html; }
+  }
+  const side = $("home-side");
+  if (side) {
+    const html = homeSideHTML(id, screenPrimary);
+    if (panelState.html.homeSide !== html) {
+      const active = side.contains(document.activeElement) ? document.activeElement : null;
+      const find = active && ["switch", "seg", "select", "do"].map((k) => active.dataset?.[k] && `[data-${k}="${CSS.escape(active.dataset[k])}"]${active.dataset.value ? `[data-value="${CSS.escape(active.dataset.value)}"]` : ""}`).find(Boolean);
+      panelState.html.homeSide = html;
+      side.innerHTML = html;
+      if (find) side.querySelector(find)?.focus({ preventScroll: true });
+    }
+  }
 };
+window.renderHostBar = window.renderHomeChrome;
 
 // ------------------------------------------------------------- navigation --
 
@@ -381,46 +555,80 @@ function panelAction(button, id) {
     case "speech": openSheet("speech", { server: id, panel: true }); break;
     case "usage": openUsage(id); break;
     case "copy": copyText('bash "$HOME/.fastcontrol/repair.command"'); break;
+    case "pin-shortcut":
+      try {
+        if (Native?.pinScreenShortcut?.(id)) toast("Shortcut Ready To Pin");
+        else toast("Could Not Pin Shortcut");
+      } catch { toast("Could Not Pin Shortcut"); }
+      break;
+    case "new-chat": $("ask")?.click?.(); break;
+    case "open-panel": window.openPanel?.(id, true); break;
     case "add": openSheet("macs"); break;
     case "remove": removeComputer(id); break;
   }
 }
-$("panel-body").addEventListener("click", (event) => {
-  const id = S.panelServer, hit = (selector) => event.target.closest(selector);
-  const action = hit("[data-do]");
-  if (action) { panelAction(action, id); return; }
-  const toggle = hit("[data-switch]");
-  if (toggle) { changeSetting(id, toggle.dataset.switch, toggle.getAttribute("aria-checked") !== "true"); return; }
-  const segment = hit("[data-seg]");
-  if (segment) { if (segment.getAttribute("aria-checked") !== "true") changeSetting(id, segment.dataset.seg, segment.dataset.value); return; }
-  if (hit("[data-run-more]")) { panelState.showAll = !panelState.showAll; renderPanel(); return; }
-  const computer = hit("[data-computer]");
-  if (computer) { if (computer.dataset.computer !== id) window.openPanel(computer.dataset.computer, false); return; }
-  const run = hit("[data-run]");
-  if (!run) return;
-  const provider = run.dataset.provider, thread = run.dataset.run;
-  openThread(id, thread, true, provider);
-  if (run.dataset.swarm) window.openSwarm?.(id, thread, true, provider, "graph");
+function bindPanelEvents(container, getId, isHomeSide = false) {
+  if (!container) return;
+  container.addEventListener("click", (event) => {
+    const id = getId(), hit = (selector) => event.target.closest(selector);
+    const action = hit("[data-do]");
+    if (action) { panelAction(action, id); return; }
+    const toggle = hit("[data-switch]");
+    if (toggle) { changeSetting(id, toggle.dataset.switch, toggle.getAttribute("aria-checked") !== "true"); return; }
+    const segment = hit("[data-seg]");
+    if (segment) { if (segment.getAttribute("aria-checked") !== "true") changeSetting(id, segment.dataset.seg, segment.dataset.value); return; }
+    if (!isHomeSide && hit("[data-run-more]")) { panelState.showAll = !panelState.showAll; renderPanel(); return; }
+    const computer = hit("[data-computer]");
+    if (computer) { if (computer.dataset.computer !== id) window.openPanel(computer.dataset.computer, false); return; }
+    const run = hit("[data-run]");
+    if (!run) return;
+    const provider = run.dataset.provider, thread = run.dataset.run;
+    openThread(id, thread, true, provider);
+    if (run.dataset.swarm) window.openSwarm?.(id, thread, true, provider, "graph");
+  });
+  container.addEventListener("change", (event) => {
+    const key = event.target.dataset?.select;
+    if (key && event.target.value) changeSetting(getId(), key, event.target.value);
+  });
+  // Arrow keys move between segments, as a radio group should.
+  container.addEventListener("keydown", (event) => {
+    const segment = event.target.closest?.("[data-seg]"), step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (!segment || !step) return;
+    event.preventDefault();
+    const options = [...segment.parentElement.querySelectorAll("[data-seg]:not(:disabled)")];
+    const next = options[(options.indexOf(segment) + step + options.length) % options.length];
+    next.focus(); next.click();
+  });
+}
+bindPanelEvents($("panel-body"), () => S.panelServer, false);
+bindPanelEvents($("home-side"), () => homeTargetId(), true);
+$("home-nav")?.addEventListener("click", (event) => {
+  const add = event.target.closest("[data-do='add']");
+  if (add) { openSheet("macs"); return; }
+  const comp = event.target.closest("[data-home-computer]");
+  if (comp) window.setHomeMachine?.(comp.dataset.homeComputer);
 });
-$("panel-body").addEventListener("change", (event) => {
-  const key = event.target.dataset?.select;
-  if (key && event.target.value) changeSetting(S.panelServer, key, event.target.value);
+$("home-screen-btn")?.addEventListener("click", () => {
+  const btn = $("home-screen-btn");
+  const id = btn.dataset.homeScreenTarget || homeTargetId();
+  const act = btn.dataset.homeScreenAct;
+  if (act === "screen") openLiveScreen(id);
+  else if (act === "panel") window.openPanel(id, true);
+  else if (act === "reconnect") {
+    const c = conns.get(id);
+    if (c) { c.paused = false; c.backoff = 300; c.connect(true); }
+  }
 });
-// Arrow keys move between segments, as a radio group should.
-$("panel-body").addEventListener("keydown", (event) => {
-  const segment = event.target.closest?.("[data-seg]"), step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
-  if (!segment || !step) return;
-  event.preventDefault();
-  const options = [...segment.parentElement.querySelectorAll("[data-seg]:not(:disabled)")];
-  const next = options[(options.indexOf(segment) + step + options.length) % options.length];
-  next.focus(); next.click();
+$("home-dock")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-home-do]");
+  if (!btn) return;
+  const id = homeTargetId();
+  if (!id) return;
+  const act = btn.dataset.homeDo;
+  if (act === "controls") window.openPanel(id, true);
+  else if (act === "call" || act === "dictate") panelAction({ dataset: { do: act } }, id);
 });
 $("panel-head").addEventListener("change", (event) => { if (event.target.dataset?.select === "computer") window.openPanel(event.target.value, false); });
-$("hostbar").addEventListener("click", (event) => {
-  const screen = event.target.closest("[data-host-screen]"), main = event.target.closest("[data-host-panel]");
-  if (screen) openLiveScreen(screen.dataset.hostScreen);
-  else if (main) window.openPanel(main.dataset.hostPanel, true);
-});
 $("callbar").addEventListener("click", (event) => { if (event.target.closest("[data-end-call]")) try { Native.endVoiceCall(); } catch {} });
 $("screen-btn").onclick = () => openLiveScreen(S.sid);
 $("swarm-screen").onclick = () => openLiveScreen(S.sid);

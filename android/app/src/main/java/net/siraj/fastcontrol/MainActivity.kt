@@ -487,7 +487,9 @@ class MainActivity : ComponentActivity() {
         )
 
         if (savedInstanceState == null) {
-            if (!handleShareIntent(intent)) {
+            ScreenShortcuts.syncDynamicShortcuts(applicationContext)
+            val launchedScreen = handleScreenShortcutIntent(intent)
+            if (!launchedScreen && !handleShareIntent(intent)) {
                 pendingLaunch = describeIntent(intent)
             }
             webView.loadUrl(START_URL)
@@ -551,6 +553,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         resetBackExit()
+        if (handleScreenShortcutIntent(intent)) {
+            return
+        }
         if (handleShareIntent(intent)) {
             return
         }
@@ -885,6 +890,26 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Turns a launch intent into the JSON string handed to the page by consumeLaunchIntent. */
+    private fun handleScreenShortcutIntent(intent: Intent?): Boolean {
+        intent ?: return false
+        val serverId = when {
+            intent.action == ScreenShortcuts.ACTION_OPEN_SCREEN ->
+                intent.getStringExtra(ScreenShortcuts.EXTRA_SERVER)?.trim()?.ifBlank { null }
+            intent.action == Intent.ACTION_VIEW &&
+                intent.data?.scheme == "fastcontrol" &&
+                intent.data?.host == "screen" ->
+                intent.data?.getQueryParameter("server")?.trim()?.ifBlank { null }
+            else -> return false
+        }
+        ScreenShortcuts.reportUsed(applicationContext, serverId)
+        ScreenShortcuts.syncDynamicShortcuts(applicationContext, serverId)
+        screenController.openScreen(
+            serverId = serverId,
+            origin = ScreenOrigin(view = "home", label = "Back To Home"),
+        )
+        return true
+    }
+
     private fun describeIntent(intent: Intent?): String {
         intent ?: return ""
         val threadJson = describeThreadLaunch(
@@ -1460,6 +1485,8 @@ class MainActivity : ComponentActivity() {
             val codec = obj.optString("codec").ifBlank { null }
             act.runOnUiThread {
                 if (!act.isDestroyed) {
+                    ScreenShortcuts.syncDynamicShortcuts(appContext, serverId)
+                    ScreenShortcuts.reportUsed(appContext, serverId)
                     act.screenController.openScreen(
                         serverId = serverId,
                         origin = origin,
@@ -1471,6 +1498,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun canPinScreenShortcut(): Boolean = ScreenShortcuts.canPin(appContext)
+
+        @JavascriptInterface
+        fun pinScreenShortcut(serverId: String?): Boolean = ScreenShortcuts.requestPin(appContext, serverId)
 
         @JavascriptInterface
         fun closeScreen() = withActivity { act ->
@@ -1689,6 +1722,7 @@ class MainActivity : ComponentActivity() {
             activityRef.get()?.takeIf { !it.isDestroyed }?.let { act ->
                 act.screenIdentityStore.pruneRemovedServers(validIds)
                 act.runOnUiThread {
+                    ScreenShortcuts.syncDynamicShortcuts(appContext)
                     RelayDiscovery.rematchSavedServers(appContext)
                     RelayWatchService.reloadIfRunning()
                 }
