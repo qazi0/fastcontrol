@@ -142,8 +142,13 @@ static void vt_output_callback(void *output_callback_ref_con,
         if (!enc || enc->destroyed.load(std::memory_order_acquire)) {
             return;
         }
-        if (status != noErr || !sample_buf || (info_flags & kVTEncodeInfo_FrameDropped) != 0u) {
+        if (status != noErr) {
             enc->force_idr.store(true, std::memory_order_release);
+            return;
+        }
+        if (!sample_buf || (info_flags & kVTEncodeInfo_FrameDropped) != 0u) {
+            /* Do NOT force an IDR on rate-control frame drops: VideoToolbox keeps its reference
+             * picture intact, whereas forcing an IDR on drop triggers a 100% IDR drop storm. */
             return;
         }
         if (!CMSampleBufferDataIsReady(sample_buf)) {
@@ -309,8 +314,14 @@ static void apply_rate_properties(VTCompressionSessionRef session,
         CFRelease(avg_bps_num);
     }
 
-    int32_t peak_bytes_per_sec = (int32_t)(((uint64_t)bitrate_kbps * 1000u / 8u) * 135u / 100u);
-    double window_sec = 0.5;
+    /* Keep generous 2.0x/1.0s peak burst allowance (512 KB/s floor) matching LightDesk so
+     * non-LLRC/H.264 sessions stay bounded without tripping premature IDR drops. */
+    uint64_t peak_u64 = ((uint64_t)bitrate_kbps * 1000u / 8u) * 2u;
+    if (peak_u64 < 524288u) {
+        peak_u64 = 524288u;
+    }
+    int32_t peak_bytes_per_sec = (int32_t)peak_u64;
+    double window_sec = 1.0;
     CFNumberRef peak_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &peak_bytes_per_sec);
     CFNumberRef win_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
     if (peak_num && win_num) {
@@ -515,7 +526,8 @@ MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
     }
 
     @autoreleasepool {
-        bool want_idr = force_keyframe || enc->force_idr.exchange(false, std::memory_order_acq_rel);
+        bool pending_idr = enc->force_idr.exchange(false, std::memory_order_acq_rel);
+        bool want_idr = force_keyframe || pending_idr;
 
         NSDictionary *frame_props = nil;
         if (want_idr) {

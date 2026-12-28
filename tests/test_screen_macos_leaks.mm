@@ -118,9 +118,10 @@ static void vt_test_output_cb(void *outputCallbackRefCon,
 static void *vt_c_pthread_worker(void *arg) {
     std::atomic<bool> *ok_out = (std::atomic<bool> *)arg;
     bool ok = true;
+    VtFrameCounter ctr;
 
     for (int iter = 0; iter < 20 && ok; iter++) {
-        VtFrameCounter ctr;
+        ctr.emitted.store(0u, std::memory_order_release);
         VTCompressionSessionRef session = NULL;
         OSStatus st = VTCompressionSessionCreate(
             kCFAllocatorDefault,
@@ -454,12 +455,130 @@ static void test_latency_critical_activity_50x_zero_leak(void) {
     CHECK(ok.load(std::memory_order_acquire), "latency-critical activity 50x cycle failed");
 }
 
+/* --- 5. Hardware VideoToolbox 2048x1328 Low-Bitrate (2500 kbps) Zero IDR Drop Storm Test --- */
+struct LowBitrateStats {
+    std::atomic<uint32_t> frames{0};
+    std::atomic<uint32_t> keyframes{0};
+    std::atomic<uint64_t> bytes{0};
+};
+
+static void low_bitrate_frame_cb(void *ctx,
+                                 const uint8_t *annexb_data,
+                                 size_t len,
+                                 uint32_t frame_id,
+                                 uint64_t pts_us,
+                                 MdVideoCodec codec,
+                                 uint16_t width,
+                                 uint16_t height,
+                                 bool is_keyframe,
+                                 uint32_t capture_encode_us) {
+    (void)annexb_data;
+    (void)frame_id;
+    (void)pts_us;
+    (void)codec;
+    (void)width;
+    (void)height;
+    (void)capture_encode_us;
+    if (len > 0u && ctx) {
+        LowBitrateStats *st = (LowBitrateStats *)ctx;
+        st->frames.fetch_add(1u, std::memory_order_relaxed);
+        st->bytes.fetch_add((uint64_t)len, std::memory_order_relaxed);
+        if (is_keyframe) {
+            st->keyframes.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+}
+
+static void *vt_low_bitrate_worker(void *arg) {
+    std::atomic<bool> *ok_out = (std::atomic<bool> *)arg;
+    bool ok = true;
+    @autoreleasepool {
+        CFTypeRef keys[] = {kCVPixelBufferIOSurfacePropertiesKey};
+        CFDictionaryRef empty_dict = CFDictionaryCreate(
+            kCFAllocatorDefault, NULL, NULL, 0,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+        );
+        CFTypeRef vals[] = {empty_dict};
+        CFDictionaryRef pb_attrs = CFDictionaryCreate(
+            kCFAllocatorDefault, keys, vals, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
+        );
+        CFRelease(empty_dict);
+
+        CVPixelBufferRef pb = NULL;
+        CVReturn cv_rc = CVPixelBufferCreate(
+            kCFAllocatorDefault, 2048, 1328,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, pb_attrs, &pb
+        );
+        CFRelease(pb_attrs);
+        if (cv_rc != kCVReturnSuccess || pb == NULL) {
+            ok_out->store(false, std::memory_order_release);
+            return NULL;
+        }
+
+        /* Verify both clean LAN (12 Mbps -> 60/60, 1 keyframe) and weak Wi-Fi floor (2.5 Mbps ->
+         * healthy P-frame continuity with <= 2 keyframes, zero 100% IDR drop storm). */
+        const uint32_t test_kbps[2] = {12000u, 2500u};
+        const uint32_t min_emitted[2] = {58u, 35u};
+        const uint32_t max_kfs[2] = {2u, 2u};
+        LowBitrateStats stats;
+
+        for (int c = 0; c < 2 && ok; ++c) {
+            stats.frames.store(0u, std::memory_order_release);
+            stats.keyframes.store(0u, std::memory_order_release);
+            stats.bytes.store(0u, std::memory_order_release);
+            MdHardwareEncoder *enc = NULL;
+            if (md_hw_encoder_create(MD_CODEC_HEVC, 2048u, 1328u, 30u, test_kbps[c],
+                                     low_bitrate_frame_cb, &stats, &enc) != MD_OK ||
+                enc == NULL) {
+                ok = false;
+                break;
+            }
+            bool enc_ok = true;
+            for (uint32_t i = 0u; i < 60u && enc_ok; ++i) {
+                (void)md_macos_fill_synthetic_code_frame(pb, i);
+                uint64_t pts_us = (uint64_t)i * 33333ULL;
+                if (md_hw_encoder_encode_pixel_buffer(enc, pb, i + 1u, pts_us,
+                                                      pts_us, i == 0u) != MD_OK) {
+                    enc_ok = false;
+                }
+                (void)md_hw_encoder_flush(enc);
+            }
+            md_hw_encoder_destroy(enc);
+
+            uint32_t emitted = stats.frames.load(std::memory_order_relaxed);
+            uint32_t kfs = stats.keyframes.load(std::memory_order_relaxed);
+            uint64_t bytes = stats.bytes.load(std::memory_order_relaxed);
+            uint64_t avg_kbps = (bytes * 8ULL) / 2000ULL;
+            std::printf("  [OK] VT 2048x1328 @ %ukbps: emitted=%u/60 keyframes=%u avg_kbps=%llu\n",
+                        test_kbps[c], emitted, kfs, (unsigned long long)avg_kbps);
+            if (!enc_ok || emitted < min_emitted[c] || kfs < 1u || kfs > max_kfs[c]) {
+                ok = false;
+            }
+        }
+
+        CVPixelBufferRelease(pb);
+    }
+    ok_out->store(ok, std::memory_order_release);
+    return NULL;
+}
+
+static void test_vt_low_bitrate_2048x1328_no_idr_drop_storm(void) {
+    std::atomic<bool> ok{false};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, vt_low_bitrate_worker, &ok) == 0, "pthread_create failed");
+    (void)pthread_join(th, NULL);
+    CHECK(ok.load(std::memory_order_acquire),
+          "VT 2048x1328 @ 2500kbps low-bitrate encode regressed into frame-drop/IDR storm");
+}
+
 int main(void) {
     std::printf("=== macOS ScreenCaptureKit, VideoToolbox, And Autorelease Leak Suite ===\n");
     RUN_TEST(test_direct_cvpixelbuffer_vt_zero_retention);
     RUN_TEST(test_pure_c_pthread_capture_and_autorelease_churn);
     RUN_TEST(test_screen_host_viewer_teardown_10x);
     RUN_TEST(test_latency_critical_activity_50x_zero_leak);
+    RUN_TEST(test_vt_low_bitrate_2048x1328_no_idr_drop_storm);
     std::printf("macOS Screen Leak Results: %d Passed, %d Failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

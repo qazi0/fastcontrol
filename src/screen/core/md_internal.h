@@ -260,6 +260,8 @@ typedef struct MdAbrController {
     uint64_t last_update_us;
     uint64_t last_notify_us;
     uint64_t last_congestion_us;
+    uint8_t congested_streak;
+    uint8_t clean_streak;
     bool ceiling_clamped;
     bool initialized;
 } MdAbrController;

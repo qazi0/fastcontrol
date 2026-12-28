@@ -126,6 +126,7 @@ class ScreenSessionController(
     @Volatile private var nativeExecutor: ExecutorService? = null
     @Volatile private var telemetryJob: Job? = null
     @Volatile private var reconnectJob: Job? = null
+    @Volatile private var dialInProgress: Boolean = false
     @Volatile private var lastOpenParams: OpenParams? = null
     @Volatile private var lastClipboardFromMac: String = ""
     @Volatile private var lastWebStateEmitMs: Long = 0L
@@ -366,6 +367,11 @@ class ScreenSessionController(
         override fun onSessionState(state: Int, telemetry: NativeTelemetry) {
             val cur = _state.value
             if (!cur.visible) return
+            // Ignore transient DISCONNECTED callbacks emitted while discarding a failed fast-path
+            // UDP handle during openScreen(); the active dial loop handles bootstrap fallback.
+            if (dialInProgress && state == MdConstants.STATE_DISCONNECTED) {
+                return
+            }
             val action = stateRouter.route(state, telemetry, cur.firstFrameRendered)
             if (action.releaseHeldInputs) {
                 releaseHeldInputsOnNative()
@@ -392,7 +398,10 @@ class ScreenSessionController(
                 }
             }
             emitScreenStateToWeb(force = true)
-            if (state == MdConstants.STATE_DISCONNECTED && _state.value.visible) {
+            if (state == MdConstants.STATE_CONNECTED) {
+                reconnectJob?.cancel()
+                reconnectJob = null
+            } else if (state == MdConstants.STATE_DISCONNECTED && _state.value.visible) {
                 scheduleAutoReconnect()
             }
         }
@@ -1198,61 +1207,68 @@ class ScreenSessionController(
     ): Int {
         val createLatch = CountDownLatch(1)
         var connectRc = -1
-        submitNative {
-            try {
-                if (!attemptTracker.isCurrent(attemptId)) return@submitNative
-                val handle = ScreenNative.nativeClientCreate(
-                    seeds,
-                    hostPk,
-                    deviceName,
-                    endpoints.map { it.host }.toTypedArray(),
-                    endpoints.map { it.port }.toIntArray(),
-                    endpoints.map { it.pathKind }.toIntArray(),
-                    targetW,
-                    targetH,
-                    targetFps,
-                    maxBitrate,
-                    codecId,
-                    qualityPreset,
-                    0,
-                    false,
-                    true,
-                    seqFloor,
-                    nativeListener,
-                )
-                if (handle == 0L) {
-                    connectRc = -1
-                    return@submitNative
-                }
-                synchronized(lifecycleLock) {
-                    if (!attemptTracker.isCurrent(attemptId)) {
-                        ScreenNative.nativeClientStop(handle)
-                        ScreenNative.nativeClientDestroy(handle)
+        dialInProgress = true
+        try {
+            submitNative {
+                try {
+                    if (!attemptTracker.isCurrent(attemptId)) return@submitNative
+                    val handle = ScreenNative.nativeClientCreate(
+                        seeds,
+                        hostPk,
+                        deviceName,
+                        endpoints.map { it.host }.toTypedArray(),
+                        endpoints.map { it.port }.toIntArray(),
+                        endpoints.map { it.pathKind }.toIntArray(),
+                        targetW,
+                        targetH,
+                        targetFps,
+                        maxBitrate,
+                        codecId,
+                        qualityPreset,
+                        0,
+                        false,
+                        true,
+                        seqFloor,
+                        nativeListener,
+                    )
+                    if (handle == 0L) {
+                        connectRc = -1
                         return@submitNative
                     }
-                    nativeHandle = handle
+                    synchronized(lifecycleLock) {
+                        if (!attemptTracker.isCurrent(attemptId)) {
+                            ScreenNative.nativeClientStop(handle)
+                            ScreenNative.nativeClientDestroy(handle)
+                            return@submitNative
+                        }
+                        nativeHandle = handle
+                    }
+                    connectRc = ScreenNative.nativeClientConnect(handle)
+                    if (connectRc == 0 && attemptTracker.isCurrent(attemptId)) {
+                        val advancedSeq = ScreenNative.nativeClientGetHandshakeSeq(handle)
+                        runCatching { identityStore.advanceHandshakeSeq(server.id, advancedSeq) }
+                        ScreenNative.nativeClientSendWakeDisplay(handle)
+                        ScreenNative.nativeClientRequestWindowList(handle)
+                        ScreenNative.nativeClientRequestIdr(handle)
+                    }
+                } finally {
+                    createLatch.countDown()
                 }
-                connectRc = ScreenNative.nativeClientConnect(handle)
-                if (connectRc == 0 && attemptTracker.isCurrent(attemptId)) {
-                    val advancedSeq = ScreenNative.nativeClientGetHandshakeSeq(handle)
-                    runCatching { identityStore.advanceHandshakeSeq(server.id, advancedSeq) }
-                    ScreenNative.nativeClientSendWakeDisplay(handle)
-                    ScreenNative.nativeClientRequestWindowList(handle)
-                    ScreenNative.nativeClientRequestIdr(handle)
-                }
-            } finally {
-                createLatch.countDown()
             }
+            if (!createLatch.await(timeoutSec, TimeUnit.SECONDS)) {
+                val h = nativeHandle
+                if (h != 0L) ScreenNative.nativeClientStop(h)
+                return -1
+            }
+            return connectRc
+        } finally {
+            dialInProgress = false
         }
-        if (!createLatch.await(timeoutSec, TimeUnit.SECONDS)) {
-            val h = nativeHandle
-            if (h != 0L) ScreenNative.nativeClientStop(h)
-            return -1
-        }
-        return connectRc
     }
 
     private fun discardFailedNativeHandle() {
+        reconnectJob?.cancel()
+        reconnectJob = null
         val h: Long
         synchronized(lifecycleLock) {
             h = nativeHandle
@@ -1342,10 +1358,17 @@ class ScreenSessionController(
                     try {
                         val cur = nativeHandle
                         if (cur != 0L) {
-                            decoder?.resetForResume()
-                            rc = ScreenNative.nativeClientResume(cur, true)
-                            if (rc == 0) {
+                            // Never wipe decoder or re-resume an already-connected transport.
+                            val tel = ScreenNative.nativeClientGetTelemetry(cur)
+                            if (tel != null && tel.sessionState == MdConstants.STATE_CONNECTED) {
                                 ScreenNative.nativeClientRequestIdr(cur)
+                                rc = 0
+                            } else {
+                                decoder?.resetForResume()
+                                rc = ScreenNative.nativeClientResume(cur, true)
+                                if (rc == 0) {
+                                    ScreenNative.nativeClientRequestIdr(cur)
+                                }
                             }
                         }
                     } finally {

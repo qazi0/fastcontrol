@@ -49,7 +49,7 @@
 #define MD_HS_CACHE_TTL_US       10000000ULL /* 10 s Msg 2 retry window */
 #define MD_HOST_INACTIVE_US      20000000ULL /* 20 s host inactivity timeout */
 #define MD_CLIENT_INACTIVE_US    15000000ULL /* 15 s client host-inactivity watchdog */
-#define MD_IDR_COALESCE_US       30000ULL    /* 30 ms IDR callback dedup */
+#define MD_IDR_COALESCE_US       250000ULL   /* 250 ms minimum host IDR spacing */
 
 typedef enum MdClientOpKind {
     MD_OP_NONE = 0,
@@ -291,10 +291,11 @@ static MdStatus md_open_udp_socket(uint16_t bind_port, int *out_fd, uint16_t *ou
         buf_sz = 1024 * 1024;
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     }
-    /* Bound SO_SNDBUF to 256 KB (128 KB fallback) so kernel TX queues never hoard stale video. */
-    buf_sz = 262144;
+    /* Bound SO_SNDBUF to 1 MB (512 KB fallback) so kernel TX queues stay 4x smaller than 4 MB
+     * while holding multiple keyframes cleanly without ENOBUFS mid-keyframe aborts on Wi-Fi. */
+    buf_sz = 1024 * 1024;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz)) != 0) {
-        buf_sz = 131072;
+        buf_sz = 512 * 1024;
         (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     }
 
@@ -430,7 +431,7 @@ static void md_host_request_idr(MdTransport *tr,
     bool fire = false;
     uint32_t cur_rtt = atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
     uint64_t cooldown_us = MD_IDR_COALESCE_US;
-    if (!bypass_coalesce && cur_rtt > 120000u) {
+    if (!bypass_coalesce && cur_rtt > 125000u) {
         uint64_t scaled = (uint64_t)cur_rtt * 2u;
         if (scaled > 1200000u) {
             scaled = 1200000u;
@@ -620,30 +621,40 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
     if (st != MD_OK) {
         return st;
     }
+    if (!tr->shard_pace_has_frame || tr->shard_pace_frame_id != hdr->frame_id) {
+        tr->shard_pace_has_frame = true;
+        tr->shard_pace_frame_id = hdr->frame_id;
+        tr->shard_pace_counter = 0u;
+        tr->shard_pace_accum_us = 0u;
+    }
     st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
-    /* Smooth ABR-scaled micro-pacing for medium and large frames (>= 10 shards) so P-frames
-     * and keyframes spread evenly across Wi-Fi queues without stalling the encoder thread. */
-    if (st == MD_OK && hdr->data_shards >= 10u) {
-        if (!tr->shard_pace_has_frame || tr->shard_pace_frame_id != hdr->frame_id) {
-            tr->shard_pace_has_frame = true;
-            tr->shard_pace_frame_id = hdr->frame_id;
-            tr->shard_pace_counter = 0u;
-            tr->shard_pace_accum_us = 0u;
+    if (st == MD_ERR_BUSY) {
+        /* Briefly retry transient ENOBUFS/EAGAIN within the 1200 us per-frame budget so an IDR
+         * keyframe is never aborted halfway. If a shard still hits ENOBUFS, treat it like a
+         * single air drop so remaining data + FEC parity shards stay in the ring and transmit. */
+        int retries = ((hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u) ? 4 : 1;
+        for (int r = 0; r < retries && st == MD_ERR_BUSY && tr->shard_pace_accum_us < 1200u; ++r) {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 250000L;
+            (void)nanosleep(&ts, NULL);
+            tr->shard_pace_accum_us += 250u;
+            st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
         }
+        if (st == MD_ERR_BUSY) {
+            return MD_OK;
+        }
+    }
+    /* Light ABR-scaled micro-pacing on large frames (> 24 shards) capped at 1200 us/frame so
+     * Wi-Fi bursts stay smooth without blocking tx_mu or the VideoToolbox callback thread. */
+    if (st == MD_OK && hdr->data_shards > 24u) {
         tr->shard_pace_counter += 1u;
         uint32_t cur_kbps = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
-        uint32_t burst_shards = 4u;
-        uint32_t pace_us = 110u;
-        if (cur_kbps == 0u || cur_kbps >= 16000u) {
-            burst_shards = 8u;
-            pace_us = 35u;
-        } else if (cur_kbps >= 6000u) {
-            burst_shards = 6u;
-            pace_us = 60u;
-        }
+        uint32_t burst_shards = (cur_kbps == 0u || cur_kbps >= 10000u) ? 8u : 6u;
+        uint32_t pace_us = (cur_kbps == 0u || cur_kbps >= 10000u) ? 40u : 75u;
         if ((tr->shard_pace_counter % burst_shards) == 0u &&
-            tr->shard_pace_accum_us < 3000u) {
-            uint32_t remain_us = 3000u - tr->shard_pace_accum_us;
+            tr->shard_pace_accum_us < 1200u) {
+            uint32_t remain_us = 1200u - tr->shard_pace_accum_us;
             uint32_t wait_us = (pace_us <= remain_us) ? pace_us : remain_us;
             uint64_t start_us = md_now_us();
             uint64_t deadline = start_us + (uint64_t)wait_us;
@@ -656,7 +667,7 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
                 actual = (uint64_t)wait_us;
             }
             if (actual >= (uint64_t)remain_us) {
-                tr->shard_pace_accum_us = 3000u;
+                tr->shard_pace_accum_us = 1200u;
             } else {
                 tr->shard_pace_accum_us += (uint32_t)actual;
             }
@@ -1884,7 +1895,8 @@ static void md_transport_deliver_ctrl_batch(MdTransport *tr,
             if (tr->is_host && item->kind == MD_CTRL_DISCONNECT) {
                 peer_disconnected = true;
             } else if (tr->is_host && item->kind == MD_CTRL_REQUEST_IDR) {
-                md_host_request_idr(tr, now_us, batch->session_gen, true);
+                /* Always enforce RTT-aware IDR cooldown so lossy Wi-Fi never triggers 15+ IDR/s storms. */
+                md_host_request_idr(tr, now_us, batch->session_gen, false);
             } else {
                 if (tr->is_host && item->kind == MD_CTRL_STREAM_CONFIG) {
                     MdStreamConfig scfg;
@@ -3384,8 +3396,8 @@ MdStatus md_transport_client_request_idr(MdTransport *tr) {
     }
     MdStatus st = MD_OK;
     if (tr->pending_op == MD_OP_NONE) {
-        /* Explicit reliable MD_CTRL_REQUEST_IDR bypasses host's 30ms coalesce filter;
-         * only fall back to NACK hint if reliable queue is saturated. */
+        /* Explicit reliable MD_CTRL_REQUEST_IDR obeys the host RTT-aware IDR cooldown;
+         * fall back to NACK hint if the reliable queue is saturated. */
         st = md_reliable_enqueue(&tr->reliable, MD_CTRL_REQUEST_IDR, NULL, 0u);
         if (st != MD_OK) {
             tr->force_idr_nack_pending = true;

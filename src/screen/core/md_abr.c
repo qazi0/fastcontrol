@@ -9,22 +9,22 @@ static void md_abr_apply_bounds(MdAbrController *abr, uint16_t cfg_max_kbps) {
     if (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN) {
         ceil_kbps = 12000u;
         if (abr->preset == MD_QUALITY_CRISP_TEXT) {
-            floor_kbps = 1000u;
+            floor_kbps = 2000u;
         } else if (abr->preset == MD_QUALITY_BALANCED) {
-            floor_kbps = 800u;
+            floor_kbps = 1200u;
         } else {
-            floor_kbps = 600u;
+            floor_kbps = 800u;
         }
     } else {
-        /* LAN or Direct path: allow full crisp Retina text up to 25-28 Mbps on clean LAN,
-         * while letting ABR drain router bufferbloat cleanly down to 1 Mbps on weak -82 dBm Wi-Fi. */
+        /* LAN or Direct path: allow full crisp Retina text up to 25-28 Mbps while keeping
+         * VideoToolbox above its frame-drop floor (2.5 Mbps for 2048x1328 Crisp Text). */
         ceil_kbps = 28000u;
         if (abr->preset == MD_QUALITY_CRISP_TEXT) {
-            floor_kbps = 1000u;
+            floor_kbps = 2500u;
         } else if (abr->preset == MD_QUALITY_BALANCED) {
-            floor_kbps = 800u;
+            floor_kbps = 1500u;
         } else {
-            floor_kbps = 600u;
+            floor_kbps = 1000u;
         }
     }
 
@@ -79,6 +79,8 @@ void md_abr_set_path(MdAbrController *abr, MdPathKind path_kind) {
     abr->path_kind = path_kind;
     abr->srtt_us = 0u;
     abr->min_rtt_us = 0u;
+    abr->congested_streak = 0u;
+    abr->clean_streak = 0u;
     md_abr_apply_bounds(abr, abr->configured_max_kbps);
 }
 
@@ -123,45 +125,58 @@ bool md_abr_on_feedback(MdAbrController *abr,
     }
     abr->loss_permille = loss_permille;
 
-    /* Normal home Wi-Fi fluctuates 5-45 ms with 0% loss; treat AP bufferbloat (RTT > 3x baseline
-     * + 50 ms or absolute RTT >= 140 ms on LAN) or real packet loss as congestion immediately. */
+    /* Normal home Wi-Fi fluctuates 5-60 ms; treat sustained AP bufferbloat (RTT >= 160 ms on LAN
+     * or > 3x baseline + 70 ms) or packet loss >= 4% as congestion with calm damped backoff. */
     uint32_t abs_bloat_us = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
-                                ? 220000u
-                                : 140000u;
+                                ? 240000u
+                                : 160000u;
     bool rtt_spike = (rtt_us >= abs_bloat_us) ||
-                     (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 3u + 50000u);
-    bool severe_bloat = (rtt_us >= 250000u) || (loss_permille >= 100u);
-    bool congested = (loss_permille >= 30u) || rtt_spike;
+                     (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 3u + 70000u);
+    bool severe_bloat = (rtt_us >= 300000u) || (loss_permille >= 150u);
+    bool congested = (loss_permille >= 40u) || rtt_spike;
 
     if (congested) {
-        if (now_us >= abr->last_congestion_us + 250000u) {
-            uint32_t drop_pct = severe_bloat ? 40u : 25u;
+        abr->clean_streak = 0u;
+        if (now_us >= abr->last_congestion_us + 500000u) {
+            if (abr->congested_streak < 255u) {
+                abr->congested_streak++;
+            }
+            uint32_t drop_pct = severe_bloat ? 30u : 20u;
             uint32_t reduced = abr->target_kbps - (abr->target_kbps * drop_pct) / 100u;
             if (reduced < abr->min_kbps) {
                 reduced = abr->min_kbps;
             }
             abr->target_kbps = reduced;
-            if ((loss_permille >= 120u || rtt_us >= 300000u) && abr->base_fps >= 60u) {
-                /* Drain AP bufferbloat quickly while preserving crisp text resolution. */
-                abr->target_fps = 30u;
-            } else if ((loss_permille >= 60u || rtt_us >= 160000u) && abr->base_fps > 60u &&
-                       abr->target_fps > 60u) {
-                abr->target_fps = 60u;
+            /* Require sustained congestion (>= 3 intervals = 1.5s) before stepping capture FPS
+             * so SCStream updateConfiguration never flaps on momentary Wi-Fi jitter. */
+            if (abr->congested_streak >= 3u) {
+                if ((loss_permille >= 150u || rtt_us >= 350000u) && abr->base_fps >= 60u) {
+                    abr->target_fps = 30u;
+                } else if ((loss_permille >= 80u || rtt_us >= 200000u) && abr->base_fps > 60u &&
+                           abr->target_fps > 60u) {
+                    abr->target_fps = 60u;
+                }
             }
             abr->last_congestion_us = now_us;
         }
-    } else if (loss_permille < 10u && rtt_us < 90000u &&
-               now_us >= abr->last_congestion_us + 600000u &&
-               now_us >= abr->last_update_us + 300000u) {
+    } else if (loss_permille < 15u && rtt_us < 100000u &&
+               now_us >= abr->last_congestion_us + 800000u &&
+               now_us >= abr->last_update_us + 400000u) {
+        abr->congested_streak = 0u;
+        if (abr->clean_streak < 255u) {
+            abr->clean_streak++;
+        }
         uint32_t step = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
                           ? 600u
-                          : 2000u;
+                          : 1800u;
         uint32_t grown = abr->target_kbps + step;
         if (grown > abr->max_kbps) {
             grown = abr->max_kbps;
         }
         abr->target_kbps = grown;
-        if (abr->target_fps < abr->base_fps) {
+        /* Hysteresis (>= 6 clean intervals ~2.4s) before stepping capture FPS back up. */
+        if (abr->target_fps < abr->base_fps && abr->clean_streak >= 6u) {
+            abr->clean_streak = 0u;
             if (abr->target_fps < 60u && abr->base_fps >= 60u) {
                 abr->target_fps = 60u;
             } else {
