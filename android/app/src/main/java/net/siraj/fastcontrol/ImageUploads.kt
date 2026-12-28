@@ -63,9 +63,7 @@ class ImageUploads {
             }
         }
     }
-    private val client = OkHttpClient.Builder().connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS).callTimeout(55, TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).build()
+    private val client: OkHttpClient = HttpClients.upload
 
     fun selected(ctx: Context, batch: String, uris: List<Uri>, server: Server?, base: String, flags: Int = 0) {
         uris.distinct().take(12).forEachIndexed { index, uri ->

@@ -30,9 +30,7 @@ object AppUpdates {
     private const val REPO = "https://github.com/qazi0/fastcontrol"
     private const val DAY = 24 * 60 * 60 * 1000L
     private val main = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS).callTimeout(3, TimeUnit.MINUTES)
-        .followSslRedirects(false).build()
+    private val client: OkHttpClient = HttpClients.updates
     private lateinit var context: Context
     private lateinit var installed: PackageInfo
     private var release: Release? = null

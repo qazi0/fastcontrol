@@ -3065,6 +3065,16 @@ static ClaudeRun *cl_start_run(ClaudeManager *cm, const char *id, const char *cw
     (void)posix_spawnattr_setflags(&attr, sflags);
     (void)posix_spawnattr_setpgroup(&attr, 0);
 
+    /* Check stopping before spawning child process */
+    pthread_mutex_lock(&cm->mu);
+    bool stopping_before = cm->stopping;
+    pthread_mutex_unlock(&cm->mu);
+    if (stopping_before) {
+        cl_run_free(r);
+        snprintf(err_buf, err_cap, "Relay Is Shutting Down");
+        return NULL;
+    }
+
     char **envp = cl_build_child_env(cm->home_dir);
     pid_t pid = -1;
     int rc = posix_spawn(&pid, cm->bin, &fa, &attr, (char *const *)argv_build, envp ? envp : environ);
@@ -3083,13 +3093,25 @@ static ClaudeRun *cl_start_run(ClaudeManager *cm, const char *id, const char *cw
     r->pid = pid;
 
     pthread_mutex_lock(&cm->mu);
-    if (cl_find_run_locked(cm, id) != NULL) {
+    if (cm->stopping || cl_find_run_locked(cm, id) != NULL) {
+        bool was_stopping = cm->stopping;
         pthread_mutex_unlock(&cm->mu);
         cl_run_kill(r);
         int st_w = 0;
-        waitpid(pid, &st_w, 0);
+        bool reaped = false;
+        for (int wi = 0; wi < 20; wi++) {
+            pid_t wr = waitpid(pid, &st_w, WNOHANG);
+            if (wr == pid || (wr < 0 && errno == ECHILD)) { reaped = true; break; }
+            struct timespec rts = {0, 10000000L};
+            nanosleep(&rts, NULL);
+        }
+        if (!reaped) {
+            cl_run_sigkill(r);
+            while (waitpid(pid, &st_w, 0) < 0 && errno == EINTR) {}
+        }
         cl_run_free(r);
-        snprintf(err_buf, err_cap, "Claude Session Is Already Starting");
+        snprintf(err_buf, err_cap, "%s",
+                 was_stopping ? "Relay Is Shutting Down" : "Claude Session Is Already Starting");
         return NULL;
     }
     if (cm->run_count >= cm->run_cap) {
@@ -3098,8 +3120,9 @@ static ClaudeRun *cl_start_run(ClaudeManager *cm, const char *id, const char *cw
         if (!nr) {
             pthread_mutex_unlock(&cm->mu);
             cl_run_kill(r);
+            cl_run_sigkill(r);
             int st_w = 0;
-            waitpid(pid, &st_w, 0);
+            while (waitpid(pid, &st_w, 0) < 0 && errno == EINTR) {}
             cl_run_free(r);
             return NULL;
         }
@@ -3117,10 +3140,24 @@ static ClaudeRun *cl_start_run(ClaudeManager *cm, const char *id, const char *cw
     if (pthread_create(&rt, NULL, cl_run_read_thread, r) == 0) {
         pthread_detach(rt);
     } else {
+        /* Read thread failed: unlink, terminate & reap child so zero zombie/table entry leaks */
         pthread_mutex_lock(&cm->mu);
-        cm->active_workers--;
-        r->refcount--;
+        for (size_t ri = 0; ri < cm->run_count; ri++) {
+            if (cm->runs[ri] == r) {
+                cm->runs[ri] = cm->runs[--cm->run_count];
+                break;
+            }
+        }
+        cm->active_workers -= 2;
+        pthread_cond_broadcast(&cm->cv);
         pthread_mutex_unlock(&cm->mu);
+        cl_run_kill(r);
+        cl_run_sigkill(r);
+        int st_w = 0;
+        while (waitpid(pid, &st_w, 0) < 0 && errno == EINTR) {}
+        cl_run_free(r);
+        snprintf(err_buf, err_cap, "Could Not Start Claude Reader Thread");
+        return NULL;
     }
     if (pthread_create(&it, NULL, cl_run_init_thread, r) == 0) {
         pthread_detach(it);
@@ -3128,6 +3165,7 @@ static ClaudeRun *cl_start_run(ClaudeManager *cm, const char *id, const char *cw
         pthread_mutex_lock(&cm->mu);
         cm->active_workers--;
         r->refcount--;
+        pthread_cond_broadcast(&cm->cv);
         pthread_mutex_unlock(&cm->mu);
     }
     return r;
@@ -6715,14 +6753,14 @@ static void *cl_bg_thread_main(void *arg) {
         if (stop) break;
 
         /* Re-check dormancy immediately after wake before doing any poll work */
-        if (cm->hub && !hub_is_active(cm->hub) &&
-            !has_watches && !has_runs &&
+        bool hub_dormant = (cm->hub && !hub_is_active(cm->hub));
+        if (hub_dormant && !has_watches && !has_runs &&
             atomic_load(&cm->running_count) == 0u) {
             continue;
         }
 
         has_clients = (cm->hub && hub_client_count(cm->hub) > 0u);
-        busy_mode = has_clients || has_runs || has_watches || (atomic_load(&cm->running_count) > 0u);
+        busy_mode = has_clients || has_watches || (atomic_load(&cm->running_count) > 0u);
 
         /* 500 ms subagent/work watch polling (P1 #7) */
         if (has_watches) {
@@ -6730,22 +6768,22 @@ static void *cl_bg_thread_main(void *arg) {
         }
 
         uint64_t now_ms = monotonic_ms();
-        uint64_t active_interval = busy_mode ? 5000u : 15000u;
-        if (now_ms - last_active_ms >= active_interval) {
-            cl_refresh_active_impl(cm, true);
-            last_active_ms = now_ms;
+        if (!hub_dormant) {
+            uint64_t active_interval = busy_mode ? 5000u : 15000u;
+            if (now_ms - last_active_ms >= active_interval) {
+                cl_refresh_active_impl(cm, true);
+                last_active_ms = now_ms;
+            }
+
+            uint64_t list_interval = busy_mode ? 1500u : 5000u;
+            if (now_ms - last_list_ms >= list_interval) {
+                last_list_ms = now_ms;
+                cl_refresh_list_impl(cm, true);
+            }
         }
 
-        uint64_t list_interval = busy_mode ? 1500u : 5000u;
-        if (now_ms - last_list_ms < list_interval) {
-            continue;
-        }
-        last_list_ms = now_ms;
-
-        cl_refresh_list_impl(cm, true);
-
-        /* 180s idle auto-release for unwatched live managed runs (or any idle run when dormant) */
-        bool hub_dormant = (cm->hub && !hub_is_active(cm->hub));
+        /* Idle auto-release for unwatched live managed runs (180s active, immediate when dormant) */
+        uint64_t idle_cutoff_ms = hub_dormant ? 5000u : 180000u;
         ClaudeRun **idle_runs = NULL;
         size_t idle_cnt = 0;
         pthread_mutex_lock(&cm->mu);
@@ -6768,7 +6806,7 @@ static void *cl_bg_thread_main(void *arg) {
                     bool should_rel = r->alive && r->ready && !r->running &&
                                       r->queue_len == 0 && r->perm_count == 0 &&
                                       r->idle_since_ms > 0 &&
-                                      (now_ms - r->idle_since_ms) >= 180000u;
+                                      (now_ms - r->idle_since_ms) >= idle_cutoff_ms;
                     pthread_mutex_unlock(&r->mu);
                     if (should_rel) {
                         r->refcount++;
@@ -6780,9 +6818,15 @@ static void *cl_bg_thread_main(void *arg) {
         pthread_mutex_unlock(&cm->mu);
         for (size_t i = 0; i < idle_cnt; i++) {
             cl_run_close_stdin(idle_runs[i]);
+            if (hub_dormant) {
+                cl_run_kill(idle_runs[i]);
+            }
             cl_run_unref(idle_runs[i]);
         }
         free(idle_runs);
+        if (hub_dormant) {
+            continue;
+        }
 
         /* Re-emit open for watched non-live sessions whose transcript mtime changed */
         typedef struct ReopenPair { Client *c; char *id; } ReopenPair;
@@ -8534,6 +8578,10 @@ void claude_stop(ClaudeManager *cm) {
     }
     pthread_mutex_unlock(&cm->mu);
 
+    if (cm->hub) {
+        hub_wake_waiters(cm->hub);
+    }
+
     /* Never hold cm->mu while locking run->write_mu / run->mu (P2 #22) */
     for (size_t i = 0; i < kill_cnt; i++) {
         cl_run_kill(to_kill[i]);
@@ -8633,6 +8681,36 @@ bool claude_available(const ClaudeManager *cm) {
 
 size_t claude_running_count(const ClaudeManager *cm) {
     return cm ? atomic_load(&cm->running_count) : 0u;
+}
+
+void claude_append_active_sessions(ClaudeManager *cm, yyjson_mut_doc *doc, yyjson_mut_val *arr) {
+    if (!cm || !doc || !arr) return;
+    pthread_mutex_lock(&cm->mu);
+    for (size_t i = 0u; i < cm->run_count; i++) {
+        ClaudeRun *r = cm->runs[i];
+        if (!r) continue;
+        pthread_mutex_lock(&r->mu);
+        bool running = r->alive && r->running;
+        bool needs_you = r->alive && r->perm_count > 0u;
+        if (running || needs_you) {
+            const char *title = (r->view && r->view->meta.title && r->view->meta.title[0])
+                ? r->view->meta.title : "Claude";
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "provider", "claude");
+            yyjson_mut_obj_add_strcpy(doc, o, "id", r->id);
+            yyjson_mut_obj_add_strcpy(doc, o, "title", title);
+            yyjson_mut_obj_add_bool(doc, o, "running", running);
+            yyjson_mut_obj_add_bool(doc, o, "needsYou", needs_you);
+            yyjson_mut_obj_add_bool(doc, o, "hasSwarm", false);
+            yyjson_mut_obj_add_bool(doc, o, "swarmActive", false);
+            yyjson_mut_obj_add_int(doc, o, "swarmWorking", 0);
+            yyjson_mut_obj_add_int(doc, o, "swarmTotal", 0);
+            yyjson_mut_obj_add_sint(doc, o, "updatedAt", (int64_t)unix_time_ms());
+            yyjson_mut_arr_add_val(arr, o);
+        }
+        pthread_mutex_unlock(&r->mu);
+    }
+    pthread_mutex_unlock(&cm->mu);
 }
 
 static char *cl_turn_file_items_diff(const CtTranscript *tr, const char *key) {

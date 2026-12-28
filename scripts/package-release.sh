@@ -6,9 +6,15 @@ folder="$(mktemp -d)"
 trap 'rm -rf "$folder"' EXIT
 scripts/build-speech.sh arm64 "$folder/speech"
 cp scripts/setup-speech.sh "$folder/speech/setup.sh"
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 -DSTATIC_OPENSSL=ON
-cmake --build build-release --target fastcontrol -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DSTATIC_OPENSSL=ON
+cmake --build build-release --target fastcontrol parakeet_ane -j 2
 install -m 755 build-release/fastcontrol "$folder/fastcontrol"
+if [[ -x build-release/parakeet-ane ]]; then
+  install -m 755 build-release/parakeet-ane "$folder/parakeet-ane"
+fi
+if [[ -f scripts/freefall_bridge.py ]]; then
+  install -m 755 scripts/freefall_bridge.py "$folder/freefall_bridge.py"
+fi
 if otool -L "$folder/fastcontrol" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' | grep -q .; then
   echo "Relay Binary Has An Unbundled Library Dependency" >&2
   otool -L "$folder/fastcontrol" >&2

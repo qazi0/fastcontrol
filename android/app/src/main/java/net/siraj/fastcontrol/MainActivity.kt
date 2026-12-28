@@ -2,12 +2,12 @@ package net.siraj.fastcontrol
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -24,6 +24,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -40,13 +41,32 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.Toast
-import android.window.OnBackInvokedCallback
-import android.window.OnBackInvokedDispatcher
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
+import net.siraj.fastcontrol.session.KeepScreenOnOwner
+import net.siraj.fastcontrol.session.ScreenIdentityStore
+import net.siraj.fastcontrol.session.ScreenOrigin
+import net.siraj.fastcontrol.session.ScreenSessionController
+import net.siraj.fastcontrol.ui.FastControlTheme
+import net.siraj.fastcontrol.ui.LiveScreenOverlay
+import net.siraj.fastcontrol.ui.QrScannerOverlay
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.io.FileNotFoundException
 import java.io.File
+import java.io.FileNotFoundException
+import java.lang.ref.WeakReference
 
 /** Tracks the double-back-to-exit confirmation window on the root screen. */
 internal class BackExitTracker(
@@ -77,7 +97,7 @@ internal class BackExitTracker(
     }
 }
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
 
     companion object {
         const val ASSET_HOST = "appassets.androidplatform.net"
@@ -86,7 +106,7 @@ class MainActivity : Activity() {
         const val EXTRA_SERVER = "server"
         const val EXTRA_THREAD = "thread"
         const val EXTRA_PROVIDER = "provider"
-        internal const val BACK_EXIT_TOAST = "Press back again to exit"
+        internal const val BACK_EXIT_TOAST = "Press Back Again To Exit"
         internal const val HANDLE_BACK_JS =
             "(function(){try{return typeof window.handleAndroidBack==='function'?Boolean(window.handleAndroidBack()):null;}catch(e){return null;}})()"
         private const val REQ_FILES = 1
@@ -96,6 +116,8 @@ class MainActivity : Activity() {
         private const val REQ_ATTACHMENTS = 5
         private const val REQ_CAMERA = 6
         private const val REQ_QR_SCAN = 7
+        private const val REQ_SCREEN_MIC = 8
+        private const val REQ_SCREEN_PASTE_IMAGE = 9
         private const val BACKGROUND_PAUSE_DELAY_MS = 2_500L
         private const val DISCOVERY_BURST_MS = 20_000L
 
@@ -199,17 +221,51 @@ class MainActivity : Activity() {
             .put("draft", draft.take(65536))
     }
 
-    private lateinit var container: FrameLayout
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var webContainer: FrameLayout
     private lateinit var webView: WebView
-    private val relayTransport by lazy { RelayTransport(this) { event ->
-        if (!isDestroyed) webView.evaluateJavascript("window.onRelaySocket && window.onRelaySocket($event)", null)
-    } }
+    private lateinit var overlayComposeView: ComposeView
+    private lateinit var screenIdentityStore: ScreenIdentityStore
+    private lateinit var screenController: ScreenSessionController
+    private lateinit var downloads: Downloads
+    private lateinit var uploads: ImageUploads
+    private lateinit var audioStreams: AudioStreams
+
+    private val discoveryKey = "main-${System.identityHashCode(this)}"
+    private var rendererDead = false
+    private var webViewCovered = false
+    private var lastInsetLeft = 0
+    private var lastInsetTop = 0
+    private var lastInsetRight = 0
+    private var lastInsetBottom = 0
+    private val popupCatchers = ArrayList<WebView>()
+    private var pendingScreenMicCallback: (() -> Unit)? = null
+    private val qrScannerVisible = mutableStateOf(false)
+
+    private val keepScreenOnOwner = KeepScreenOnOwner { keepOn ->
+        runOnUiThread {
+            if (isDestroyed) return@runOnUiThread
+            if (keepOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
+
+    private val relayTransport by lazy {
+        RelayTransport(applicationContext) { event ->
+            evalWeb("window.onRelaySocket && window.onRelaySocket($event)")
+        }
+    }
+
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private var awaitingMic = false
     private var awaitingCamera = false
     @Volatile private var pendingVoice: String? = null
     @Volatile private var launchingVoice: String? = null
     private var voiceCompressed = false
+
     private val voiceObserver: (String) -> Unit = { json ->
         if (!isDestroyed && UiState.resumed) {
             val type = JSONObject(json).optString("type")
@@ -218,40 +274,55 @@ class MainActivity : Activity() {
                 updateVoiceScreenState()
             }
             if (type in setOf("captureState", "transcript", "error", "cancelled")) restoreVoiceSession()
-            else webView.evaluateJavascript("window.onVoiceEvent && window.onVoiceEvent($json)", null)
+            else evalWeb("window.onVoiceEvent && window.onVoiceEvent($json)")
         }
     }
-    private lateinit var downloads: Downloads
-    private lateinit var uploads: ImageUploads
-    private lateinit var audioStreams: AudioStreams
+
     private var pendingImage: File? = null
     private var pendingAttachments: String? = null
     private var pendingAppInstall = false
     private var networkMonitor: NetworkMonitor? = null
+
     private val updateObserver: (String) -> Unit = { state ->
-        if (!isDestroyed) webView.evaluateJavascript("window.onAppUpdate && window.onAppUpdate($state)", null)
+        evalWeb("window.onAppUpdate && window.onAppUpdate($state)")
     }
+
     private val discoveryObserver: (DiscoveredRelay) -> Unit = { discovery ->
-        if (!isDestroyed) {
-            val payload = jsSafeJson(discovery.toJson().toString())
-            webView.evaluateJavascript("window.onRelayDiscovered && window.onRelayDiscovered($payload)", null)
-        }
+        val payload = jsSafeJson(discovery.toJson().toString())
+        evalWeb("window.onRelayDiscovered && window.onRelayDiscovered($payload)")
+    }
+
+    private val uploadObserver: (String) -> Unit = { event ->
+        evalWeb("window.onImageUpload && window.onImageUpload($event)")
     }
 
     private fun jsSafeJson(json: String): String =
         json.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+    private fun evalWeb(script: String) {
+        if (isDestroyed || rendererDead || !::webView.isInitialized) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            webView.evaluateJavascript(script, null)
+        } else {
+            mainHandler.post {
+                if (!isDestroyed && !rendererDead && ::webView.isInitialized) {
+                    webView.evaluateJavascript(script, null)
+                }
+            }
+        }
+    }
 
     @Volatile private var pendingLaunch = ""
     private val backExitTracker = BackExitTracker()
     private var exitToast: Toast? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val backgroundPauseRunnable = Runnable { relayTransport.pauseAll() }
-    private val stopMainDiscoveryRunnable = Runnable { RelayDiscovery.release("main") }
+    private val stopMainDiscoveryRunnable = Runnable { RelayDiscovery.release(discoveryKey) }
     @Volatile private var runningWatchServers: List<String> = emptyList()
 
     private fun startMainDiscoveryBurst() {
         mainHandler.removeCallbacks(stopMainDiscoveryRunnable)
-        RelayDiscovery.acquire(this, "main", discoveryObserver)
+        RelayDiscovery.acquire(applicationContext, discoveryKey, discoveryObserver)
         mainHandler.postDelayed(stopMainDiscoveryRunnable, DISCOVERY_BURST_MS)
     }
 
@@ -268,16 +339,101 @@ class MainActivity : Activity() {
         awaitingMic = savedInstanceState?.getBoolean("awaitingMic") ?: false
         awaitingCamera = savedInstanceState?.getBoolean("awaitingCamera") ?: false
         voiceCompressed = savedInstanceState?.getBoolean("voiceCompressed") ?: false
+
         val bg = getColor(R.color.bg)
-        container = FrameLayout(this).apply { setBackgroundColor(bg) }
+        rootContainer = FrameLayout(this).apply { setBackgroundColor(bg) }
+        webContainer = FrameLayout(this).apply {
+            setBackgroundColor(bg)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
         webView = WebView(this).apply {
             setBackgroundColor(bg)
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
-        container.addView(webView)
-        setContentView(container)
+        webContainer.addView(webView)
+        rootContainer.addView(webContainer)
+
+        screenIdentityStore = ScreenIdentityStore(applicationContext)
+        screenController = ScreenSessionController(
+            context = applicationContext,
+            identityStore = screenIdentityStore,
+            onEmitWebScreenState = { payload ->
+                evalWeb("window.onScreenState && window.onScreenState(${jsSafeJson(payload.toString())})")
+            },
+            onEmitWebVoiceState = { payload ->
+                evalWeb("window.onVoiceCallState && window.onVoiceCallState(${jsSafeJson(payload.toString())})")
+            },
+            onEmitWebPrefs = { payload ->
+                evalWeb("window.onScreenPrefs && window.onScreenPrefs(${jsSafeJson(payload.toString())})")
+            },
+            onKeepScreenOnChanged = { reason, keepOn ->
+                keepScreenOnOwner.setHeld(reason, keepOn)
+            },
+            onDisplayRefreshRateChanged = { highRefresh ->
+                runOnUiThread { setHighRefreshRate(highRefresh) }
+            },
+            onRequestRotate = {
+                runOnUiThread { toggleScreenOrientation() }
+            },
+            onRequestImagePicker = {
+                runOnUiThread { launchScreenPasteImagePicker() }
+            },
+            onRequestMicPermission = { onGranted ->
+                runOnUiThread { requestScreenMicPermission(onGranted) }
+            },
+            onHaptic = {
+                triggerLightHaptic()
+            },
+        )
+
+        overlayComposeView = ComposeView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                FastControlTheme {
+                    val screenState by screenController.state.collectAsState()
+                    val showQr by qrScannerVisible
+                    LaunchedEffect(screenState.visible, showQr) {
+                        onLiveScreenVisibilityChanged(screenState.visible, showQr)
+                    }
+                    LiveScreenOverlay(
+                        state = screenState,
+                        callbacks = screenController,
+                        onWebViewTransition = { alpha, translationXPx ->
+                            applyWebViewTransition(alpha, translationXPx)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    if (showQr) {
+                        QrScannerOverlay(
+                            onScanned = { raw ->
+                                qrScannerVisible.value = false
+                                val parsed = QrPairingParser.parsePairingQr(raw)
+                                val payload = parsed?.toJson()?.toString()
+                                    ?: JSONObject().put("ok", false).put("message", "Could Not Read Pairing QR Code").toString()
+                                deliverQrScanResult(payload)
+                            },
+                            onClose = {
+                                qrScannerVisible.value = false
+                                deliverQrScanResult(JSONObject().put("ok", false).put("cancelled", true).toString())
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+        rootContainer.addView(overlayComposeView)
+        setContentView(rootContainer)
         setupEdgeToEdge()
         registerBackCallback()
 
@@ -292,53 +448,70 @@ class MainActivity : Activity() {
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = false
         }
-        audioStreams = AudioStreams(this)
+        audioStreams = AudioStreams(applicationContext)
         webView.webViewClient = ShellClient()
         webView.webChromeClient = ShellChrome()
-        webView.addJavascriptInterface(Bridge(), "CodexAndroid")
-        AppUpdates.initialize(this)
+        webView.addJavascriptInterface(Bridge(this), "CodexAndroid")
+        AppUpdates.initialize(applicationContext)
         uploads = ImageUploads()
-        downloads = Downloads(this, { event -> runOnUiThread {
-            if (!isDestroyed) webView.evaluateJavascript("window.onImageDownload && window.onImageDownload($event)", null)
-        } }, { file, mime, name -> runOnUiThread {
-            if (isDestroyed) { file.delete(); return@runOnUiThread }
-            if (pendingImage != null) {
-                file.delete()
-                webView.evaluateJavascript("window.onImageDownload && window.onImageDownload({ok:false,message:'Finish Saving The Previous File First'})", null)
-                return@runOnUiThread
-            }
-            pendingImage = file
-            val save = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType(mime).putExtra(Intent.EXTRA_TITLE, name)
-            try { startActivityForResult(save, REQ_SAVE_IMAGE) }
-            catch (_: ActivityNotFoundException) {
-                pendingImage = null; file.delete()
-                webView.evaluateJavascript("window.onImageDownload && window.onImageDownload({ok:false,message:'No File Picker Is Available'})", null)
-            }
-        } })
+        downloads = Downloads(
+            context = applicationContext,
+            emit = { event ->
+                evalWeb("window.onImageDownload && window.onImageDownload($event)")
+            },
+            chooseFile = { file, mime, name ->
+                runOnUiThread {
+                    if (isDestroyed) {
+                        file.delete()
+                        return@runOnUiThread
+                    }
+                    if (pendingImage != null) {
+                        file.delete()
+                        evalWeb("window.onImageDownload && window.onImageDownload({ok:false,message:'Finish Saving The Previous File First'})")
+                        return@runOnUiThread
+                    }
+                    pendingImage = file
+                    val save = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType(mime)
+                        .putExtra(Intent.EXTRA_TITLE, name)
+                    try {
+                        startActivityForResult(save, REQ_SAVE_IMAGE)
+                    } catch (_: ActivityNotFoundException) {
+                        pendingImage = null
+                        file.delete()
+                        evalWeb("window.onImageDownload && window.onImageDownload({ok:false,message:'No File Picker Is Available'})")
+                    }
+                }
+            },
+        )
 
         if (savedInstanceState == null) {
-            pendingLaunch = describeIntent(intent)
+            if (!handleShareIntent(intent)) {
+                pendingLaunch = describeIntent(intent)
+            }
             webView.loadUrl(START_URL)
         } else {
             pendingLaunch = savedInstanceState.getString("pendingLaunch", "")
             if (webView.restoreState(savedInstanceState) == null) webView.loadUrl(START_URL)
         }
 
-        networkMonitor = NetworkMonitor(this, tag = "MainActivityNet") { event ->
-            relayTransport.onNetworkChange()
-            if (event.lanChanged && event.online) {
-                startMainDiscoveryBurst()
-                RelayDiscovery.restart(this)
-            }
-            if (!isDestroyed) {
+        networkMonitor = NetworkMonitor(
+            context = applicationContext,
+            tag = "MainActivityNet",
+            onFastChange = { event ->
+                screenController.onFastNetworkChange(event)
+            },
+            onChange = { event ->
+                relayTransport.onNetworkChange()
+                if (event.lanChanged && event.online) {
+                    startMainDiscoveryBurst()
+                    RelayDiscovery.restart(applicationContext)
+                }
                 val payload = event.toJson().toString()
-                webView.evaluateJavascript(
-                    "var fn = window.onAndroidNetworkChange || window.onNetworkChange; if (fn) fn($payload);",
-                    null,
-                )
-            }
-        }
+                evalWeb("var fn = window.onAndroidNetworkChange || window.onNetworkChange; if (fn) fn($payload);")
+            },
+        )
     }
 
     override fun onStart() {
@@ -350,9 +523,10 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         mainHandler.removeCallbacks(stopMainDiscoveryRunnable)
-        RelayDiscovery.release("main")
+        RelayDiscovery.release(discoveryKey)
         networkMonitor?.stop()
         if (!isChangingConfigurations) {
+            screenController.onHostStopped()
             mainHandler.removeCallbacks(backgroundPauseRunnable)
             mainHandler.postDelayed(backgroundPauseRunnable, BACKGROUND_PAUSE_DELAY_MS)
         }
@@ -361,7 +535,9 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        if (!rendererDead && ::webView.isInitialized) {
+            webView.saveState(outState)
+        }
         outState.putString("pendingLaunch", pendingLaunch)
         outState.putString("pendingAttachments", pendingAttachments)
         outState.putBoolean("pendingAppInstall", pendingAppInstall)
@@ -375,10 +551,13 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         resetBackExit()
+        if (handleShareIntent(intent)) {
+            return
+        }
         val launch = describeIntent(intent)
         if (launch.isNotEmpty()) {
             pendingLaunch = launch
-            webView.evaluateJavascript("window.onAndroidIntent && window.onAndroidIntent()", null)
+            evalWeb("window.onAndroidIntent && window.onAndroidIntent()")
         }
     }
 
@@ -388,15 +567,18 @@ class MainActivity : Activity() {
         UiState.resumed = true
         resetBackExit()
         AppUpdates.observer = updateObserver
-        webView.onResume()
-        webView.evaluateJavascript("window.onAndroidForeground && window.onAndroidForeground()", null)
+        if (!rendererDead) {
+            webView.onResume()
+            webView.evaluateJavascript("window.onAndroidForeground && window.onAndroidForeground()", null)
+        }
         VoiceCaptureService.observer = voiceObserver
         ImageUploads.observer = uploadObserver
-        webView.evaluateJavascript("window.restoreAttachmentUploads && window.restoreAttachmentUploads()", null)
+        screenController.onHostResumed()
+        evalWeb("window.restoreAttachmentUploads && window.restoreAttachmentUploads()")
         launchPendingVoice()
         updateVoiceScreenState()
         restoreVoiceSession()
-        webView.evaluateJavascript("window.restoreAppUpdates && window.restoreAppUpdates()", null)
+        evalWeb("window.restoreAppUpdates && window.restoreAppUpdates()")
         replayDiscoveries()
         AppUpdates.installReturned()
         if (pendingAppInstall) {
@@ -409,20 +591,25 @@ class MainActivity : Activity() {
     override fun onPause() {
         UiState.resumed = false
         if (AppUpdates.observer === updateObserver) AppUpdates.observer = null
-        webView.evaluateJavascript("window.onAndroidBackground && window.onAndroidBackground()", null)
-        webView.evaluateJavascript("window.pauseChatAudio && window.pauseChatAudio()", null)
+        if (!rendererDead) {
+            webView.evaluateJavascript("window.onAndroidBackground && window.onAndroidBackground()", null)
+            webView.evaluateJavascript("window.pauseChatAudio && window.pauseChatAudio()", null)
+        }
         if (!isChangingConfigurations && Store.notificationsEnabled(this)) {
             val activeIds = runningWatchServers
             if (activeIds.isNotEmpty()) {
                 try {
                     startForegroundService(RelayWatchService.watchIntent(this, activeIds))
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                }
             }
         }
         if (VoiceCaptureService.observer === voiceObserver) VoiceCaptureService.observer = null
         if (ImageUploads.observer === uploadObserver) ImageUploads.observer = null
         updateVoiceScreenState()
-        webView.onPause()
+        if (!rendererDead) {
+            webView.onPause()
+        }
         super.onPause()
     }
 
@@ -430,40 +617,248 @@ class MainActivity : Activity() {
         resetBackExit()
         mainHandler.removeCallbacks(backgroundPauseRunnable)
         mainHandler.removeCallbacks(stopMainDiscoveryRunnable)
-        RelayDiscovery.release("main")
+        RelayDiscovery.release(discoveryKey)
         networkMonitor?.stop()
         networkMonitor = null
         if (AppUpdates.observer === updateObserver) AppUpdates.observer = null
         if (VoiceCaptureService.observer === voiceObserver) VoiceCaptureService.observer = null
         if (ImageUploads.observer === uploadObserver) ImageUploads.observer = null
-        pendingImage?.delete(); pendingImage = null
+        pendingScreenMicCallback = null
+        fileCallback?.onReceiveValue(null)
+        fileCallback = null
+        pendingImage?.delete()
+        pendingImage = null
+        for (catcher in popupCatchers.toList()) {
+            runCatching { catcher.destroy() }
+        }
+        popupCatchers.clear()
+        downloads.cancelAll()
+        screenController.release()
+        keepScreenOnOwner.clearAll()
         relayTransport.dispose()
-        webView.destroy()
+        if (!rendererDead && ::webView.isInitialized) {
+            runCatching { webView.stopLoading() }
+            runCatching { webView.removeJavascriptInterface("CodexAndroid") }
+            runCatching { webView.webViewClient = WebViewClient() }
+            runCatching { webView.webChromeClient = null }
+            runCatching { webContainer.removeView(webView) }
+            runCatching { webView.destroy() }
+        }
         super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (::screenController.isInitialized && screenController.onHardwareKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    // ---- Live Screen Transitions, Scroll Preservation, Refresh Rate, And System Bars ----
+
+    private fun setStickyImmersive(enabled: Boolean) {
+        if (isDestroyed) return
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && webViewCovered) {
+            setStickyImmersive(true)
+            applySystemBarAppearance(darkCanvas = true)
+        }
+    }
+
+    private fun onLiveScreenVisibilityChanged(visible: Boolean, qrOpen: Boolean = false) {
+        if (isDestroyed) return
+        webViewCovered = visible
+        if (visible) {
+            // Pin WebView pixel size BEFORE hiding system bars so immersive bar transitions
+            // cannot resize the WebView or shift scroll position.
+            val w = webView.width
+            val h = webView.height
+            if (w > 0 && h > 0) {
+                val lp = webView.layoutParams
+                if (lp.width != w || lp.height != h) {
+                    lp.width = w
+                    lp.height = h
+                    webView.layoutParams = lp
+                }
+            }
+            applySystemBarAppearance(darkCanvas = true)
+            setStickyImmersive(true)
+        } else {
+            // Restore system bars and appearance BEFORE unpinning WebView so insets settle cleanly.
+            setStickyImmersive(false)
+            applySystemBarAppearance(darkCanvas = qrOpen || isNight())
+            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            webContainer.setPadding(lastInsetLeft, lastInsetTop, lastInsetRight, lastInsetBottom)
+            val lp = webView.layoutParams
+            if (lp.width != ViewGroup.LayoutParams.MATCH_PARENT ||
+                lp.height != ViewGroup.LayoutParams.MATCH_PARENT
+            ) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+                webView.layoutParams = lp
+            }
+            rootContainer.requestApplyInsets()
+        }
+    }
+
+    private fun applyWebViewTransition(alpha: Float, translationXPx: Float) {
+        if (isDestroyed || rendererDead || !::webView.isInitialized) return
+        webView.alpha = alpha.coerceIn(0.0f, 1.0f)
+        webView.translationX = translationXPx
+    }
+
+    private fun setHighRefreshRate(enabled: Boolean) {
+        if (isDestroyed) return
+        val attrs = window.attributes
+        val targetModeId = if (!enabled) {
+            0
+        } else {
+            val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            }
+            val currentMode = activeDisplay?.mode
+            val modes = activeDisplay?.supportedModes
+            if (currentMode != null && modes != null) {
+                modes
+                    .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
+                    .maxByOrNull { it.refreshRate }
+                    ?.modeId
+                    ?: 0
+            } else {
+                0
+            }
+        }
+        if (attrs.preferredDisplayModeId != targetModeId) {
+            attrs.preferredDisplayModeId = targetModeId
+            window.attributes = attrs
+        }
+    }
+
+    private fun toggleScreenOrientation() {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        requestedOrientation = if (isLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    private fun handleShareIntent(intent: Intent?): Boolean {
+        intent ?: return false
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val mime = intent.type.orEmpty()
+                if (mime == "text/plain") {
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+                    if (sharedText.isNotEmpty()) {
+                        screenController.sendClipboardText(null, sharedText, paste = false) { _, msg ->
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        }
+                        return true
+                    }
+                } else if (mime.startsWith("image/")) {
+                    val uri = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (uri != null) {
+                        screenController.sendClipboardImageUri(null, uri, paste = true) { _, msg ->
+                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        }
+                        return true
+                    }
+                }
+            }
+            Intent.ACTION_PROCESS_TEXT -> {
+                val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
+                if (text.isNotEmpty()) {
+                    screenController.sendClipboardText(null, text, paste = true) { _, msg ->
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun requestScreenMicPermission(onGranted: () -> Unit) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            onGranted()
+            return
+        }
+        pendingScreenMicCallback = onGranted
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_SCREEN_MIC)
+    }
+
+    private fun launchScreenPasteImagePicker() {
+        val picker = if (Build.VERSION.SDK_INT >= 33) {
+            Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                type = "image/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        try {
+            startActivityForResult(picker, REQ_SCREEN_PASTE_IMAGE)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "No Image Picker Is Available", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun triggerLightHaptic() {
+        val v = if (Build.VERSION.SDK_INT >= 31) {
+            getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Vibrator::class.java)
+        }
+        runCatching {
+            v?.vibrate(VibrationEffect.createOneShot(12L, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
     }
 
     private fun replayDiscoveries() {
         if (isDestroyed) return
         for (discovery in RelayDiscovery.snapshotForSavedServers(this)) {
             val payload = jsSafeJson(discovery.toJson().toString())
-            webView.evaluateJavascript("window.onRelayDiscovered && window.onRelayDiscovered($payload)", null)
+            evalWeb("window.onRelayDiscovered && window.onRelayDiscovered($payload)")
         }
     }
 
     private fun updateVoiceScreenState() {
         if (isDestroyed) return
-        // Read the current session on the UI thread so an old worker cannot clear a new recording's flag.
         val recording = UiState.resumed && VoiceCaptureService.isRecording
-        if (recording) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        keepScreenOnOwner.setHeld("voice_chat", recording)
     }
 
     private fun restoreVoiceSession() {
-        if (!isDestroyed && UiState.resumed) webView.evaluateJavascript("window.restoreVoiceSession && window.restoreVoiceSession()", null)
-    }
-
-    private val uploadObserver: (String) -> Unit = { event ->
-        if (!isDestroyed) webView.evaluateJavascript("window.onImageUpload && window.onImageUpload($event)", null)
+        if (!isDestroyed && UiState.resumed) {
+            evalWeb("window.restoreVoiceSession && window.restoreVoiceSession()")
+        }
     }
 
     private fun voiceSnapshot(): String {
@@ -474,10 +869,15 @@ class MainActivity : Activity() {
     private fun launchPendingVoice() {
         if (!UiState.resumed || awaitingMic || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         val json = pendingVoice ?: return
-        pendingVoice = null; launchingVoice = json
+        pendingVoice = null
+        launchingVoice = json
         try {
-            startForegroundService(Intent(this, VoiceCaptureService::class.java).setAction(VoiceCaptureService.START)
-                .putExtra("session", json).putExtra("compressed", voiceCompressed))
+            startForegroundService(
+                Intent(this, VoiceCaptureService::class.java)
+                    .setAction(VoiceCaptureService.START)
+                    .putExtra("session", json)
+                    .putExtra("compressed", voiceCompressed),
+            )
         } catch (_: Exception) {
             launchingVoice = null
             VoiceCaptureService.failStart(this, JSONObject(json), "Return To fastcontrol To Start Recording")
@@ -505,7 +905,7 @@ class MainActivity : Activity() {
                 .put("token", data.getQueryParameter("t") ?: "")
                 .put("pin", data.getQueryParameter("pin") ?: "")
                 .put("name", data.getQueryParameter("name") ?: "")
-                .put("alts", runCatching { org.json.JSONArray(data.getQueryParameter("alts") ?: "[]") }.getOrDefault(org.json.JSONArray()))
+                .put("alts", runCatching { JSONArray(data.getQueryParameter("alts") ?: "[]") }.getOrDefault(JSONArray()))
                 .toString()
         }
         return ""
@@ -518,46 +918,59 @@ class MainActivity : Activity() {
             Configuration.UI_MODE_NIGHT_YES
 
     @Suppress("DEPRECATION")
-    private fun setupEdgeToEdge() {
-        val light = !isNight()
+    private fun applySystemBarAppearance(darkCanvas: Boolean) {
+        val lightBars = !darkCanvas
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
             val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
+            window.insetsController?.setSystemBarsAppearance(if (lightBars) mask else 0, mask)
         } else {
             var flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            if (light) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
-                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            if (lightBars) {
+                flags = flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                    View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            }
             window.decorView.systemUiVisibility = flags
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setupEdgeToEdge() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        }
+        applySystemBarAppearance(darkCanvas = isNight())
         if (Build.VERSION.SDK_INT < 35) {
             window.statusBarColor = Color.TRANSPARENT
             window.navigationBarColor = Color.TRANSPARENT
         }
-        container.setOnApplyWindowInsetsListener { v, insets ->
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val i = insets.getInsets(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or
-                        WindowInsets.Type.displayCutout()
-                )
-                v.setPadding(i.left, i.top, i.right, i.bottom)
-            } else {
-                // With adjustResize on API 26..29 the IME height is part of the system window insets.
-                v.setPadding(
-                    insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
-                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom
-                )
+        webContainer.setOnApplyWindowInsetsListener { v, insets ->
+            if (!webViewCovered) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val i = insets.getInsets(
+                        WindowInsets.Type.systemBars() or WindowInsets.Type.ime() or
+                            WindowInsets.Type.displayCutout(),
+                    )
+                    lastInsetLeft = i.left
+                    lastInsetTop = i.top
+                    lastInsetRight = i.right
+                    lastInsetBottom = i.bottom
+                } else {
+                    lastInsetLeft = insets.systemWindowInsetLeft
+                    lastInsetTop = insets.systemWindowInsetTop
+                    lastInsetRight = insets.systemWindowInsetRight
+                    lastInsetBottom = insets.systemWindowInsetBottom
+                }
+                v.setPadding(lastInsetLeft, lastInsetTop, lastInsetRight, lastInsetBottom)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) WindowInsets.CONSUMED
-            else insets.consumeSystemWindowInsets()
+            insets
         }
-        container.requestApplyInsets()
+        rootContainer.requestApplyInsets()
     }
 
-    // Back navigation delegates to window.handleAndroidBack() and confirms root exits with a toast.
+    // Back navigation: Live Screen -> WebView -> Double-Back Exit Toast.
 
     private fun resetBackExit() {
         backExitTracker.reset()
@@ -567,6 +980,15 @@ class MainActivity : Activity() {
 
     private fun handleBackPress() {
         if (isDestroyed) return
+        if (::screenController.isInitialized && screenController.isScreenVisible()) {
+            resetBackExit()
+            screenController.onBack()
+            return
+        }
+        if (rendererDead) {
+            moveTaskToBack(true)
+            return
+        }
         webView.evaluateJavascript(HANDLE_BACK_JS) { raw ->
             if (isDestroyed) return@evaluateJavascript
             when (resolveBackAction(raw, webView.canGoBack(), backExitTracker, SystemClock.elapsedRealtime())) {
@@ -586,38 +1008,24 @@ class MainActivity : Activity() {
                 BackAction.EXIT_APP -> {
                     exitToast?.cancel()
                     exitToast = null
-                    // Same as the platform default for a launcher root: keep the page alive.
                     moveTaskToBack(true)
                 }
             }
         }
     }
 
-    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
-        if (keyCode == android.view.KeyEvent.KEYCODE_BACK && Build.VERSION.SDK_INT < 33) {
-            if ((event?.repeatCount ?: 0) == 0) {
-                handleBackPress()
-            }
-            return true
-        }
-        return super.onKeyDown(keyCode, event)
-    }
-
-    @Deprecated("Deprecated in Java")
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        handleBackPress()
-    }
-
-    /** On API 33+ the system no longer sends KEYCODE_BACK, so a callback is registered for the
-     * activity's lifetime. */
+    /**
+     * Registers root WebView back handling on ComponentActivity's OnBackPressedDispatcher so
+     * Compose PredictiveBackHandler inside LiveScreenOverlay layers cleanly on top when visible.
+     */
     private fun registerBackCallback() {
-        if (Build.VERSION.SDK_INT < 33) return
-        val cb = OnBackInvokedCallback {
-            handleBackPress()
-        }
-        onBackInvokedDispatcher.registerOnBackInvokedCallback(
-            OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    handleBackPress()
+                }
+            },
         )
     }
 
@@ -632,12 +1040,21 @@ class MainActivity : Activity() {
         if (!packageManager.canRequestPackageInstalls()) {
             pendingAppInstall = true
             AppUpdates.installBlocked("Allow Updates From fastcontrol In Android Settings")
-            try { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
-            catch (_: ActivityNotFoundException) { pendingAppInstall = false; AppUpdates.installReturned(); AppUpdates.installBlocked("Open Android Settings To Allow Updates From fastcontrol") }
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            } catch (_: ActivityNotFoundException) {
+                pendingAppInstall = false
+                AppUpdates.installReturned()
+                AppUpdates.installBlocked("Open Android Settings To Allow Updates From fastcontrol")
+            }
             return
         }
-        try { startActivity(install) }
-        catch (_: ActivityNotFoundException) { AppUpdates.installReturned(); AppUpdates.installBlocked("Installer Unavailable. Download The APK From GitHub") }
+        try {
+            startActivity(install)
+        } catch (_: ActivityNotFoundException) {
+            AppUpdates.installReturned()
+            AppUpdates.installBlocked("Installer Unavailable. Download The APK From GitHub")
+        }
     }
 
     private fun openExternal(uri: Uri) {
@@ -650,12 +1067,17 @@ class MainActivity : Activity() {
     private inner class ShellClient : WebViewClient() {
         override fun onPageFinished(view: WebView, url: String) {
             if (!isDestroyed && UiState.resumed) {
-                view.evaluateJavascript("window.finishVoiceRestore && window.finishVoiceRestore(); window.restoreAttachmentUploads && window.restoreAttachmentUploads(); window.restoreAppUpdates && window.restoreAppUpdates()", null)
+                view.evaluateJavascript(
+                    "window.finishVoiceRestore && window.finishVoiceRestore(); window.restoreAttachmentUploads && window.restoreAttachmentUploads(); window.restoreAppUpdates && window.restoreAppUpdates()",
+                    null,
+                )
                 replayDiscoveries()
             }
         }
+
         override fun shouldInterceptRequest(
-            view: WebView, request: WebResourceRequest
+            view: WebView,
+            request: WebResourceRequest,
         ): WebResourceResponse? {
             val url = request.url
             if (url.host != ASSET_HOST) return relayTransport.intercept(request)
@@ -663,13 +1085,14 @@ class MainActivity : Activity() {
             return serveAsset(url.path ?: "/")
         }
 
-        // Without this the default is to kill the whole app when the renderer is reclaimed
-        // under memory pressure. Rebuild the activity instead (localStorage survives).
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
             android.util.Log.w("fastcontrol", "renderer gone, crashed=${detail.didCrash()}")
-            container.removeView(view)
-            view.destroy()
-            recreate()
+            rendererDead = true
+            runCatching { webContainer.removeView(view) }
+            runCatching { view.destroy() }
+            if (!isDestroyed) {
+                recreate()
+            }
             return true
         }
 
@@ -679,7 +1102,6 @@ class MainActivity : Activity() {
             openExternal(url)
             return true
         }
-
     }
 
     private fun serveAsset(rawPath: String): WebResourceResponse {
@@ -696,8 +1118,12 @@ class MainActivity : Activity() {
             WebResourceResponse(mime, encoding, 200, "OK", headers, stream)
         } catch (_: Exception) {
             WebResourceResponse(
-                "text/plain", "utf-8", 404, "Not Found", headers,
-                ByteArrayInputStream(ByteArray(0))
+                "text/plain",
+                "utf-8",
+                404,
+                "Not Found",
+                headers,
+                ByteArrayInputStream(ByteArray(0)),
             )
         }
     }
@@ -722,7 +1148,9 @@ class MainActivity : Activity() {
 
     private inner class ShellChrome : WebChromeClient() {
         override fun onShowFileChooser(
-            view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams
+            view: WebView,
+            callback: ValueCallback<Array<Uri>>,
+            params: FileChooserParams,
         ): Boolean {
             fileCallback?.onReceiveValue(null)
             fileCallback = callback
@@ -732,7 +1160,7 @@ class MainActivity : Activity() {
                 setType(type)
                 putExtra(
                     Intent.EXTRA_ALLOW_MULTIPLE,
-                    params.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    params.mode == FileChooserParams.MODE_OPEN_MULTIPLE,
                 )
             }
             return try {
@@ -744,20 +1172,24 @@ class MainActivity : Activity() {
             }
         }
 
-        // target=_blank and window.open land here; route the URL to the system browser.
         override fun onCreateWindow(
-            view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message
+            view: WebView,
+            isDialog: Boolean,
+            isUserGesture: Boolean,
+            resultMsg: Message,
         ): Boolean {
             val href = view.hitTestResult.extra
             if (href != null && (href.startsWith("http://") || href.startsWith("https://"))) {
                 openExternal(Uri.parse(href))
                 return false
             }
-            val catcher = WebView(this@MainActivity)
+            val catcher = WebView(applicationContext)
+            popupCatchers.add(catcher)
             catcher.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                     openExternal(r.url)
-                    v.destroy()
+                    popupCatchers.remove(v)
+                    runCatching { v.destroy() }
                     return true
                 }
             }
@@ -769,6 +1201,13 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_SCREEN_PASTE_IMAGE) {
+            val uri = if (resultCode == RESULT_OK) data?.data else null
+            if (uri != null) {
+                screenController.sendClipboardImageUri(null, uri, paste = true)
+            }
+            return
+        }
         if (requestCode == REQ_QR_SCAN) {
             val payload = when {
                 resultCode == RESULT_OK -> data?.getStringExtra(QrScannerActivity.EXTRA_PAIRING_JSON)
@@ -781,7 +1220,8 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == REQ_ATTACHMENTS) {
-            val saved = pendingAttachments; pendingAttachments = null
+            val saved = pendingAttachments
+            pendingAttachments = null
             if (saved != null) {
                 val request = JSONObject(saved)
                 val uris = ArrayList<Uri>()
@@ -795,17 +1235,22 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == REQ_SAVE_IMAGE) {
-            val file = pendingImage; pendingImage = null
+            val file = pendingImage
+            pendingImage = null
             if (file != null) {
                 Thread({
                     try {
                         if (resultCode == RESULT_OK && data?.data != null) {
-                            (contentResolver.openOutputStream(data.data!!) ?: error("Could Not Save File")).use { out -> file.inputStream().use { it.copyTo(out) } }
-                            runOnUiThread { if (!isDestroyed) webView.evaluateJavascript("window.onImageDownload && window.onImageDownload({ok:true,message:'File Saved'})", null) }
+                            (contentResolver.openOutputStream(data.data!!) ?: error("Could Not Save File")).use { out ->
+                                file.inputStream().use { it.copyTo(out) }
+                            }
+                            evalWeb("window.onImageDownload && window.onImageDownload({ok:true,message:'File Saved'})")
                         }
                     } catch (_: Exception) {
-                        runOnUiThread { if (!isDestroyed) webView.evaluateJavascript("window.onImageDownload && window.onImageDownload({ok:false,message:'Could Not Save File'})", null) }
-                    } finally { file.delete() }
+                        evalWeb("window.onImageDownload && window.onImageDownload({ok:false,message:'Could Not Save File'})")
+                    } finally {
+                        file.delete()
+                    }
                 }, "SaveImage").start()
             }
             return
@@ -826,12 +1271,26 @@ class MainActivity : Activity() {
         cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
     }
 
-    // Watch service control
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<String>,
+        grantResults: IntArray,
+    ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_SCREEN_MIC) {
+            val cb = pendingScreenMicCallback
+            pendingScreenMicCallback = null
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                cb?.invoke()
+            } else {
+                Toast.makeText(this, "Microphone Permission Is Required", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         if (requestCode == REQ_MIC) {
-            val wanted = awaitingMic; awaitingMic = false
+            val wanted = awaitingMic
+            awaitingMic = false
             if (!wanted) return
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launchPendingVoice()
             else {
@@ -841,7 +1300,8 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == REQ_CAMERA) {
-            val wanted = awaitingCamera; awaitingCamera = false
+            val wanted = awaitingCamera
+            awaitingCamera = false
             if (!wanted) return
             if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 launchQrScanner()
@@ -850,7 +1310,7 @@ class MainActivity : Activity() {
                     JSONObject()
                         .put("ok", false)
                         .put("message", "Allow Camera Access To Scan Pairing QR Codes")
-                        .toString()
+                        .toString(),
                 )
             }
         }
@@ -863,25 +1323,11 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
             return
         }
-        try {
-            startActivityForResult(Intent(this, QrScannerActivity::class.java), REQ_QR_SCAN)
-        } catch (_: Exception) {
-            deliverQrScanResult(
-                JSONObject()
-                    .put("ok", false)
-                    .put("message", "Could Not Open Camera Scanner")
-                    .toString()
-            )
-        }
+        qrScannerVisible.value = true
     }
 
     private fun deliverQrScanResult(json: String) {
-        runOnUiThread {
-            if (!isDestroyed) {
-                val safe = jsSafeJson(json)
-                webView.evaluateJavascript("window.onQrScanResult && window.onQrScanResult($safe)", null)
-            }
-        }
+        evalWeb("window.onQrScanResult && window.onQrScanResult(${jsSafeJson(json)})")
     }
 
     private fun applyNotifications(on: Boolean) {
@@ -895,56 +1341,233 @@ class MainActivity : Activity() {
             if (!UiState.resumed && runningWatchServers.isNotEmpty()) {
                 try {
                     startForegroundService(RelayWatchService.watchIntent(this, runningWatchServers))
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                }
             }
         } else {
             stopService(Intent(this, RelayWatchService::class.java))
         }
     }
 
-    /** Exposed to the page as window.CodexAndroid. Calls arrive on a WebView binder thread. */
-    inner class Bridge {
+    private fun openAttachments(requestId: String, serverId: String, base: String, photos: Boolean) = runOnUiThread {
+        if (pendingAttachments != null) return@runOnUiThread
+        pendingAttachments = JSONObject().put("id", requestId).put("server", serverId).put("base", base).toString()
+        try {
+            val picker = if (photos && Build.VERSION.SDK_INT >= 33) {
+                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 12)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = if (photos) "image/*" else "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                }
+            }
+            startActivityForResult(picker, REQ_ATTACHMENTS)
+        } catch (_: ActivityNotFoundException) {
+            pendingAttachments = null
+            evalWeb("window.onImageUpload && window.onImageUpload(${JSONObject().put("batch", requestId).put("type", "selectionComplete")})")
+        }
+    }
+
+    private fun startVoiceRequest(
+        id: String,
+        serverId: String,
+        base: String,
+        thread: String,
+        provider: String,
+        compressed: Boolean,
+        draft: String,
+    ) = runOnUiThread {
+        val existing = try { JSONObject(voiceSnapshot()) } catch (_: Exception) { JSONObject() }
+        if (existing.optString("id").isNotEmpty()) {
+            if (Store.servers(this).none { it.id == existing.optString("server") }) {
+                VoiceCaptureService.cancel(existing.getString("id"))
+                VoiceCaptureService.acknowledge(this, existing.getString("id"))
+            } else if (existing.optString("phase") == "cancelled") {
+                VoiceCaptureService.acknowledge(this, existing.getString("id"))
+            } else {
+                restoreVoiceSession()
+                return@runOnUiThread
+            }
+        }
+        val server = Store.servers(this).find { it.id == serverId }
+        val address = base.ifEmpty { server?.url ?: "" }.trimEnd('/')
+        val state = buildVoiceSessionState(id, serverId, address, thread, provider, draft)
+        if (server == null || address !in server.urls.map { it.trimEnd('/') }) {
+            VoiceCaptureService.failStart(this, state, "Reconnect To This Computer And Try Again")
+            return@runOnUiThread
+        }
+        if (!UiState.resumed) {
+            VoiceCaptureService.failStart(this, state, "Return To fastcontrol To Start Recording")
+            return@runOnUiThread
+        }
+        pendingVoice = state.toString()
+        voiceCompressed = compressed
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            launchPendingVoice()
+        } else {
+            awaitingMic = true
+            val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            requestPermissions(permissions.toTypedArray(), REQ_MIC)
+        }
+    }
+
+    /**
+     * Exposed to the page as window.CodexAndroid.
+     * Non-inner class holding only a WeakReference to MainActivity so WebView never pins destroyed Activities.
+     */
+    private class Bridge(activity: MainActivity) {
+        private val activityRef = WeakReference(activity)
+        private val appContext = activity.applicationContext
+
+        private inline fun withActivity(block: (MainActivity) -> Unit) {
+            val act = activityRef.get() ?: return
+            if (act.isDestroyed) return
+            block(act)
+        }
+
         @JavascriptInterface fun audioStreamVersion(): Int = 1
-        private val ctx: Context get() = this@MainActivity
+
+        @JavascriptInterface fun screenVersion(): Int = 1
 
         @JavascriptInterface
-        fun downloadFile(serverId: String, base: String, path: String) {
-            val server = Store.servers(ctx).firstOrNull { it.id == serverId && base.trimEnd('/') in it.urls.map { u -> u.trimEnd('/') } } ?: return
+        fun openScreen(json: String) = withActivity { act ->
+            val obj = runCatching { JSONObject(json) }.getOrNull() ?: JSONObject()
+            val serverId = obj.optString("server").ifBlank { null }
+            val preferredBase = obj.optString("base").ifBlank { null }
+            val originObj = obj.optJSONObject("origin")
+            val origin = ScreenOrigin(
+                view = originObj?.optString("view", "home").orEmpty().ifBlank { "home" },
+                label = originObj?.optString("label", "Back").orEmpty().ifBlank { "Back" },
+            )
+            val quality = if (obj.has("quality")) obj.optInt("quality") else null
+            val targetFps = if (obj.has("targetFps")) obj.optInt("targetFps") else null
+            val codec = obj.optString("codec").ifBlank { null }
+            act.runOnUiThread {
+                if (!act.isDestroyed) {
+                    act.screenController.openScreen(
+                        serverId = serverId,
+                        origin = origin,
+                        preferredBaseUrl = preferredBase,
+                        qualityPreset = quality,
+                        targetFps = targetFps,
+                        codec = codec,
+                    )
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun closeScreen() = withActivity { act ->
+            act.runOnUiThread {
+                if (!act.isDestroyed) act.screenController.closeScreen(capturePoster = true)
+            }
+        }
+
+        @JavascriptInterface
+        fun getScreenState(): String =
+            activityRef.get()?.takeIf { !it.isDestroyed }?.screenController?.getScreenStateJson()
+                ?: JSONObject().put("v", 1).put("covered", false).put("phase", "idle").toString()
+
+        @JavascriptInterface
+        fun getScreenPrefs(): String =
+            activityRef.get()?.takeIf { !it.isDestroyed }?.screenController?.getScreenPrefsJson()
+                ?: ScreenIdentityStore(appContext).loadClientPrefs().toJson().toString()
+
+        @JavascriptInterface
+        fun setScreenPrefs(json: String) = withActivity { act ->
+            act.screenController.setScreenPrefsJson(json)
+        }
+
+        @JavascriptInterface
+        fun startVoiceCall(server: String) = withActivity { act ->
+            act.runOnUiThread {
+                if (!act.isDestroyed) act.screenController.startVoiceCallForServer(server.ifBlank { null })
+            }
+        }
+
+        @JavascriptInterface
+        fun endVoiceCall() = withActivity { act ->
+            act.runOnUiThread {
+                if (!act.isDestroyed) act.screenController.endVoiceCall()
+            }
+        }
+
+        @JavascriptInterface
+        fun startMacDictation(server: String) = withActivity { act ->
+            act.runOnUiThread {
+                if (!act.isDestroyed) act.screenController.startMacDictationForServer(server.ifBlank { null })
+            }
+        }
+
+        @JavascriptInterface
+        fun finishMacDictation() = withActivity { act ->
+            act.runOnUiThread {
+                if (!act.isDestroyed) act.screenController.finishMacDictation()
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadFile(serverId: String, base: String, path: String) = withActivity { act ->
+            val server = Store.servers(appContext).firstOrNull {
+                it.id == serverId && base.trimEnd('/') in it.urls.map { u -> u.trimEnd('/') }
+            } ?: return@withActivity
             val url = base.trimEnd('/') + "/file?path=" + java.net.URLEncoder.encode(path, "UTF-8")
-            downloads.download(url, server.token, path.replace('\\', '/').substringAfterLast('/'), server)
+            act.downloads.download(url, server.token, path.replace('\\', '/').substringAfterLast('/'), server)
         }
 
         @JavascriptInterface
-        fun downloadRemoteFile(url: String, name: String) {
-            if (Uri.parse(url).scheme in setOf("https", "http")) downloads.download(url, fileName = name)
+        fun downloadRemoteFile(url: String, name: String) = withActivity { act ->
+            if (Uri.parse(url).scheme in setOf("https", "http")) act.downloads.download(url, fileName = name)
         }
 
         @JavascriptInterface
-        fun prepareRelayPairing(url: String, token: String, pin: String): Boolean = relayTransport.preparePairing(url, token, pin)
-        @JavascriptInterface
-        fun clearRelayPairing() = relayTransport.clearPairing()
-        @JavascriptInterface
-        fun openRelaySocket(id: String, server: String, base: String) { relayTransport.open(id, server, base) }
-        @JavascriptInterface
-        fun sendRelaySocket(id: String, text: String) { relayTransport.send(id, text) }
-        @JavascriptInterface
-        fun closeRelaySocket(id: String) { relayTransport.close(id) }
+        fun prepareRelayPairing(url: String, token: String, pin: String): Boolean =
+            activityRef.get()?.takeIf { !it.isDestroyed }?.relayTransport?.preparePairing(url, token, pin) ?: false
 
         @JavascriptInterface
-        fun getServers(): String = Store.serversJson(ctx)
+        fun clearRelayPairing() = withActivity { it.relayTransport.clearPairing() }
 
         @JavascriptInterface
-        fun getDiscoveredRelays(): String = RelayDiscovery.snapshotJson(ctx)
+        fun openRelaySocket(id: String, server: String, base: String) = withActivity {
+            it.relayTransport.open(id, server, base)
+        }
 
         @JavascriptInterface
-        fun downloadImage(serverId: String, base: String, path: String) {
-            val server = Store.servers(ctx).firstOrNull { it.id == serverId && base.trimEnd('/') in it.urls.map { u -> u.trimEnd('/') } } ?: return
+        fun sendRelaySocket(id: String, text: String) = withActivity { it.relayTransport.send(id, text) }
+
+        @JavascriptInterface
+        fun closeRelaySocket(id: String) = withActivity { it.relayTransport.close(id) }
+
+        @JavascriptInterface
+        fun getServers(): String = Store.serversJson(appContext)
+
+        @JavascriptInterface
+        fun getDiscoveredRelays(): String = RelayDiscovery.snapshotJson(appContext)
+
+        @JavascriptInterface
+        fun downloadImage(serverId: String, base: String, path: String) = withActivity { act ->
+            val server = Store.servers(appContext).firstOrNull {
+                it.id == serverId && base.trimEnd('/') in it.urls.map { u -> u.trimEnd('/') }
+            } ?: return@withActivity
             val url = base.trimEnd('/') + "/image?path=" + java.net.URLEncoder.encode(path, "UTF-8")
-            downloads.download(url, server.token, server = server)
+            act.downloads.download(url, server.token, server = server)
         }
 
         @JavascriptInterface
-        fun downloadRemoteImage(url: String) { if (Uri.parse(url).scheme == "https") downloads.download(url) }
+        fun downloadRemoteImage(url: String) = withActivity { act ->
+            if (Uri.parse(url).scheme == "https") act.downloads.download(url)
+        }
 
         @JavascriptInterface
         fun getAttachmentEvents(): String = ImageUploads.events()
@@ -953,144 +1576,147 @@ class MainActivity : Activity() {
         fun acknowledgeAttachments(batch: String) = ImageUploads.acknowledge(batch)
 
         @JavascriptInterface
-        fun pickAttachments(requestId: String, serverId: String, base: String) = openAttachments(requestId, serverId, base, false)
+        fun pickAttachments(requestId: String, serverId: String, base: String) = withActivity {
+            it.openAttachments(requestId, serverId, base, false)
+        }
 
         @JavascriptInterface
-        fun pickPhotos(requestId: String, serverId: String, base: String) = openAttachments(requestId, serverId, base, true)
+        fun pickPhotos(requestId: String, serverId: String, base: String) = withActivity {
+            it.openAttachments(requestId, serverId, base, true)
+        }
 
-        private fun openAttachments(requestId: String, serverId: String, base: String, photos: Boolean) = runOnUiThread {
-            if (pendingAttachments != null) return@runOnUiThread
-            pendingAttachments = JSONObject().put("id", requestId).put("server", serverId).put("base", base).toString()
-            try {
-                val picker = if (photos && Build.VERSION.SDK_INT >= 33) Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                    type = "image/*"
-                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 12)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                } else Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE); type = if (photos) "image/*" else "*/*"
-                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        @JavascriptInterface
+        fun getVoiceSession(): String =
+            activityRef.get()?.takeIf { !it.isDestroyed }?.voiceSnapshot() ?: VoiceCaptureService.snapshot(appContext)
+
+        @JavascriptInterface
+        fun acknowledgeVoice(id: String) = withActivity { act ->
+            act.runOnUiThread { VoiceCaptureService.acknowledge(appContext, id) }
+        }
+
+        @JavascriptInterface
+        fun updateVoiceDraft(id: String, text: String) = withActivity { act ->
+            act.runOnUiThread { VoiceCaptureService.updateDraft(id, text) }
+        }
+
+        @JavascriptInterface
+        fun retryVoiceSession(id: String, serverId: String, base: String) = withActivity { act ->
+            act.runOnUiThread {
+                val state = try { JSONObject(act.voiceSnapshot()) } catch (_: Exception) { return@runOnUiThread }
+                val server = Store.servers(appContext).find { it.id == serverId } ?: return@runOnUiThread
+                if (!UiState.resumed || state.optString("id") != id || state.optString("server") != serverId ||
+                    state.optString("phase") != "error" || !state.optBoolean("retryable") ||
+                    base.trimEnd('/') !in server.urls.map { it.trimEnd('/') }
+                ) return@runOnUiThread
+                state.put("base", base.trimEnd('/'))
+                try {
+                    act.startForegroundService(
+                        Intent(act, VoiceCaptureService::class.java)
+                            .setAction(VoiceCaptureService.RETRY)
+                            .putExtra("session", state.toString()),
+                    )
+                } catch (_: Exception) {
+                    VoiceCaptureService.failStart(appContext, state, "Could Not Retry. Your Recording Is Saved")
                 }
-                startActivityForResult(picker, REQ_ATTACHMENTS)
-            } catch (_: ActivityNotFoundException) {
-                pendingAttachments = null
-                webView.evaluateJavascript("window.onImageUpload && window.onImageUpload(${JSONObject().put("batch", requestId).put("type", "selectionComplete")})", null)
             }
         }
 
         @JavascriptInterface
-        fun getVoiceSession(): String = voiceSnapshot()
-
-        @JavascriptInterface
-        fun acknowledgeVoice(id: String) = runOnUiThread { VoiceCaptureService.acknowledge(ctx, id) }
-
-        @JavascriptInterface
-        fun updateVoiceDraft(id: String, text: String) = runOnUiThread { VoiceCaptureService.updateDraft(id, text) }
-
-        @JavascriptInterface
-        fun retryVoiceSession(id: String, serverId: String, base: String) = runOnUiThread {
-            val state=try{JSONObject(voiceSnapshot())}catch (_: Exception){return@runOnUiThread}
-            val server=Store.servers(ctx).find{it.id==serverId} ?: return@runOnUiThread
-            if(!UiState.resumed || state.optString("id")!=id || state.optString("server")!=serverId || state.optString("phase")!="error" || !state.optBoolean("retryable") || base.trimEnd('/') !in server.urls.map{it.trimEnd('/')})return@runOnUiThread
-            state.put("base",base.trimEnd('/'))
-            try {startForegroundService(Intent(ctx,VoiceCaptureService::class.java).setAction(VoiceCaptureService.RETRY).putExtra("session",state.toString()))}
-            catch (_: Exception) {VoiceCaptureService.failStart(ctx,state,"Could Not Retry. Your Recording Is Saved")}
+        fun startVoice(requestId: String) = withActivity {
+            it.startVoiceRequest(requestId, UiState.activeServer, "", UiState.activeThread, UiState.activeProvider, false, "")
         }
 
         @JavascriptInterface
-        fun startVoice(requestId: String) = startVoiceRequest(requestId, UiState.activeServer, "", UiState.activeThread, UiState.activeProvider, false, "")
-
-        @JavascriptInterface
-        fun startVoiceCompressed(requestId: String) = startVoiceRequest(requestId, UiState.activeServer, "", UiState.activeThread, UiState.activeProvider, true, "")
-
-        @JavascriptInterface
-        fun startVoiceSession(id: String, server: String, base: String, thread: String, provider: String, compressed: Boolean, draft: String) =
-            startVoiceRequest(id, server, base, thread, provider, compressed, draft)
-
-        private fun startVoiceRequest(id: String, serverId: String, base: String, thread: String, provider: String, compressed: Boolean, draft: String) = runOnUiThread {
-            val existing = try { JSONObject(voiceSnapshot()) } catch (_: Exception) { JSONObject() }
-            if (existing.optString("id").isNotEmpty()) {
-                if (Store.servers(ctx).none { it.id == existing.optString("server") }) {
-                    VoiceCaptureService.cancel(existing.getString("id"))
-                    VoiceCaptureService.acknowledge(ctx, existing.getString("id"))
-                } else if (existing.optString("phase") == "cancelled") VoiceCaptureService.acknowledge(ctx, existing.getString("id"))
-                else { restoreVoiceSession(); return@runOnUiThread }
-            }
-            val server = Store.servers(ctx).find { it.id == serverId }
-            val address = base.ifEmpty { server?.url ?: "" }.trimEnd('/')
-            val state = buildVoiceSessionState(id, serverId, address, thread, provider, draft)
-            if (server == null || address !in server.urls.map { it.trimEnd('/') }) {
-                VoiceCaptureService.failStart(ctx, state, "Reconnect To This Computer And Try Again"); return@runOnUiThread
-            }
-            if (!UiState.resumed) {
-                VoiceCaptureService.failStart(ctx, state, "Return To fastcontrol To Start Recording"); return@runOnUiThread
-            }
-            pendingVoice = state.toString(); voiceCompressed = compressed
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launchPendingVoice()
-            else {
-                awaitingMic = true
-                val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
-                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) permissions.add(Manifest.permission.POST_NOTIFICATIONS)
-                requestPermissions(permissions.toTypedArray(), REQ_MIC)
-            }
+        fun startVoiceCompressed(requestId: String) = withActivity {
+            it.startVoiceRequest(requestId, UiState.activeServer, "", UiState.activeThread, UiState.activeProvider, true, "")
         }
 
         @JavascriptInterface
-        fun stopVoice(serverId: String, base: String) = stopVoiceSession(JSONObject(voiceSnapshot()).optString("id"), serverId, base)
-
-        @JavascriptInterface
-        fun stopVoiceSession(id: String, serverId: String, base: String) {
-            val server = Store.servers(ctx).find { it.id == serverId && base.trimEnd('/') in it.urls.map { u -> u.trimEnd('/') } } ?: return
-            runOnUiThread { VoiceCaptureService.finish(id, server, base) }
+        fun startVoiceSession(
+            id: String,
+            server: String,
+            base: String,
+            thread: String,
+            provider: String,
+            compressed: Boolean,
+            draft: String,
+        ) = withActivity {
+            it.startVoiceRequest(id, server, base, thread, provider, compressed, draft)
         }
 
         @JavascriptInterface
-        fun cancelVoice() = cancelVoiceSession(JSONObject(voiceSnapshot()).optString("id"))
+        fun stopVoice(serverId: String, base: String) = withActivity { act ->
+            stopVoiceSession(JSONObject(act.voiceSnapshot()).optString("id"), serverId, base)
+        }
 
         @JavascriptInterface
-        fun cancelVoiceSession(id: String) = runOnUiThread {
-            if (JSONObject(pendingVoice ?: "{}").optString("id") == id) { awaitingMic = false; pendingVoice = null }
-            if (JSONObject(launchingVoice ?: "{}").optString("id") == id) launchingVoice = null
-            VoiceCaptureService.discardSaved(ctx,id)
-            VoiceCaptureService.cancel(id)
+        fun stopVoiceSession(id: String, serverId: String, base: String) = withActivity { act ->
+            val server = Store.servers(appContext).find {
+                it.id == serverId && base.trimEnd('/') in it.urls.map { u -> u.trimEnd('/') }
+            } ?: return@withActivity
+            act.runOnUiThread { VoiceCaptureService.finish(id, server, base) }
+        }
+
+        @JavascriptInterface
+        fun cancelVoice() = withActivity { act ->
+            cancelVoiceSession(JSONObject(act.voiceSnapshot()).optString("id"))
+        }
+
+        @JavascriptInterface
+        fun cancelVoiceSession(id: String) = withActivity { act ->
+            act.runOnUiThread {
+                if (JSONObject(act.pendingVoice ?: "{}").optString("id") == id) {
+                    act.awaitingMic = false
+                    act.pendingVoice = null
+                }
+                if (JSONObject(act.launchingVoice ?: "{}").optString("id") == id) {
+                    act.launchingVoice = null
+                }
+                VoiceCaptureService.discardSaved(appContext, id)
+                VoiceCaptureService.cancel(id)
+            }
         }
 
         @JavascriptInterface
         fun setServers(json: String) {
-            Store.setServersJson(ctx, json)
-            runOnUiThread {
-                RelayDiscovery.rematchSavedServers(ctx)
-                RelayWatchService.reloadIfRunning()
+            Store.setServersJson(appContext, json)
+            val validIds = Store.servers(appContext).map { it.id }.toSet()
+            activityRef.get()?.takeIf { !it.isDestroyed }?.let { act ->
+                act.screenIdentityStore.pruneRemovedServers(validIds)
+                act.runOnUiThread {
+                    RelayDiscovery.rematchSavedServers(appContext)
+                    RelayWatchService.reloadIfRunning()
+                }
             }
         }
 
         @JavascriptInterface
         fun setNotifications(on: Boolean) {
-            Store.setNotificationsEnabled(ctx, on)
-            runOnUiThread { applyNotifications(on) }
+            Store.setNotificationsEnabled(appContext, on)
+            withActivity { act -> act.runOnUiThread { act.applyNotifications(on) } }
         }
 
         @JavascriptInterface
-        fun notificationsEnabled(): Boolean = Store.notificationsEnabled(ctx)
+        fun notificationsEnabled(): Boolean = Store.notificationsEnabled(appContext)
 
         @JavascriptInterface
-        fun getNotificationPrefs(): String = Store.getNotificationPrefsJson(ctx)
+        fun getNotificationPrefs(): String = Store.getNotificationPrefsJson(appContext)
 
         @JavascriptInterface
         fun setNotificationPrefs(json: String?) {
-            Store.setNotificationPrefsJson(ctx, json)
+            Store.setNotificationPrefsJson(appContext, json)
         }
 
         @JavascriptInterface
-        fun setRunningServers(json: String?) {
+        fun setRunningServers(json: String?) = withActivity { act ->
             val ids = try {
                 val arr = JSONArray(json ?: "[]")
                 (0 until arr.length()).mapNotNull { arr.optString(it).trim().takeIf(String::isNotEmpty) }.distinct()
             } catch (_: Exception) {
                 emptyList()
             }
-            runningWatchServers = ids
-            runOnUiThread {
+            act.runningWatchServers = ids
+            act.runOnUiThread {
                 if (RelayWatchService.isRunning) {
                     RelayWatchService.updateWatchedServers(ids)
                 }
@@ -1110,42 +1736,43 @@ class MainActivity : Activity() {
             UiState.activeServer = serverId
             UiState.activeThread = threadId
             if (serverId.isNotEmpty() && threadId.isNotEmpty()) {
-                RelayWatchService.cancelThreadNotification(ctx, serverId, threadId, normalizedProvider)
+                RelayWatchService.cancelThreadNotification(appContext, serverId, threadId, normalizedProvider)
             }
         }
 
         @JavascriptInterface
         fun vibrate(ms: Int) {
             val v = if (Build.VERSION.SDK_INT >= 31) {
-                (getSystemService(VibratorManager::class.java)).defaultVibrator
+                appContext.getSystemService(VibratorManager::class.java)?.defaultVibrator
             } else {
                 @Suppress("DEPRECATION")
-                getSystemService(Vibrator::class.java)
+                appContext.getSystemService(Vibrator::class.java)
             }
             v?.vibrate(
-                VibrationEffect.createOneShot(ms.coerceIn(1, 5000).toLong(), VibrationEffect.DEFAULT_AMPLITUDE)
+                VibrationEffect.createOneShot(ms.coerceIn(1, 5000).toLong(), VibrationEffect.DEFAULT_AMPLITUDE),
             )
         }
 
         @JavascriptInterface
-        fun share(text: String) {
+        fun share(text: String) = withActivity { act ->
             val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text)
-            runOnUiThread { startActivity(Intent.createChooser(send, null)) }
+            act.runOnUiThread { act.startActivity(Intent.createChooser(send, null)) }
         }
 
         @JavascriptInterface
-        fun copy(text: String) {
-            runOnUiThread {
-                getSystemService(ClipboardManager::class.java)
+        fun copy(text: String) = withActivity { act ->
+            act.runOnUiThread {
+                appContext.getSystemService(ClipboardManager::class.java)
                     ?.setPrimaryClip(ClipData.newPlainText("fastcontrol", text))
             }
         }
 
         @JavascriptInterface
         fun consumeLaunchIntent(): String {
-            synchronized(this@MainActivity) {
-                val out = pendingLaunch
-                pendingLaunch = ""
+            val act = activityRef.get() ?: return ""
+            synchronized(act) {
+                val out = act.pendingLaunch
+                act.pendingLaunch = ""
                 return out
             }
         }
@@ -1154,22 +1781,35 @@ class MainActivity : Activity() {
         fun appUpdateState(): String = AppUpdates.snapshot
 
         @JavascriptInterface
-        fun checkAppUpdates(manual: Boolean) = runOnUiThread { AppUpdates.checkForUpdates(manual) }
+        fun checkAppUpdates(manual: Boolean) = withActivity { act ->
+            act.runOnUiThread { AppUpdates.checkForUpdates(manual) }
+        }
 
         @JavascriptInterface
-        fun downloadAppUpdate() = runOnUiThread { AppUpdates.download() }
+        fun downloadAppUpdate() = withActivity { act ->
+            act.runOnUiThread { AppUpdates.download() }
+        }
 
         @JavascriptInterface
-        fun installAppUpdate() = runOnUiThread { requestAppInstall() }
+        fun installAppUpdate() = withActivity { act ->
+            act.runOnUiThread { act.requestAppInstall() }
+        }
 
         @JavascriptInterface
-        fun deferAppUpdate() = runOnUiThread { pendingAppInstall = false; AppUpdates.later() }
+        fun deferAppUpdate() = withActivity { act ->
+            act.runOnUiThread {
+                act.pendingAppInstall = false
+                AppUpdates.later()
+            }
+        }
 
         @JavascriptInterface
         fun appVersion(): String =
-            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+            appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName ?: ""
 
         @JavascriptInterface
-        fun scanPairingQr() = runOnUiThread { launchQrScanner() }
+        fun scanPairingQr() = withActivity { act ->
+            act.runOnUiThread { act.launchQrScanner() }
+        }
     }
 }

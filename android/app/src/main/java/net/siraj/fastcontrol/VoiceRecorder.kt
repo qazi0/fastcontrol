@@ -2,9 +2,11 @@ package net.siraj.fastcontrol
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import net.siraj.fastcontrol.session.DictationEngine
+import net.siraj.fastcontrol.session.ScreenIdentityStore
+import net.siraj.fastcontrol.voice.PcmAudioCapture
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -12,42 +14,49 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import org.json.JSONObject
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.concurrent.TimeUnit
-import kotlin.math.sqrt
 
-/** Captures audio on one worker and uploads after the user stops recording. */
+/** Captures audio on one worker using the shared PcmAudioCapture helper and uploads after stop. */
 class VoiceRecorder(
-    private val context: Context,
+    context: Context,
     private val recordingChanged: () -> Unit,
-    private val emit: (JSONObject) -> Unit
+    private val emit: (JSONObject) -> Unit,
 ) {
+    private val appContext = context.applicationContext
+
     private class Session(val id: String, val compressed: Boolean) {
         @Volatile var stopped = false
         @Volatile var cancelled = false
         @Volatile var server: Server? = null
         @Volatile var base = ""
         @Volatile var call: Call? = null
+        @Volatile var activeRecorder: AudioRecord? = null
+        @Volatile var workerThread: Thread? = null
     }
+
     private val lock = Any()
     private var current: Session? = null
     val isBusy: Boolean get() = synchronized(lock) { current != null }
     val isRecording: Boolean
         get() = synchronized(lock) { current?.let { !it.stopped && !it.cancelled } == true }
-    private val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).build()
+    private val client: OkHttpClient = HttpClients.voice
+
+    init {
+        PcmAudioCapture.cleanupStaleTempFiles(File(appContext.filesDir, "voice"), "recording-")
+    }
 
     companion object {
+        private const val MAX_PCM_BYTES = 120L * 1024L * 1024L
+
         fun savedFile(ctx: Context, path: String): File? = try {
             val dir = File(ctx.filesDir, "voice").canonicalFile
             File(path).canonicalFile.takeIf { it.parentFile == dir && it.name.startsWith("recording-") && it.isFile }
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            null
+        }
     }
+
     private fun newRecording(suffix: String): File {
-        val dir = File(context.filesDir, "voice").apply { mkdirs() }
+        val dir = File(appContext.filesDir, "voice").apply { mkdirs() }
         return File.createTempFile("recording-", suffix, dir)
     }
 
@@ -65,150 +74,204 @@ class VoiceRecorder(
             Session(id, compressed).also { current = it }
         }
         recordingChanged()
-        Thread({
+        val worker = Thread({
             var file: File? = null
-            var recorder: AudioRecord? = null
             var complete = false
             try {
                 if (s.compressed) {
                     file = newRecording(".m4a")
                     captureAac(s, file)
                 } else {
-                    val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                    check(min > 0) { "Microphone Is Unavailable" }
-                    val audio = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
-                        AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
-                    recorder = audio
-                    check(audio.state == AudioRecord.STATE_INITIALIZED) { "Microphone Is Unavailable" }
                     file = newRecording(".wav")
-                    var bytes = 0L
-                    RandomAccessFile(file, "rw").use { out ->
-                        out.write(ByteArray(44))
-                        audio.startRecording()
-                        check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Could Not Start Recording" }
-                        event(s, "recording")
-                        val samples = ShortArray(800)
-                        val buffer = ByteBuffer.allocate(1600).order(ByteOrder.LITTLE_ENDIAN)
-                        while (!s.stopped) {
-                            val count = audio.read(samples, 0, samples.size)
-                            check(count > 0) { "Microphone Recording Failed" }
-                            buffer.clear()
-                            var energy = 0.0
-                            for (i in 0 until count) { buffer.putShort(samples[i]); val v = samples[i] / 32768.0; energy += v * v }
-                            out.write(buffer.array(), 0, count * 2)
-                            bytes += count * 2
-                            event(s, "level", JSONObject().put("level", sqrt(energy / count)).put("seconds", bytes / 32000.0))
-                        }
-                        audio.stop(); audio.release(); recorder = null
-                        out.seek(0); out.write(wavHeader(bytes))
-                    }
+                    PcmAudioCapture.captureToFile(
+                        context = appContext,
+                        outputFile = file,
+                        writeWavHeader = true,
+                        shouldStop = { s.stopped || s.cancelled },
+                        maxBytes = MAX_PCM_BYTES,
+                        onActiveRecorder = { rec -> s.activeRecorder = rec },
+                        onStarted = { event(s, "recording") },
+                        onProgress = { level, pcmBytes ->
+                            event(
+                                s,
+                                "level",
+                                JSONObject()
+                                    .put("level", level)
+                                    .put("seconds", pcmBytes.toDouble() / PcmAudioCapture.BYTES_PER_SECOND),
+                            )
+                        },
+                    )
                 }
                 s.stopped = true
                 recordingChanged()
                 if (s.cancelled) return@Thread
                 check(s.server != null) { "Recording Ended. Your Audio Is Saved" }
-                check(if (s.compressed) file.length() >= 100 else file.length() >= 3244) { "Record a Little Longer" }
+                check(if (s.compressed) file.length() >= 100 else file.length() >= 3244) { "Record A Little Longer" }
                 transcribe(s, file)
                 complete = true
             } catch (e: Exception) {
-                failure(s, file, e.message ?: "Voice Recording Failed")
+                if (!s.cancelled) {
+                    failure(s, file, e.message ?: "Voice Recording Failed")
+                }
             } finally {
                 s.stopped = true
+                s.activeRecorder = null
                 recordingChanged()
                 try {
-                    try { recorder?.stop() } catch (_: Exception) {}
-                    recorder?.release()
                     if (complete || s.cancelled || file?.length() == 0L) file?.delete()
                 } finally {
                     synchronized(lock) { if (current === s) current = null }
                     recordingChanged()
                 }
             }
-        }, "RelayVoice").start()
+        }, "RelayVoice")
+        s.workerThread = worker
+        worker.start()
     }
 
     @Suppress("DEPRECATION")
     @SuppressLint("MissingPermission")
     private fun captureAac(s: Session, file: File) {
+        val focusReq = PcmAudioCapture.requestTransientFocus(appContext)
         val audio = MediaRecorder()
         try {
             audio.setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
             audio.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             audio.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            audio.setAudioSamplingRate(16000)
+            audio.setAudioSamplingRate(PcmAudioCapture.SAMPLE_RATE_HZ)
             audio.setAudioChannels(1)
             audio.setAudioEncodingBitRate(32000)
             audio.setOutputFile(file.absolutePath)
-            audio.prepare(); audio.start()
+            audio.prepare()
+            audio.start()
             event(s, "recording")
             val started = System.nanoTime()
-            while (!s.stopped) {
-                event(s, "level", JSONObject().put("level", audio.maxAmplitude / 32768.0)
-                    .put("seconds", (System.nanoTime() - started) / 1000000000.0))
-                Thread.sleep(50)
+            while (!s.stopped && !s.cancelled) {
+                event(
+                    s,
+                    "level",
+                    JSONObject()
+                        .put("level", audio.maxAmplitude / 32768.0)
+                        .put("seconds", (System.nanoTime() - started) / 1_000_000_000.0),
+                )
+                try {
+                    Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
-            audio.stop()
-        } finally { audio.release() }
+            runCatching { audio.stop() }
+        } finally {
+            runCatching { audio.release() }
+            PcmAudioCapture.abandonFocus(appContext, focusReq)
+        }
     }
 
     private fun failure(s: Session, file: File?, message: String) {
         val saved = file?.takeIf { it.isFile && it.length() > 0 }
-        event(s, "error", JSONObject().put("message", message).put("retryable", saved != null)
-            .put("audioPath", saved?.absolutePath ?: "").put("compressed", s.compressed))
+        event(
+            s,
+            "error",
+            JSONObject()
+                .put("message", message)
+                .put("retryable", saved != null)
+                .put("audioPath", saved?.absolutePath ?: "")
+                .put("compressed", s.compressed),
+        )
     }
 
     private fun transcribe(s: Session, file: File) {
         val server = s.server ?: error("Reconnect To The Computer And Retry")
         event(s, "transcribing")
         val started = System.nanoTime()
-        val request = Request.Builder().url(s.base.trimEnd('/') + "/transcribe")
+        val prefs = runCatching { ScreenIdentityStore(appContext).loadClientPrefs() }.getOrNull()
+        val engineQuery = when (prefs?.dictationEngine) {
+            DictationEngine.WHISPER -> "?engine=whisper"
+            else -> "?engine=parakeet"
+        }
+        val request = Request.Builder()
+            .url(s.base.trimEnd('/') + "/transcribe" + engineQuery)
             .header("Authorization", "Bearer " + server.token)
-            .post(file.asRequestBody((if (s.compressed) "audio/mp4" else "audio/wav").toMediaType())).build()
-        val call = RelayTLS.client(server, client).newCall(request); s.call = call
-        if (s.cancelled) {call.cancel();return}
+            .post(file.asRequestBody((if (s.compressed) "audio/mp4" else "audio/wav").toMediaType()))
+            .build()
+        val call = RelayTLS.client(server, client).newCall(request)
+        s.call = call
+        if (s.cancelled) {
+            call.cancel()
+            return
+        }
         call.execute().use { response ->
             val body = response.body?.string() ?: ""
             val data = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
             check(response.isSuccessful) { data.optString("error").ifEmpty { "Could Not Transcribe On The Computer" } }
             val text = data.optString("text").trim()
             check(text.isNotEmpty()) { "No Speech Detected" }
-            event(s, "transcript", JSONObject().put("text", text).put("durationMs", data.optLong("durationMs"))
-                .put("totalMs", (System.nanoTime() - started) / 1000000)
-                .put("audioBytes", data.optLong("audioBytes", file.length())).put("uploadBytes", file.length()))
+            event(
+                s,
+                "transcript",
+                JSONObject()
+                    .put("text", text)
+                    .put("durationMs", data.optLong("durationMs"))
+                    .put("totalMs", (System.nanoTime() - started) / 1_000_000)
+                    .put("audioBytes", data.optLong("audioBytes", file.length()))
+                    .put("uploadBytes", file.length()),
+            )
         }
     }
 
     fun retry(id: String, path: String, compressed: Boolean, server: Server, base: String): Boolean {
-        val file = savedFile(context, path) ?: return false
+        val file = savedFile(appContext, path) ?: return false
         val s = synchronized(lock) {
             if (current != null) return false
-            Session(id, compressed).also { it.stopped = true; it.server = server; it.base = base; current = it }
+            Session(id, compressed).also {
+                it.stopped = true
+                it.server = server
+                it.base = base
+                current = it
+            }
         }
-        Thread({
+        val worker = Thread({
             var complete = false
-            try {transcribe(s, file);complete=true}
-            catch (e: Exception) {failure(s,file,e.message ?: "Could Not Transcribe. Your Recording Is Saved")}
-            finally {
+            try {
+                transcribe(s, file)
+                complete = true
+            } catch (e: Exception) {
+                if (!s.cancelled) {
+                    failure(s, file, e.message ?: "Could Not Transcribe. Your Recording Is Saved")
+                }
+            } finally {
                 if (complete || s.cancelled) file.delete()
-                synchronized(lock) {if(current === s)current=null}
+                synchronized(lock) { if (current === s) current = null }
                 recordingChanged()
             }
-        }, "RelayVoiceRetry").start()
+        }, "RelayVoiceRetry")
+        s.workerThread = worker
+        worker.start()
         return true
     }
 
     fun finish(server: Server, base: String) {
-        synchronized(lock) { current?.let { it.server = server; it.base = base; it.stopped = true } }
+        synchronized(lock) {
+            current?.let {
+                it.server = server
+                it.base = base
+                it.stopped = true
+                runCatching { it.activeRecorder?.stop() }
+            }
+        }
         recordingChanged()
     }
 
     fun cancel() {
-        synchronized(lock) { current?.let { it.cancelled = true; it.stopped = true; it.call?.cancel() } }
+        synchronized(lock) {
+            current?.let {
+                it.cancelled = true
+                it.stopped = true
+                runCatching { it.activeRecorder?.stop() }
+                it.call?.cancel()
+                it.workerThread?.interrupt()
+            }
+        }
         recordingChanged()
     }
-
-    private fun wavHeader(bytes: Long): ByteArray = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-        .put("RIFF".toByteArray()).putInt((bytes + 36).toInt()).put("WAVEfmt ".toByteArray()).putInt(16)
-        .putShort(1).putShort(1).putInt(16000).putInt(32000).putShort(2).putShort(16)
-        .put("data".toByteArray()).putInt(bytes.toInt()).array()
 }

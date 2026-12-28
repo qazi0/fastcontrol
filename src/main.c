@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/rand.h>
+#include <poll.h>
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
@@ -26,10 +27,16 @@
 extern char **environ;
 
 static volatile sig_atomic_t g_stop_requested = 0;
+static int g_sig_pipe[2] = {-1, -1};
 
 static void handle_signal(int sig) {
     (void)sig;
     g_stop_requested = 1;
+    if (g_sig_pipe[1] >= 0) {
+        uint8_t b = 1u;
+        ssize_t ignored = write(g_sig_pipe[1], &b, 1u);
+        (void)ignored;
+    }
 }
 
 static void detect_home_dir(char *out, size_t cap) {
@@ -110,7 +117,8 @@ static void detect_host_name(char *out, size_t cap) {
                     }
                     out[total] = '\0';
                     int status = 0;
-                    (void)waitpid(pid, &status, 0);
+                    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+                    }
                     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
                         out[0] = '\0';
                     }
@@ -249,6 +257,9 @@ static void print_usage(const char *prog) {
     printf(
         "Usage: %s [options]\n"
         "  -port <int>        Port to listen on (default %d)\n"
+        "  -screen-port <int> UDP port for screen streaming (default %d)\n"
+        "  -no-screen         Disable native screen streaming host\n"
+        "  -menubar           Run with macOS menu bar status popover\n"
         "  -bind <spec>       Comma-separated IPs or 'auto' (default auto)\n"
         "  -token-file <path> Pairing token file (default ~/.fastcontrol/token)\n"
         "  -ipc <path>        Desktop app IPC socket (default ~/.codex/ipc/ipc.sock)\n"
@@ -259,7 +270,8 @@ static void print_usage(const char *prog) {
         "  -install-speech    Download and prepare the local speech model\n"
         "  -usage-json        Print local usage report as JSON and exit\n",
         prog ? prog : "fastcontrol",
-        DEFAULT_PORT
+        DEFAULT_PORT,
+        DEFAULT_SCREEN_PORT
     );
 }
 
@@ -282,6 +294,7 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
     *show_help = false;
     memset(cfg, 0, sizeof(*cfg));
     cfg->port = DEFAULT_PORT;
+    cfg->screen_port = DEFAULT_SCREEN_PORT;
     (void)snprintf(cfg->bind_spec, sizeof(cfg->bind_spec), "auto");
     detect_home_dir(cfg->home_dir, sizeof(cfg->home_dir));
     detect_host_name(cfg->host_name, sizeof(cfg->host_name));
@@ -332,6 +345,39 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
                 return false;
             }
             cfg->port = (int)p;
+        } else if (strcmp(key, "screen-port") == 0) {
+            if (!val) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Missing value for -screen-port\n");
+                    return false;
+                }
+                val = argv[++i];
+            }
+            char *endp = NULL;
+            long p = strtol(val, &endp, 10);
+            if (!endp || *endp != '\0' || p < 0 || p > 65535) {
+                fprintf(stderr, "Invalid screen port: %s\n", val);
+                return false;
+            }
+            cfg->screen_port = (uint16_t)p;
+        } else if (strcmp(key, "no-screen") == 0) {
+            if (val) {
+                if (!parse_bool_str(val, &cfg->no_screen)) {
+                    fprintf(stderr, "Invalid boolean for -no-screen: %s\n", val);
+                    return false;
+                }
+            } else {
+                cfg->no_screen = true;
+            }
+        } else if (strcmp(key, "menubar") == 0) {
+            if (val) {
+                if (!parse_bool_str(val, &cfg->mode_menubar)) {
+                    fprintf(stderr, "Invalid boolean for -menubar: %s\n", val);
+                    return false;
+                }
+            } else {
+                cfg->mode_menubar = true;
+            }
         } else if (strcmp(key, "bind") == 0) {
             if (!val) {
                 if (i + 1 >= argc) {
@@ -548,6 +594,15 @@ int main(int argc, char **argv) {
     }
 
     /* Server mode */
+    if (pipe(g_sig_pipe) == 0) {
+        (void)fcntl(g_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(g_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+        int fl0 = fcntl(g_sig_pipe[0], F_GETFL, 0);
+        int fl1 = fcntl(g_sig_pipe[1], F_GETFL, 0);
+        if (fl0 >= 0) (void)fcntl(g_sig_pipe[0], F_SETFL, fl0 | O_NONBLOCK);
+        if (fl1 >= 0) (void)fcntl(g_sig_pipe[1], F_SETFL, fl1 | O_NONBLOCK);
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handle_signal;
@@ -662,17 +717,47 @@ int main(int argc, char **argv) {
     }
     hub_set_addresses(hub, init_url_ptrs, init_url_count, pin_hex);
 
+    ScreenHost *screen_host = NULL;
+    if (!cfg.no_screen) {
+        char fp12[13];
+        hub_compute_token_fp12(hub, fp12);
+        screen_host = screen_host_create(hub, cfg.screen_port, cfg.home_dir, cfg.host_name, fp12);
+        if (screen_host) {
+            hub_set_screen_host(hub, screen_host);
+        }
+#ifdef FC_ENABLE_SCREEN_HOST
+        else {
+            fprintf(stderr, "fastcontrol: screen host unavailable (failed to initialize screen host for UDP port %u)\n",
+                    (unsigned int)cfg.screen_port);
+        }
+#endif
+    }
+    control_panel_init(hub);
+    if (screen_host && screen_host_start(screen_host) != STATUS_OK) {
+        fprintf(stderr, "fastcontrol: screen host unavailable on UDP port %u\n", (unsigned int)cfg.screen_port);
+        hub_set_screen_host(hub, NULL);
+        screen_host_destroy(screen_host);
+        screen_host = NULL;
+    }
+
     hub_start(hub);
 
     HttpServer *srv = NULL;
     RelayStatus hst = http_server_start(hub, tls_ctx, bind_ptrs, bind_count, cfg.port, &srv);
     if (hst != STATUS_OK) {
         fprintf(stderr, "fastcontrol: failed to start HTTP server on port %d (%d)\n", cfg.port, (int)hst);
+        if (screen_host) {
+            screen_host_stop(screen_host);
+            hub_set_screen_host(hub, NULL);
+            screen_host_destroy(screen_host);
+        }
         hub_stop(hub);
         hub_destroy(hub);
         if (tls_ctx) {
             tls_destroy(tls_ctx);
         }
+        if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
+        if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
         return 1;
     }
 
@@ -725,18 +810,47 @@ int main(int argc, char **argv) {
     }
     (void)fflush(stdout);
 
-    while (!g_stop_requested) {
-        struct timespec ts = { 0, 100000000L };
-        (void)nanosleep(&ts, NULL);
+    if (cfg.mode_menubar) {
+        (void)host_run_menubar_app(hub, screen_host);
+    } else {
+        while (!g_stop_requested) {
+            if (g_sig_pipe[0] >= 0) {
+                struct pollfd pfd;
+                pfd.fd = g_sig_pipe[0];
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr = poll(&pfd, 1, -1);
+                if (pr > 0 && (pfd.revents & POLLIN) != 0) {
+                    uint8_t drain[16];
+                    ssize_t r = read(g_sig_pipe[0], drain, sizeof(drain));
+                    (void)r;
+                }
+            } else {
+                pause();
+            }
+        }
     }
 
     hub_begin_shutdown(hub);
     http_server_stop(srv);
     http_server_destroy(srv);
+    if (screen_host) {
+        screen_host_stop(screen_host);
+        hub_set_screen_host(hub, NULL);
+        screen_host_destroy(screen_host);
+    }
     hub_stop(hub);
     hub_destroy(hub);
     if (tls_ctx) {
         tls_destroy(tls_ctx);
+    }
+    if (g_sig_pipe[0] >= 0) {
+        close(g_sig_pipe[0]);
+        g_sig_pipe[0] = -1;
+    }
+    if (g_sig_pipe[1] >= 0) {
+        close(g_sig_pipe[1]);
+        g_sig_pipe[1] = -1;
     }
     return 0;
 }

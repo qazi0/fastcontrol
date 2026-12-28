@@ -489,8 +489,13 @@ static uint16_t u_intern_model(UsageManager *um, const char *s) {
         um->model_pool = np;
         um->model_pool_cap = ncap;
     }
+    char *dup = u_strdup(s);
+    if (!dup) {
+        pthread_mutex_unlock(&um->intern_mu);
+        return 0;
+    }
     uint16_t idx = (uint16_t)um->model_pool_len;
-    um->model_pool[um->model_pool_len++] = u_strdup(s);
+    um->model_pool[um->model_pool_len++] = dup;
     pthread_mutex_unlock(&um->intern_mu);
     return idx;
 }
@@ -518,8 +523,13 @@ static uint8_t u_intern_tier(UsageManager *um, const char *s) {
         um->tier_pool = np;
         um->tier_pool_cap = ncap;
     }
+    char *dup = u_strdup(s);
+    if (!dup) {
+        pthread_mutex_unlock(&um->intern_mu);
+        return 0;
+    }
     uint8_t idx = (uint8_t)um->tier_pool_len;
-    um->tier_pool[um->tier_pool_len++] = u_strdup(s);
+    um->tier_pool[um->tier_pool_len++] = dup;
     pthread_mutex_unlock(&um->intern_mu);
     return idx;
 }
@@ -1791,6 +1801,7 @@ static void u_candvec_push(CandVec *v, const char *path, int64_t size,
     ScanCandidate c;
     memset(&c, 0, sizeof(c));
     c.path = u_strdup(path);
+    if (!c.path) return;
     c.size = size;
     c.mtime_sec = mtime_sec;
     c.mtime_nsec = mtime_nsec;
@@ -2996,63 +3007,8 @@ static bool u_str_has_non_ws(const char *s) {
     return false;
 }
 
-static bool u_json_has_nonempty_cred(yyjson_val *val, int depth) {
-    if (!val || depth > 6) return false;
-    if (yyjson_is_str(val)) {
-        return u_str_has_non_ws(yyjson_get_str(val));
-    }
-    if (yyjson_is_obj(val)) {
-        size_t idx = 0u, max_i = 0u;
-        yyjson_val *k = NULL, *v = NULL;
-        yyjson_obj_foreach(val, idx, max_i, k, v) {
-            (void)k;
-            if (u_json_has_nonempty_cred(v, depth + 1)) return true;
-        }
-        return false;
-    }
-    if (yyjson_is_arr(val)) {
-        size_t idx = 0u, max_i = 0u;
-        yyjson_val *el = NULL;
-        yyjson_arr_foreach(val, idx, max_i, el) {
-            if (u_json_has_nonempty_cred(el, depth + 1)) return true;
-        }
-        return false;
-    }
-    return false;
-}
-
-/*
- * Strict Grok credential guard: NEVER spawn grok CLI when signed out.
- * Accepts non-empty GROK_API_KEY / XAI_API_KEY or a non-empty auth.json
- * JSON object containing at least one non-whitespace credential string.
- */
 static bool u_grok_has_auth(const char *grok_root) {
-    if (u_str_has_non_ws(getenv("GROK_API_KEY")) || u_str_has_non_ws(getenv("XAI_API_KEY"))) {
-        return true;
-    }
-    if (!grok_root || grok_root[0] == '\0') return false;
-    char auth_path[PATH_MAX];
-    int pn = snprintf(auth_path, sizeof(auth_path), "%s/auth.json", grok_root);
-    if (pn <= 0 || (size_t)pn >= sizeof(auth_path)) return false;
-
-    struct stat st;
-    if (stat(auth_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        return false;
-    }
-    uint8_t *raw = NULL;
-    size_t raw_len = 0u;
-    if (!read_file_bounded(auth_path, 1024u * 1024u, &raw, &raw_len) || !raw || raw_len == 0u) {
-        free(raw);
-        return false;
-    }
-    yyjson_doc *adoc = yyjson_read((const char *)raw, raw_len, 0);
-    free(raw);
-    if (!adoc) return false;
-    yyjson_val *r = yyjson_doc_get_root(adoc);
-    bool signed_in = (r && yyjson_is_obj(r) && yyjson_obj_size(r) > 0u &&
-                      u_json_has_nonempty_cred(r, 0));
-    yyjson_doc_free(adoc);
-    return signed_in;
+    return grok_auth_configured(grok_root);
 }
 
 static bool u_is_regular_exec(const char *path) {
@@ -4537,6 +4493,46 @@ static char *u_context_quota_json(UsageManager *um, uint8_t prov, bool refresh,
     char *json = u_serialize_report(&r, out_len);
     u_report_free(&r);
     return json;
+}
+
+void usage_append_cached_quotas_obj(UsageManager *um, yyjson_mut_doc *doc, yyjson_mut_val *obj) {
+    if (!um || !doc || !obj) return;
+    static const char *const kNames[USAGE_PROVIDER_COUNT] = {
+        "codex", "claude", "antigravity", "grok"
+    };
+    pthread_mutex_lock(&um->mu);
+    yyjson_mut_obj_add_bool(doc, obj, "cached", um->has_cached_report);
+    yyjson_mut_obj_add_sint(doc, obj, "updatedAt", um->has_cached_report ? um->cached_report.updated_at : 0);
+    yyjson_mut_val *provs = yyjson_mut_obj(doc);
+    for (size_t i = 0u; i < USAGE_PROVIDER_COUNT; i++) {
+        const ProviderUsage *q = um->quotas[i].has_data
+            ? &um->quotas[i].data
+            : (um->has_cached_report ? &um->cached_report.providers[i] : NULL);
+        yyjson_mut_val *po = yyjson_mut_obj(doc);
+        if (q) {
+            yyjson_mut_obj_add_strcpy(doc, po, "plan", q->plan);
+            yyjson_mut_obj_add_sint(doc, po, "quotaAt", q->quota_at);
+            yyjson_mut_obj_add_strcpy(doc, po, "quotaError", q->quota_error);
+            yyjson_mut_val *warr = yyjson_mut_arr(doc);
+            for (size_t w = 0u; w < q->window_count; w++) {
+                yyjson_mut_val *wo = yyjson_mut_obj(doc);
+                yyjson_mut_obj_add_strcpy(doc, wo, "label", q->windows[w].label);
+                yyjson_mut_obj_add_real(doc, wo, "usedPercent", q->windows[w].used);
+                yyjson_mut_obj_add_real(doc, wo, "remainingPercent", q->windows[w].remaining);
+                yyjson_mut_obj_add_sint(doc, wo, "resetsAt", q->windows[w].reset_at);
+                yyjson_mut_arr_add_val(warr, wo);
+            }
+            yyjson_mut_obj_add_val(doc, po, "windows", warr);
+        } else {
+            yyjson_mut_obj_add_str(doc, po, "plan", "");
+            yyjson_mut_obj_add_sint(doc, po, "quotaAt", 0);
+            yyjson_mut_obj_add_str(doc, po, "quotaError", "");
+            yyjson_mut_obj_add_val(doc, po, "windows", yyjson_mut_arr(doc));
+        }
+        yyjson_mut_obj_add_val(doc, provs, kNames[i], po);
+    }
+    yyjson_mut_obj_add_val(doc, obj, "providers", provs);
+    pthread_mutex_unlock(&um->mu);
 }
 
 char *usage_collect_json(UsageManager *um, bool force_refresh, size_t *out_len) {

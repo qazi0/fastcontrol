@@ -137,6 +137,8 @@ class NetworkMonitor(
     private val tag: String = "NetworkMonitor",
     private val debounceMs: Long = 350L,
     private val warmupMs: Long = 500L,
+    private val fastDebounceMs: Long = 75L,
+    private val onFastChange: ((NetworkEvent) -> Unit)? = null,
     private val onChange: (NetworkEvent) -> Unit,
 ) {
     private val appContext = context.applicationContext
@@ -147,6 +149,8 @@ class NetworkMonitor(
     private var startedAtMs = 0L
     private var pendingReason: String? = null
     private var pendingLanChanged = false
+    private var fastPendingReason: String? = null
+    private var fastPendingLanChanged = false
 
     private val flush = Runnable {
         val reason = pendingReason ?: return@Runnable
@@ -157,6 +161,16 @@ class NetworkMonitor(
         onChange(event)
     }
 
+    private val fastFlush = Runnable {
+        val listener = onFastChange ?: return@Runnable
+        val reason = fastPendingReason ?: return@Runnable
+        val lanChanged = fastPendingLanChanged
+        fastPendingReason = null
+        fastPendingLanChanged = false
+        val event = tracker.currentEvent(reason, lanChanged)
+        listener(event)
+    }
+
     fun start() {
         if (callback != null) return
         val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return
@@ -164,6 +178,8 @@ class NetworkMonitor(
         startedAtMs = SystemClock.elapsedRealtime()
         pendingReason = null
         pendingLanChanged = false
+        fastPendingReason = null
+        fastPendingLanChanged = false
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -233,8 +249,11 @@ class NetworkMonitor(
 
     fun stop() {
         main.removeCallbacks(flush)
+        main.removeCallbacks(fastFlush)
         pendingReason = null
         pendingLanChanged = false
+        fastPendingReason = null
+        fastPendingLanChanged = false
         val cb = callback ?: return
         callback = null
         try {
@@ -252,6 +271,12 @@ class NetworkMonitor(
         pendingLanChanged = pendingLanChanged || update.lanChanged
         main.removeCallbacks(flush)
         main.postDelayed(flush, debounceMs)
+        if (onFastChange != null) {
+            fastPendingReason = mergeReason(fastPendingReason, update.reason)
+            fastPendingLanChanged = fastPendingLanChanged || update.lanChanged
+            main.removeCallbacks(fastFlush)
+            main.postDelayed(fastFlush, fastDebounceMs)
+        }
     }
 
     companion object {

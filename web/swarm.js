@@ -582,13 +582,20 @@ function writeSwarmTabHash(tab) {
 function paintSwarmButton(button, workingCount = 0) {
   if (!button) return;
   const liveDot = workingCount > 0 ? '<span class="dot live-run" aria-hidden="true"></span>' : "";
-  button.innerHTML = `${liveDot}${SWARM_ICON_SVG}`;
+  button.innerHTML = `${SWARM_ICON_SVG}${liveDot}`;
   button.classList.remove("hidden");
   button.setAttribute(
     "aria-label",
     workingCount > 0 ? `Swarm, ${workingCount} Working` : "Swarm"
   );
 }
+
+window.threadHasSwarm = () => {
+  if (!S.id || !S.sid) return false;
+  const info = typeof findThread === "function" ? findThread(S.sid, S.id, S.provider) : null;
+  return Boolean(S.meta?.hasSwarm || info?.hasSwarm || swarmCache.get(swarmCacheKey(S.sid, S.id))?.data?.hasSwarm);
+};
+const swarmAsleep = () => document.visibilityState !== "visible" || !!S.covered;
 
 window.refreshThreadSwarm = async () => {
   const button = $("swarm-btn");
@@ -666,12 +673,12 @@ function scheduleSwarmPoll() {
     swarmState.pollTimer = 0;
   }
   if (S.view !== "swarm") return;
-  if (document.visibilityState !== "visible") return;
+  if (swarmAsleep()) return;
   if (!swarmState.server || !swarmState.threadId) return;
   const delay = workingMemberCount(swarmState.data) > 0 ? SWARM_POLL_ACTIVE_MS : SWARM_POLL_IDLE_MS;
   swarmState.pollTimer = setTimeout(async () => {
     swarmState.pollTimer = 0;
-    if (S.view !== "swarm" || document.visibilityState !== "visible") return;
+    if (S.view !== "swarm" || swarmAsleep()) return;
     await fetchSwarm({ silent: true });
     scheduleSwarmPoll();
   }, delay);
@@ -700,8 +707,6 @@ async function fetchSwarm({ silent = false, beforeSeq = null, force = false } = 
   } else if (!silent || !swarmState.data) {
     swarmState.loading = !swarmState.data;
   }
-  const refreshBtn = $("swarm-refresh");
-  if (!silent && refreshBtn) refreshBtn.classList.add("spinning");
   if (!silent && !isEarlier && !swarmState.data) renderSwarmView();
 
   const payload = { op: "swarm", provider: "antigravity", id: threadId, limit: SWARM_BOARD_LIMIT };
@@ -714,7 +719,6 @@ async function fetchSwarm({ silent = false, beforeSeq = null, force = false } = 
     res = { ok: false, msg: "Could not load swarm" };
   }
 
-  if (refreshBtn) refreshBtn.classList.remove("spinning");
   if (swarmState.server !== server || swarmState.threadId !== threadId) return;
   if (!isEarlier && gen < swarmState.requestGen && !force) return;
 
@@ -857,6 +861,7 @@ function renderSwarmHeader() {
     ? `<span class="swarm-sub-live"><span class="dot live-run" aria-hidden="true"></span>Live</span><span>${working} Working, ${members.length} ${memberWord}</span>`
     : `<span>${members.length} ${memberWord}</span>`;
   if (boardN) boardN.textContent = postTotal > 0 ? String(postTotal) : "";
+  window.refreshScreenButtons?.();
   if (membersN) membersN.textContent = aliveCount > 0 ? String(aliveCount) : (members.length ? String(members.length) : "");
 }
 window.renderSwarmHeader = renderSwarmHeader;
@@ -1542,7 +1547,7 @@ function startGraphAnimation() {
     swarmState.graphRaf = 0;
   }
   if (S.view !== "swarm" || swarmState.tab !== "graph") return;
-  if (document.visibilityState !== "visible") return;
+  if (swarmAsleep()) return;
   if (swarmState.graphFlowPaused) return;
   if (typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 
@@ -1855,9 +1860,14 @@ $("swarm-btn")?.addEventListener("click", () => {
   window.openSwarm(S.sid, S.id, true, S.provider || "antigravity");
 });
 
-$("swarm-refresh")?.addEventListener("click", () => {
-  fetchSwarm({ silent: false, force: true });
-});
+// Live Screen covers this view without hiding it, so it says when to sleep.
+window.pauseSwarmView = () => stopSwarmPoll();
+window.resumeSwarmView = () => {
+  if (S.view !== "swarm" || swarmAsleep()) return;
+  fetchSwarm({ silent: true, force: true });
+  scheduleSwarmPoll();
+  if (swarmState.tab === "graph") startGraphAnimation();
+};
 
 $("swarm-tabs")?.addEventListener("click", (event) => {
   const btn = event.target.closest("[data-swarm-tab]");

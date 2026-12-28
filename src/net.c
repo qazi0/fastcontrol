@@ -32,12 +32,17 @@
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <SystemConfiguration/SystemConfiguration.h>
+#include <dns_sd.h>
 #endif
 
 extern char **environ;
 
 static pthread_mutex_t g_mdns_mu = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __APPLE__
+static DNSServiceRef g_mdns_ref = NULL;
+#else
 static pid_t g_mdns_pid = -1;
+#endif
 static bool g_mdns_atexit_registered = false;
 
 static bool is_cgnat_u32(uint32_t ip_host) {
@@ -175,6 +180,13 @@ size_t net_discover_addrs(char out_ips[][64], size_t max_ips, char *out_preferre
 }
 
 static void mdns_stop_locked(void) {
+#ifdef __APPLE__
+    if (g_mdns_ref != NULL) {
+        DNSServiceRef ref = g_mdns_ref;
+        g_mdns_ref = NULL;
+        DNSServiceRefDeallocate(ref);
+    }
+#else
     if (g_mdns_pid <= 0) {
         return;
     }
@@ -194,6 +206,7 @@ static void mdns_stop_locked(void) {
     (void)kill(target, SIGKILL);
     while (waitpid(target, &wstatus, 0) < 0 && errno == EINTR) {
     }
+#endif
 }
 
 void net_mdns_stop(void) {
@@ -206,22 +219,19 @@ static void mdns_atexit_cleanup(void) {
     net_mdns_stop();
 }
 
-void net_mdns_start(
+void net_mdns_start_ex(
     const char *host_name,
     int port,
     bool use_tls,
     const char *token_fp,
-    const char *local_host
+    const char *local_host,
+    bool has_screen,
+    bool has_voice,
+    uint16_t udp_port
 ) {
     if (port <= 0 || port > 65535) {
         return;
     }
-    if (access("/usr/bin/dns-sd", X_OK) != 0) {
-        return;
-    }
-
-    pthread_mutex_lock(&g_mdns_mu);
-    mdns_stop_locked();
 
     char svc_name[128];
     if (host_name && host_name[0] != '\0') {
@@ -229,6 +239,87 @@ void net_mdns_start(
     } else {
         snprintf(svc_name, sizeof(svc_name), "fastcontrol");
     }
+
+    char short_host[144];
+    short_host[0] = '\0';
+    if (local_host && local_host[0] != '\0') {
+        snprintf(short_host, sizeof(short_host), "%s", local_host);
+        size_t slen = strlen(short_host);
+        while (slen > 0u && short_host[slen - 1u] == '.') {
+            short_host[--slen] = '\0';
+        }
+        if (slen > 6u && strcasecmp(short_host + slen - 6u, ".local") == 0) {
+            short_host[slen - 6u] = '\0';
+        }
+    }
+
+#ifdef __APPLE__
+    pthread_mutex_lock(&g_mdns_mu);
+    mdns_stop_locked();
+
+    uint8_t txt_buf[512];
+    TXTRecordRef txt;
+    TXTRecordCreate(&txt, (uint16_t)sizeof(txt_buf), txt_buf);
+
+    if (token_fp && token_fp[0] != '\0') {
+        char fp12[13];
+        snprintf(fp12, sizeof(fp12), "%.12s", token_fp);
+        (void)TXTRecordSetValue(&txt, "fp", (uint8_t)strlen(fp12), fp12);
+    }
+    if (short_host[0] != '\0') {
+        size_t hlen = strlen(short_host);
+        if (hlen > 250u) {
+            hlen = 250u;
+        }
+        (void)TXTRecordSetValue(&txt, "host", (uint8_t)hlen, short_host);
+    }
+    const char *tls_val = use_tls ? "1" : "0";
+    const char *screen_val = has_screen ? "1" : "0";
+    const char *voice_val = has_voice ? "1" : "0";
+    (void)TXTRecordSetValue(&txt, "tls", 1u, tls_val);
+    (void)TXTRecordSetValue(&txt, "v", 1u, "3");
+    (void)TXTRecordSetValue(&txt, "agents", 1u, "1");
+    (void)TXTRecordSetValue(&txt, "screen", 1u, screen_val);
+    (void)TXTRecordSetValue(&txt, "voice", 1u, voice_val);
+    if (has_screen && udp_port > 0u) {
+        char udp_val[16];
+        snprintf(udp_val, sizeof(udp_val), "%u", (unsigned int)udp_port);
+        (void)TXTRecordSetValue(&txt, "udp_port", (uint8_t)strlen(udp_val), udp_val);
+    }
+
+    DNSServiceRef ref = NULL;
+    DNSServiceErrorType err = DNSServiceRegister(
+        &ref,
+        0,
+        0,
+        svc_name,
+        "_fastcontrol._tcp",
+        "local",
+        NULL,
+        htons((uint16_t)port),
+        TXTRecordGetLength(&txt),
+        TXTRecordGetBytesPtr(&txt),
+        NULL,
+        NULL
+    );
+    TXTRecordDeallocate(&txt);
+
+    if (err == kDNSServiceErr_NoError && ref != NULL) {
+        g_mdns_ref = ref;
+        if (!g_mdns_atexit_registered) {
+            g_mdns_atexit_registered = true;
+            atexit(mdns_atexit_cleanup);
+        }
+    }
+    pthread_mutex_unlock(&g_mdns_mu);
+#else
+    if (access("/usr/bin/dns-sd", X_OK) != 0) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_mdns_mu);
+    mdns_stop_locked();
+
     char port_buf[16];
     snprintf(port_buf, sizeof(port_buf), "%d", port);
 
@@ -239,31 +330,29 @@ void net_mdns_start(
     char arg_ver[] = "v=3";
     char arg_tls_on[] = "tls=1";
     char arg_tls_off[] = "tls=0";
+    char arg_agents[] = "agents=1";
+    char arg_screen_on[] = "screen=1";
+    char arg_screen_off[] = "screen=0";
+    char arg_voice_on[] = "voice=1";
+    char arg_voice_off[] = "voice=0";
+    char arg_udp[32];
     char arg_fp[32];
     char arg_host[160];
+    arg_udp[0] = '\0';
     arg_fp[0] = '\0';
     arg_host[0] = '\0';
 
+    if (has_screen && udp_port > 0u) {
+        snprintf(arg_udp, sizeof(arg_udp), "udp_port=%u", (unsigned int)udp_port);
+    }
     if (token_fp && token_fp[0] != '\0') {
         snprintf(arg_fp, sizeof(arg_fp), "fp=%.12s", token_fp);
     }
-    if (local_host && local_host[0] != '\0') {
-        char short_host[144];
-        snprintf(short_host, sizeof(short_host), "%s", local_host);
-        size_t slen = strlen(short_host);
-        while (slen > 0u && short_host[slen - 1u] == '.') {
-            short_host[--slen] = '\0';
-        }
-        if (slen > 6u && strcasecmp(short_host + slen - 6u, ".local") == 0) {
-            short_host[slen - 6u] = '\0';
-            slen -= 6u;
-        }
-        if (slen > 0u) {
-            snprintf(arg_host, sizeof(arg_host), "host=%s", short_host);
-        }
+    if (short_host[0] != '\0') {
+        snprintf(arg_host, sizeof(arg_host), "host=%s", short_host);
     }
 
-    char *argv[12];
+    char *argv[16];
     size_t argc = 0u;
     argv[argc++] = arg_bin;
     argv[argc++] = arg_flag;
@@ -279,6 +368,12 @@ void net_mdns_start(
     }
     argv[argc++] = use_tls ? arg_tls_on : arg_tls_off;
     argv[argc++] = arg_ver;
+    argv[argc++] = arg_agents;
+    argv[argc++] = has_screen ? arg_screen_on : arg_screen_off;
+    argv[argc++] = has_voice ? arg_voice_on : arg_voice_off;
+    if (arg_udp[0] != '\0') {
+        argv[argc++] = arg_udp;
+    }
     argv[argc] = NULL;
 
     posix_spawn_file_actions_t actions;
@@ -317,6 +412,73 @@ void net_mdns_start(
         }
     }
     pthread_mutex_unlock(&g_mdns_mu);
+#endif
+}
+
+void net_mdns_start(
+    const char *host_name,
+    int port,
+    bool use_tls,
+    const char *token_fp,
+    const char *local_host
+) {
+    net_mdns_start_ex(host_name, port, use_tls, token_fp, local_host, false, false, 0u);
+}
+
+size_t net_get_host_endpoints(uint16_t port, NetHostEndpoint *out, size_t max_out) {
+    if (!out || max_out == 0u || port == 0u) {
+        return 0u;
+    }
+    char ips[32][64];
+    size_t ip_count = net_discover_addrs(ips, 32u, NULL, 0u);
+    size_t count = 0u;
+
+    /* 1. RFC 1918 LAN IPv4 addresses first */
+    for (size_t i = 0u; i < ip_count && count < max_out; i++) {
+        if (net_is_loopback_ip(ips[i])) {
+            continue;
+        }
+        if (net_is_private_ipv4(ips[i])) {
+            (void)snprintf(out[count].host, sizeof(out[count].host), "%s", ips[i]);
+            out[count].port = port;
+            (void)snprintf(out[count].kind, sizeof(out[count].kind), "lan");
+            count++;
+        }
+    }
+
+    /* 2. Bonjour .local hostname */
+    char local_host[256] = "";
+    if (count < max_out && net_local_hostname(local_host, sizeof(local_host))) {
+        (void)snprintf(out[count].host, sizeof(out[count].host), "%s", local_host);
+        out[count].port = port;
+        (void)snprintf(out[count].kind, sizeof(out[count].kind), "lan");
+        count++;
+    }
+
+    /* 3. Tailscale CGNAT 100.64.0.0/10 IPv4 addresses */
+    for (size_t i = 0u; i < ip_count && count < max_out; i++) {
+        if (net_is_loopback_ip(ips[i]) || net_is_private_ipv4(ips[i])) {
+            continue;
+        }
+        struct in_addr v4;
+        if (inet_pton(AF_INET, ips[i], &v4) == 1 && is_cgnat_u32(ntohl(v4.s_addr))) {
+            (void)snprintf(out[count].host, sizeof(out[count].host), "%s", ips[i]);
+            out[count].port = port;
+            (void)snprintf(out[count].kind, sizeof(out[count].kind), "tailscale");
+            count++;
+        }
+    }
+
+    /* 4. Tailscale MagicDNS .ts.net hostname */
+    char ts_host[256] = "";
+    if (count < max_out && net_tailscale_hostname(ts_host, sizeof(ts_host))) {
+        (void)snprintf(out[count].host, sizeof(out[count].host), "%s", ts_host);
+        out[count].port = port;
+        (void)snprintf(out[count].kind, sizeof(out[count].kind), "tailscale");
+        count++;
+    }
+
+    return count;
 }
 
 bool net_local_hostname(char *out, size_t cap) {

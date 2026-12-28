@@ -219,7 +219,7 @@ function paintThreadAgentsButton(button, agents, hintCount = 0) {
     : waitingCount > 0
       ? '<span class="dot live-wait" aria-hidden="true"></span>'
       : "";
-  button.innerHTML = `${liveDot}${I.agent}<span class="agents-btn-count">${total}</span>`;
+  button.innerHTML = `${I.agent}${liveDot}`;
   button.classList.remove("hidden");
   button.setAttribute(
     "aria-label",
@@ -231,7 +231,8 @@ function paintThreadAgentsButton(button, agents, hintCount = 0) {
 
 window.refreshThreadAgents = async () => {
   const button = $("agents-btn");
-  if (S.view !== "thread" || !S.id) { button.classList.add("hidden"); return; }
+  // The Swarm button already covers these workers; the chat menu still lists them.
+  if (S.view !== "thread" || !S.id || window.threadHasSwarm?.()) { button.classList.add("hidden"); return; }
   const server = S.sid, parent = S.id, provider = S.provider;
   const cached = window.peekSubsessions(server, parent, provider);
   const threadInfo = typeof findThread === "function" ? findThread(server, parent, provider) : null;
@@ -241,6 +242,7 @@ window.refreshThreadAgents = async () => {
   }
   const entry = await readAgents(server, parent, false, provider);
   if (S.provider !== provider || S.sid !== server || S.id !== parent || S.view !== "thread") return;
+  if (window.threadHasSwarm?.()) { button.classList.add("hidden"); return; }
   paintThreadAgentsButton(button, entry.agents, 0);
 };
 $("agents-btn").onclick = () => openSheet("agents", { server: S.sid, parent: S.id, provider: S.provider });
@@ -448,7 +450,7 @@ SHEETS.agent = async (sh, opts) => {
 };
 
 setInterval(() => {
-  if (document.hidden) return;
+  if (document.hidden || S.covered) return;
   if (S.view === "thread") {
     const cached = S.sid && S.id ? window.peekSubsessions(S.sid, S.id, S.provider) : null;
     const subagentCount = cached?.agents?.length || 0;

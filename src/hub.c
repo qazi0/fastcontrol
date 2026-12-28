@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <openssl/sha.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -93,8 +94,12 @@ struct Hub {
     ClaudeManager *claude;
     AntigravityManager *antigravity;
     GrokManager *grok;
+    ScreenHost *screen_host;
 
     pthread_mutex_t mu;
+    pthread_mutex_t settings_mu;
+    HostSettings host_settings;
+    atomic_uint_fast64_t cp_rev;
     Client *clients;
     atomic_size_t client_count;
     char addrs[MAX_ADDRS][256];
@@ -1041,6 +1046,13 @@ Hub *hub_create(const RelayConfig *cfg) {
     hub->last_running_count = -1;
     atomic_init(&hub->stopping, false);
     pthread_mutex_init(&hub->mu, NULL);
+    pthread_mutex_init(&hub->settings_mu, NULL);
+    hub->host_settings.auto_sync_clipboard = true;
+    hub->host_settings.cursor_highlight_glow = true;
+    snprintf(hub->host_settings.mouse_mode, sizeof(hub->host_settings.mouse_mode), "trackpad");
+    snprintf(hub->host_settings.stt_provider, sizeof(hub->host_settings.stt_provider), "parakeet");
+    snprintf(hub->host_settings.freefall_provider, sizeof(hub->host_settings.freefall_provider), "chatgpt:");
+    atomic_init(&hub->cp_rev, 1u);
     pthread_mutex_init(&hub->rec_mu, NULL);
     pthread_mutex_init(&hub->jobs_mu, NULL);
     pthread_cond_init(&hub->jobs_cv, NULL);
@@ -1151,6 +1163,15 @@ void hub_touch_activity(Hub *hub) {
     pthread_mutex_unlock(&hub->activity_mu);
 }
 
+void hub_wake_waiters(Hub *hub) {
+    if (!hub) {
+        return;
+    }
+    pthread_mutex_lock(&hub->activity_mu);
+    pthread_cond_broadcast(&hub->activity_cv);
+    pthread_mutex_unlock(&hub->activity_mu);
+}
+
 /* Adjust dormancy grace window (used by unit tests to avoid 15s waits). */
 void hub_set_activity_grace_ms(Hub *hub, uint64_t grace_ms) {
     if (!hub) {
@@ -1209,55 +1230,46 @@ void hub_stop(Hub *hub) {
     if (!hub) {
         return;
     }
-    Client *stack_clients[64];
-    Client **snap = stack_clients;
-    size_t count = 0u;
-    size_t cap = 64u;
-
     hub_begin_shutdown(hub);
-    pthread_mutex_lock(&hub->mu);
-    for (Client *c = hub->clients; c != NULL; c = c->next) {
-        if (count == cap) {
-            size_t new_cap = cap * 2u;
-            Client **grown = (snap == stack_clients)
-                ? (Client **)malloc(new_cap * sizeof(Client *))
-                : (Client **)realloc(snap, new_cap * sizeof(Client *));
-            if (!grown) {
-                break;
-            }
-            if (snap == stack_clients) {
-                memcpy(grown, stack_clients, count * sizeof(Client *));
-            }
-            snap = grown;
-            cap = new_cap;
-        }
-        client_ref(c);
-        snap[count++] = c;
-    }
-    pthread_mutex_unlock(&hub->mu);
 
-    for (size_t i = 0u; i < count; i++) {
-        Client *c = snap[i];
-        bool should_close = false;
-        WsCloseFn close_fn = NULL;
-        void *ws_ctx = NULL;
-        pthread_mutex_lock(&c->q_mu);
-        c->closed = true;
-        if (!c->close_notified) {
-            c->close_notified = true;
-            should_close = true;
-            close_fn = c->close_fn;
-            ws_ctx = c->ws_ctx;
+    /* Close all connected clients in fixed stack batches (never silently drops >64 on OOM). */
+    for (;;) {
+        Client *batch[64];
+        size_t count = 0u;
+        pthread_mutex_lock(&hub->mu);
+        for (Client *c = hub->clients; c != NULL && count < 64u; c = c->next) {
+            pthread_mutex_lock(&c->q_mu);
+            bool already = c->closed && c->close_notified;
+            pthread_mutex_unlock(&c->q_mu);
+            if (!already) {
+                client_ref(c);
+                batch[count++] = c;
+            }
         }
-        pthread_cond_broadcast(&c->q_cv);
-        pthread_mutex_unlock(&c->q_mu);
-        if (should_close && close_fn) {
-            close_fn(ws_ctx);
+        pthread_mutex_unlock(&hub->mu);
+        if (count == 0u) {
+            break;
         }
-        client_unref(c);
-    }
-    if (snap != stack_clients) {
-        free(snap);
+        for (size_t i = 0u; i < count; i++) {
+            Client *c = batch[i];
+            bool should_close = false;
+            WsCloseFn close_fn = NULL;
+            void *ws_ctx = NULL;
+            pthread_mutex_lock(&c->q_mu);
+            c->closed = true;
+            if (!c->close_notified) {
+                c->close_notified = true;
+                should_close = true;
+                close_fn = c->close_fn;
+                ws_ctx = c->ws_ctx;
+            }
+            pthread_cond_broadcast(&c->q_cv);
+            pthread_mutex_unlock(&c->q_mu);
+            if (should_close && close_fn) {
+                close_fn(ws_ctx);
+            }
+            client_unref(c);
+        }
     }
 
     if (hub->grok) {
@@ -1317,6 +1329,7 @@ void hub_destroy(Hub *hub) {
     pthread_cond_destroy(&hub->jobs_cv);
     pthread_mutex_destroy(&hub->jobs_mu);
     pthread_mutex_destroy(&hub->rec_mu);
+    pthread_mutex_destroy(&hub->settings_mu);
     pthread_mutex_destroy(&hub->mu);
     free(hub);
 }
@@ -1355,6 +1368,11 @@ static char *build_hello_locked(
     bool has_claude,
     bool has_antigravity,
     bool has_grok,
+    bool has_screen,
+    uint16_t udp_port,
+    bool has_parakeet,
+    bool has_whisper,
+    bool has_freefall,
     size_t *out_len
 ) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
@@ -1369,6 +1387,9 @@ static char *build_hello_locked(
     yyjson_mut_obj_add_bool(doc, root, "desktop", desktop_connected);
     yyjson_mut_obj_add_int(doc, root, "running", running_count);
     yyjson_mut_obj_add_int(doc, root, "v", 3);
+    if (udp_port > 0u) {
+        yyjson_mut_obj_add_uint(doc, root, "udpPort", udp_port);
+    }
     if (codex_sync_mode && codex_sync_mode[0] != '\0') {
         yyjson_mut_obj_add_str(doc, root, "codexSyncMode", codex_sync_mode);
     }
@@ -1382,9 +1403,23 @@ static char *build_hello_locked(
     yyjson_mut_obj_add_bool(doc, root, "heartbeat", true);
 #ifdef __APPLE__
     yyjson_mut_obj_add_str(doc, root, "platform", "darwin");
+    bool has_clipboard = true;
 #else
     yyjson_mut_obj_add_str(doc, root, "platform", "linux");
+    bool has_clipboard = false;
 #endif
+
+    yyjson_mut_val *caps = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, caps, "agents", true);
+    yyjson_mut_obj_add_bool(doc, caps, "screen", has_screen);
+    yyjson_mut_obj_add_bool(doc, caps, "voice", has_parakeet || has_whisper || has_freefall);
+    yyjson_mut_obj_add_bool(doc, caps, "clipboard", has_clipboard);
+    yyjson_mut_obj_add_bool(doc, caps, "freefall", has_freefall);
+    yyjson_mut_val *sp_arr = yyjson_mut_arr(doc);
+    if (has_parakeet) yyjson_mut_arr_add_str(doc, sp_arr, "parakeet");
+    if (has_whisper) yyjson_mut_arr_add_str(doc, sp_arr, "whisper");
+    yyjson_mut_obj_add_val(doc, caps, "speech", sp_arr);
+    yyjson_mut_obj_add_val(doc, root, "capabilities", caps);
 
     yyjson_mut_val *peers_arr = yyjson_mut_arr(doc);
     for (size_t i = 0u; i < hub->peer_count; i++) {
@@ -1448,24 +1483,46 @@ Client *hub_client_attach(
     }
     client->writer_started = true;
 
-    /* Query provider state outside hub->mu to avoid lock-order inversions */
+    /* Query provider & capability state outside hub->mu to avoid lock-order inversions */
     bool desktop = hub->codex ? codex_desktop_connected(hub->codex) : false;
     bool has_codex = hub->codex ? codex_available(hub->codex) : false;
     const char *sync_mode = hub->codex ? codex_sync_mode(hub->codex) : "standalone";
     bool has_claude = hub->claude ? claude_available(hub->claude) : false;
     bool has_antigravity = hub->antigravity ? antigravity_available(hub->antigravity) : false;
     bool has_grok = hub->grok ? grok_available(hub->grok) : false;
+    bool has_screen = screen_host_available(hub->screen_host);
+    uint16_t udp_port = has_screen ? screen_host_udp_port(hub->screen_host) : 0u;
+    bool has_parakeet = speech_parakeet_ready(hub->speech);
+    bool has_whisper = speech_whisper_ready(hub->speech);
+    bool has_freefall = host_freefall_available();
     int running_count = hub_compute_running_count(hub);
 
-    /* Serialize attach + hello snapshot against hub_set_addresses */
+    /* Serialize attach + hello snapshot against hub_set_addresses & hub_stop */
     pthread_mutex_lock(&hub->mu);
+    if (hub_stopping(hub)) {
+        pthread_mutex_unlock(&hub->mu);
+        pthread_mutex_lock(&client->q_mu);
+        client->detached = true;
+        client->closed = true;
+        pthread_cond_broadcast(&client->q_cv);
+        pthread_mutex_unlock(&client->q_mu);
+        (void)pthread_join(client->writer_thread, NULL);
+        pthread_cond_destroy(&client->ref_cv);
+        pthread_cond_destroy(&client->q_cv);
+        pthread_mutex_destroy(&client->q_mu);
+        free(client);
+        return NULL;
+    }
     client->next = hub->clients;
     hub->clients = client;
     atomic_fetch_add_explicit(&hub->client_count, 1u, memory_order_release);
 
     size_t hello_len = 0u;
     char *hello_json = build_hello_locked(
-        hub, desktop, running_count, has_codex, sync_mode, has_claude, has_antigravity, has_grok, &hello_len
+        hub, desktop, running_count, has_codex, sync_mode,
+        has_claude, has_antigravity, has_grok,
+        has_screen, udp_port, has_parakeet, has_whisper, has_freefall,
+        &hello_len
     );
     if (hello_json) {
         (void)client_push(client, hello_json, hello_len);
@@ -1863,6 +1920,102 @@ void hub_handle_ws_message(Hub *hub, Client *client, const char *json_utf8, size
         return;
     }
 
+    /* 4b. Unified Host Control Panel, Screen Bootstrap & Freefall WS ops (before provider routing) */
+    if (strcmp(op, "controlPanelGet") == 0) {
+        size_t cp_len = 0u;
+        char *cp_json = control_panel_build_json(hub, &cp_len);
+        if (cp_json) {
+            (void)client_push(client, cp_json, cp_len);
+            free(cp_json);
+        }
+        yyjson_doc_free(mutated_doc);
+        yyjson_doc_free(doc);
+        return;
+    }
+    if (strcmp(op, "controlPanelSet") == 0) {
+        char err_buf[128] = "";
+        bool ok = control_panel_apply_settings_val(hub, active_root, err_buf, sizeof(err_buf));
+        send_ack(client, "controlPanelSet", id, nonce, NULL, ok, ok ? NULL : err_buf);
+        if (ok) {
+            size_t cp_len = 0u;
+            char *cp_json = control_panel_build_json(hub, &cp_len);
+            if (cp_json) {
+                hub_broadcast_all(hub, cp_json, cp_len);
+                free(cp_json);
+            }
+        }
+        yyjson_doc_free(mutated_doc);
+        yyjson_doc_free(doc);
+        return;
+    }
+    if (strcmp(op, "screenBootstrap") == 0) {
+        HttpRequest fake_req;
+        HttpResponse fake_resp;
+        memset(&fake_req, 0, sizeof(fake_req));
+        memset(&fake_resp, 0, sizeof(fake_resp));
+        fake_resp.file_fd = -1;
+        snprintf(fake_req.method, sizeof(fake_req.method), "POST");
+        fake_req.body = (const uint8_t *)json_utf8;
+        fake_req.body_len = len;
+        handle_screen_bootstrap_post(hub, &fake_req, &fake_resp);
+        if (fake_resp.body && fake_resp.body_len > 0u) {
+            yyjson_doc *rdoc = yyjson_read((const char *)fake_resp.body, fake_resp.body_len, 0);
+            if (rdoc) {
+                yyjson_mut_doc *mdoc = yyjson_doc_mut_copy(rdoc, NULL);
+                yyjson_doc_free(rdoc);
+                if (mdoc) {
+                    yyjson_mut_val *mroot = yyjson_mut_doc_get_root(mdoc);
+                    if (mroot && yyjson_mut_is_obj(mroot)) {
+                        yyjson_mut_obj_add_str(mdoc, mroot, "t", "screenBootstrap");
+                        if (nonce[0] != '\0') {
+                            yyjson_mut_obj_add_strcpy(mdoc, mroot, "nonce", nonce);
+                        }
+                    }
+                    size_t out_l = 0u;
+                    char *out_s = yyjson_mut_to_str(mdoc, &out_l);
+                    yyjson_mut_doc_free(mdoc);
+                    if (out_s) {
+                        (void)client_push(client, out_s, out_l);
+                        free(out_s);
+                    }
+                }
+            }
+        }
+        if (fake_resp.owns_body && fake_resp.body) {
+            free(fake_resp.body);
+        }
+        yyjson_doc_free(mutated_doc);
+        yyjson_doc_free(doc);
+        return;
+    }
+    if (strcmp(op, "freefallTask") == 0) {
+        yyjson_val *vt = yyjson_obj_get(active_root, "text");
+        const char *text = (vt && yyjson_is_str(vt)) ? yyjson_get_str(vt) : NULL;
+        size_t tlen = text ? strlen(text) : 0u;
+        if (!text || tlen == 0u || tlen > 4096u) {
+            send_ack(client, "freefallTask", id, nonce, NULL, false, "Task Text Must Be 1 To 4096 Bytes");
+        } else {
+            yyjson_val *vp = yyjson_obj_get(active_root, "provider");
+            if (vp && yyjson_is_str(vp) && yyjson_get_str(vp)[0] != '\0') {
+                const char *ps = yyjson_get_str(vp);
+                (void)host_freefall_set_provider(ps, strlen(ps));
+            }
+            RelayStatus fst = host_freefall_run_task(text, tlen);
+            send_ack(client, "freefallTask", id, nonce, NULL, fst == STATUS_OK,
+                     fst == STATUS_OK ? NULL : "Freefall Unavailable");
+        }
+        yyjson_doc_free(mutated_doc);
+        yyjson_doc_free(doc);
+        return;
+    }
+    if (strcmp(op, "freefallStop") == 0) {
+        (void)host_freefall_stop();
+        send_ack(client, "freefallStop", id, nonce, NULL, true, NULL);
+        yyjson_doc_free(mutated_doc);
+        yyjson_doc_free(doc);
+        return;
+    }
+
     /* 5. Validate provider */
     bool is_claude = (strcmp(provider, "claude") == 0);
     bool is_antigravity = (strcmp(provider, "antigravity") == 0);
@@ -2078,4 +2231,87 @@ ClaudeManager *hub_claude(Hub *hub) {
 
 AntigravityManager *hub_antigravity(Hub *hub) {
     return hub ? hub->antigravity : NULL;
+}
+
+GrokManager *hub_grok(Hub *hub) {
+    return hub ? hub->grok : NULL;
+}
+
+void hub_set_screen_host(Hub *hub, ScreenHost *sh) {
+    if (!hub) return;
+    pthread_mutex_lock(&hub->mu);
+    hub->screen_host = sh;
+    pthread_mutex_unlock(&hub->mu);
+}
+
+ScreenHost *hub_screen_host(Hub *hub) {
+    if (!hub) return NULL;
+    pthread_mutex_lock(&hub->mu);
+    ScreenHost *sh = hub->screen_host;
+    pthread_mutex_unlock(&hub->mu);
+    return sh;
+}
+
+void hub_compute_token_fp12(const Hub *hub, char out_fp12[13]) {
+    if (!out_fp12) return;
+    out_fp12[0] = '\0';
+    if (!hub || hub->cfg.token[0] == '\0') return;
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char *)hub->cfg.token, strlen(hub->cfg.token), digest);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 6u; i++) {
+        out_fp12[i * 2u] = hex[(digest[i] >> 4) & 0x0Fu];
+        out_fp12[i * 2u + 1u] = hex[digest[i] & 0x0Fu];
+    }
+    out_fp12[12] = '\0';
+}
+
+uint64_t hub_bump_control_panel_rev(Hub *hub) {
+    if (!hub) return 0u;
+    return atomic_fetch_add_explicit(&hub->cp_rev, 1u, memory_order_acq_rel) + 1u;
+}
+
+uint64_t hub_control_panel_rev(Hub *hub) {
+    if (!hub) return 0u;
+    return atomic_load_explicit(&hub->cp_rev, memory_order_acquire);
+}
+
+void hub_get_host_settings(Hub *hub, HostSettings *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!hub) {
+        out->auto_sync_clipboard = true;
+        out->cursor_highlight_glow = true;
+        snprintf(out->mouse_mode, sizeof(out->mouse_mode), "trackpad");
+        snprintf(out->stt_provider, sizeof(out->stt_provider), "parakeet");
+        snprintf(out->freefall_provider, sizeof(out->freefall_provider), "chatgpt:");
+        return;
+    }
+    pthread_mutex_lock(&hub->settings_mu);
+    *out = hub->host_settings;
+    pthread_mutex_unlock(&hub->settings_mu);
+}
+
+void hub_set_host_settings(Hub *hub, const HostSettings *in) {
+    if (!hub || !in) return;
+    pthread_mutex_lock(&hub->settings_mu);
+    hub->host_settings = *in;
+    pthread_mutex_unlock(&hub->settings_mu);
+}
+
+void hub_append_recovery_peers_arr(Hub *hub, yyjson_mut_doc *doc, yyjson_mut_val *arr) {
+    if (!hub || !doc || !arr) return;
+    pthread_mutex_lock(&hub->rec_mu);
+    for (size_t i = 0u; i < hub->peer_count; i++) {
+        yyjson_mut_val *pobj = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, pobj, "id", hub->peers[i].id);
+        yyjson_mut_obj_add_strcpy(doc, pobj, "name", hub->peers[i].name);
+        yyjson_mut_val *uarr = yyjson_mut_arr(doc);
+        for (size_t u = 0u; u < hub->peers[i].url_count; u++) {
+            yyjson_mut_arr_add_strcpy(doc, uarr, hub->peers[i].urls[u]);
+        }
+        yyjson_mut_obj_add_val(doc, pobj, "urls", uarr);
+        yyjson_mut_arr_add_val(arr, pobj);
+    }
+    pthread_mutex_unlock(&hub->rec_mu);
 }

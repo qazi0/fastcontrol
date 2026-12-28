@@ -227,13 +227,14 @@ async function recoverComputer(serverID,helperID,peerID) {
   const choice=recoveryChoices(server).find(value=>value.helper.s.id===helperID && value.peer.id===peerID);
   if(!choice){toast('The helper is no longer connected');return;}
   const job={busy:true,text:'Recovering via '+serverName(helperID)};recoveryJobs.set(serverID,job);
-  if(S.sheet==='connection')S.redraw?.();
+  const repaint=()=>{if(typeof refreshPanel==='function')refreshPanel(serverID);};
+  repaint();
   const result=await choice.helper.call({op:'recover',id:peerID},55000);
   if(recoveryJobs.get(serverID)!==job)return;
-  if(!S.servers.includes(server)){recoveryJobs.delete(serverID);if(S.sheet==='connection')S.redraw?.();return;}
+  if(!S.servers.includes(server)){recoveryJobs.delete(serverID);repaint();return;}
   job.busy=false;job.text=result.ok ? 'Recovery ran. Reconnecting to the computer.' : result.msg || 'Recovery could not complete. Try again.';
   if(result.ok){const target=conns.get(serverID);if(target){target.paused=false;target.backoff=300;target.connect(true);}}
-  if(S.sheet==='connection' && S.connectionID===serverID)S.redraw?.();
+  repaint();
 }
 function computerStatus(connection) {
   if(connection?.ok && connection.state!=="wait")return "Connected";
@@ -252,7 +253,7 @@ function refreshComputerStatus(connection) {
       if(dot)dot.className='dot '+computerDotClass(connection);
     }
   }
-  if(S.sheet==="connection")S.redraw?.();
+  if(typeof refreshPanel==="function")refreshPanel(connection.s.id);
 }
 const CONNECT_TIMEOUT_MS = 3500;
 const CANDIDATE_STAGGER_MS = 300;
@@ -417,7 +418,7 @@ class Conn {
     if (Native?.startVoice) { this.speech = null; this.speechAt = 0; }
     this.refreshProjects(true);
     if (S.view === "project") this.send({ op: "project", cwd: S.cwd });
-    if ((S.view === "thread" || S.view === "swarm") && S.sid === this.s.id && S.id) this.send({ op: "open", id: S.id });
+    if ((S.view === "thread" || S.view === "swarm" || S.view === "panel") && S.sid === this.s.id && S.id) this.send({ op: "open", id: S.id });
   }
   probeConnection() {
     if (this.dead || this.paused || !this.ws || this.ws.readyState !== 1 || !this.heartbeatSupported) return;
@@ -507,9 +508,13 @@ class Conn {
         if (m.t === "threads" || m.t === "projects") scheduleRender();
         return;
       }
-      if (provider !== S.provider) return;
+      if (provider !== S.provider) {
+        // The Control Panel lists every agent, not only the selected one.
+        if (S.view === "panel" && m.t === "threads") scheduleRender();
+        return;
+      }
     }
-    const here = provider === S.provider && (S.view === "thread" || S.view === "swarm") && S.sid === this.s.id && m.id === S.id;
+    const here = provider === S.provider && (S.view === "thread" || S.view === "swarm" || S.view === "panel") && !!S.id && S.sid === this.s.id && m.id === S.id;
     if(here)window.cacheTranscriptMessage?.(this.s.id,provider,m,raw);
     if (window.onAgentMessage?.(this, m, provider)) return;
     switch (m.t) {
@@ -534,11 +539,15 @@ class Conn {
         if (m.host && !this.s.custom && this.s.name !== m.host) { this.s.name = m.host; dirty=true; scheduleRender(); }
         if (this.lastMessage) this.rememberSeen();
         else if (dirty) saveServers();
+        // Older relays send no capabilities, which hides every screen control.
+        this.hostCaps = m.capabilities && typeof m.capabilities === "object" ? m.capabilities : null;
         this.setState(m.desktop ? "on" : "nodesk");
         window.reconnectAgentViewer?.(this);
         window.onSwarmReconnect?.(this);
+        window.onHostHello?.(this);
         break;
       }
+      case "controlPanel": window.onControlPanel?.(this, m); break;
       case "network":
         if (Array.isArray(m.addrs)) {
           const merged = mergeRelayAddresses(this.s, m.addrs);
@@ -621,6 +630,8 @@ class Conn {
 }
 let appBackgrounded = false;
 function isServerActive(id) {
+  // An offline computer needs the others connected, because one of them may recover it.
+  if (S.view === "panel" && S.panelServer) return id === S.panelServer || !conns.get(S.panelServer)?.ok;
   if ((S.view === "thread" || S.view === "swarm") && S.sid) return id === S.sid;
   if (S.machine && S.machine !== "all" && conns.has(S.machine)) return id === S.machine;
   return true;
@@ -867,7 +878,7 @@ function copyText(text) {
 }
 // Elapsed timers tick in place, only while one is on screen.
 setInterval(() => {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState !== "visible" || S.covered) return;
   for (const el of document.querySelectorAll("[data-since]")) el.textContent = dur(Date.now() - +el.dataset.since);
 }, 1000);
 
@@ -875,27 +886,29 @@ setInterval(() => {
 // History entries: {view, sid, id, cwd} plus {sheet}. Back pops the top one.
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const VIEWS = ["providers", "home", "project", "panel", "thread", "swarm"];
+const viewURL = (hash = "") => location.pathname + (location.search || "") + hash;
 let pageAnimations = [];
-function show(view) {
+// Pages move on one shared axis: the old page fades out first, then the new one fades in.
+function show(view, direction = 0) {
   const previous = S.view;
   const from = $(previous), to = $(view);
-  const animate = previous !== view && from && !from.classList.contains("hidden") && !reducedMotion.matches;
+  const animate = previous !== view && from && !from.classList.contains("hidden") && !reducedMotion.matches && !S.covered;
   for (const a of pageAnimations) a.cancel();
   pageAnimations = [];
   S.view = view;
   if (typeof syncActiveConns === "function" && previous !== view) syncActiveConns(false);
-  for (const v of ["providers", "home", "project", "thread", "swarm"]) {
+  for (const v of VIEWS) {
     $(v).classList.toggle("hidden", v !== view);
     $(v).inert = v !== view;
   }
   if (!animate) return;
-  const direction = ["providers", "home", "project", "thread", "swarm"].indexOf(view) > ["providers", "home", "project", "thread", "swarm"].indexOf(previous) ? 1 : -1;
+  const way = direction || (VIEWS.indexOf(view) > VIEWS.indexOf(previous) ? 1 : -1);
   from.classList.remove("hidden");
-  const timing = { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" };
-  const outgoing = from.animate([{ transform: "translateX(0)", opacity: 1 }, { transform: `translateX(${-direction * 24}px)`, opacity: 0 }], timing);
-  const incoming = to.animate([{ transform: `translateX(${direction * 40}px)`, opacity: 0.6 }, { transform: "translateX(0)", opacity: 1 }], timing);
+  const outgoing = from.animate([{ transform: "translateX(0)", opacity: 1 }, { transform: `translateX(${-way * 24}px)`, opacity: 0 }], { duration: 80, easing: "cubic-bezier(0.3, 0, 0.8, 0.15)", fill: "forwards" });
+  const incoming = to.animate([{ transform: `translateX(${way * 24}px)`, opacity: 0 }, { transform: "translateX(0)", opacity: 1 }], { duration: 160, delay: 80, easing: "cubic-bezier(0.05, 0.7, 0.1, 1)", fill: "backwards" });
   pageAnimations = [outgoing, incoming];
-  outgoing.finished.then(() => { if (S.view !== previous) from.classList.add("hidden"); }, () => {});
+  outgoing.finished.then(() => { if (S.view !== previous) from.classList.add("hidden"); outgoing.cancel(); }, () => {});
 }
 window.addEventListener("popstate", (e) => {
   const st = e.state || {};
@@ -903,8 +916,10 @@ window.addEventListener("popstate", (e) => {
   if (S.sheet && !st.sheet) closeSheet(true);
   if (st.view === "swarm" && typeof window.openSwarm === "function") {
     window.openSwarm(st.sid, st.id, false, st.provider, st.tab);
+  } else if (st.view === "panel" && typeof window.openPanel === "function") {
+    window.openPanel(st.server, false);
   } else if (st.view === "thread") {
-    const fromSwarm = S.view === "swarm" && S.sid === st.sid && S.id === st.id;
+    const fromSwarm = (S.view === "swarm" || S.view === "panel") && S.sid === st.sid && S.id === st.id;
     window.closeSwarmView?.();
     if (fromSwarm) { show("thread"); renderThreadHeader(); window.refreshThreadSwarm?.(); }
     else if (S.id !== st.id || S.view !== "thread") openThread(st.sid, st.id, false);
@@ -920,7 +935,15 @@ function selectProvider(provider, push = true) {
   leaveThread();
   S.newDraft = null; S.newAttach = [];
   S.searchRemote = []; S.searchPending = false; S.searchGen++;
-  S.provider = provider; store.set("provider", provider);
+  store.set("provider", provider);
+  applyProvider(provider);
+  if (push) history.pushState({ view: "home", provider }, "");
+  show("home"); renderHome();
+  if (S.query) triggerSearch(S.query, true);
+}
+// Switches agent state without navigating, so Back can also restore the filter.
+function applyProvider(provider) {
+  S.provider = provider;
   $("provider-switch").innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
   $("ask").querySelector("span").textContent = provider === "all" ? "Ask An Agent" : "Ask " + providerShortName(provider);
   syncProviderButtons();
@@ -939,9 +962,6 @@ function selectProvider(provider, push = true) {
       c.send({ op: "threads" }); c.refreshProjects(true); c.send({ op: "models" });
     }
   }
-  if (push) history.pushState({ view: "home", provider }, "");
-  show("home"); renderHome();
-  if (S.query) triggerSearch(S.query, true);
 }
 $('provider-switch').onclick=()=>openSheet('providers');
 $('provider-macs').onclick=()=>openSheet('macs');
@@ -958,6 +978,7 @@ function scheduleRender() {
     else if (S.view === "project") renderProject();
     else if (S.view === "thread") renderThreadHeader();
     else if (S.view === "swarm") window.renderSwarmHeader?.();
+    else if (S.view === "panel") window.renderPanel?.();
   });
 }
 
@@ -1053,18 +1074,21 @@ $("ask").onclick = () => {
 };
 
 function renderMachines() {
-  let h = S.servers.length > 1 ? `<button class="chip ${S.machine === "all" ? "on" : ""}" data-m="all">All Computers</button>` : "";
-  for (const s of S.servers) {
-    const c = conns.get(s.id);
-    h += `<button class="chip ${S.machine === s.id || S.servers.length === 1 ? "on" : ""}" data-m="${s.id}"><span class="dot ${computerDotClass(c)}"></span>${esc(s.name || hostOf(s.url))}</button>`;
+  let h = "";
+  if (S.servers.length > 1) {
+    h = `<button class="chip ${S.machine === "all" ? "on" : ""}" data-m="all" aria-pressed="${S.machine === "all"}">All Computers</button>`;
+    for (const s of S.servers) {
+      const c = conns.get(s.id);
+      h += `<button class="chip ${S.machine === s.id ? "on" : ""}" data-m="${esc(s.id)}" aria-pressed="${S.machine === s.id}"><span class="dot ${computerDotClass(c)}"></span>${esc(s.name || hostOf(s.url))}</button>`;
+    }
   }
-  h += `<button class="chip" data-m="+">Add Computer</button>`;
   $("machines").innerHTML = h;
+  $("usage-launch").classList.toggle("hidden", S.servers.length < 2 || S.machine !== "all");
+  window.renderHostBar?.();
 }
 $("machines").addEventListener("click", (e) => {
   const b = e.target.closest("[data-m]");
   if (!b) return;
-  if (b.dataset.m === "+") { openSheet("macs"); return; }
   S.machine = b.dataset.m; store.set("machine", S.machine);
   syncActiveConns(false);
   if (S.query) triggerSearch(S.query);
@@ -1160,7 +1184,7 @@ function renderHome() {
   const list = $("home-list");
   const threads = allThreads();
   if (!S.servers.length) {
-    list.innerHTML = `<div class="empty"><b>Pair A Computer</b>Run fastcontrol on your computer, then scan its pairing QR code or tap Add Computer.${Native?.scanPairingQr ? `<div class="empty-actions"><button type="button" class="btn primary scan-qr-btn" data-scan-qr>${I.qr}<span>Scan QR Code</span></button></div>` : ""}</div>`;
+    list.innerHTML = `<div class="empty"><b>Pair A Computer</b>Run fastcontrol on your computer, then ${Native?.scanPairingQr ? "scan its pairing QR code" : "add it in Settings"}.${Native?.scanPairingQr ? `<div class="empty-actions"><button type="button" class="btn primary scan-qr-btn" data-scan-qr>${I.qr}<span>Scan QR Code</span></button></div>` : ""}</div>`;
     return;
   }
   const q = S.query;
@@ -1179,7 +1203,7 @@ function renderHome() {
     }
     const hits = [...byKey.values()].sort((a, b) => (Number(b.titleHit) - Number(a.titleHit)) || ((b.t.recency || 0) - (a.t.recency || 0))).slice(0, 80);
     if (hits.length) {
-      list.innerHTML = `<div class="sec">Results<span class="n">${hits.length}</span>${S.searchPending ? '<span class="n">Searching...</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit })).join("")}</div>`;
+      list.innerHTML = `<div class="sec">Results<span class="n">${hits.length}</span>${S.searchPending ? '<span class="n">Searching</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit })).join("")}</div>`;
     } else if (S.searchPending) {
       list.innerHTML = `<div class="group-loading">${loadingHTML("Searching Sessions")}</div>`;
     } else {
@@ -1311,7 +1335,7 @@ function openProject(cwd, push) {
   if (push && typeof pushNavSnapshot === "function") pushNavSnapshot();
   S.group=null;
   S.projectCliOpen = false;
-  if (push) history.pushState({ view: "project", cwd, provider:S.provider }, "");
+  if (push) history.pushState({ view: "project", cwd, provider:S.provider }, "", viewURL());
   S.cwd = cwd;
   $("p-search").value = "";
   for (const [id, c] of conns) {
@@ -1410,8 +1434,8 @@ function openThread(sidv, id, push, threadProvider) {
   } else if (threadProvider && PROVIDERS.includes(threadProvider) && threadProvider !== S.provider) {
     activateConcreteProvider(threadProvider);
   }
-  if (push) history.pushState({ view: "thread", sid: sidv, id, provider:S.provider }, "");
-  if (S.view === "thread" && (S.sid !== sidv || S.id !== id)) leaveThread();
+  if (push) history.pushState({ view: "thread", sid: sidv, id, provider:S.provider }, "", viewURL());
+  if ((S.view === "thread" || S.view === "panel") && S.id && (S.sid !== sidv || S.id !== id)) leaveThread();
   if (S.id !== id) { S.open = new Set(); S.minCards = new Set(); S.attach = []; renderAttachments(); }
   resetResponses();
   clearAudio();
@@ -1488,8 +1512,8 @@ function renderThreadHeader() {
   } else if (c && !c.ok) {
     parts.push(`<span class="h-sub-host"><span class="dot ${computerDotClass(c)}"></span><span class="h-sub-host-name">${c.state === "wait" ? "Connecting" : "Offline"}</span></span>`);
   }
-  $("t-sub").innerHTML = parts.join('<span class="h-sub-sep" aria-hidden="true">&middot;</span>');
-  if (typeof window !== "undefined") window.refreshThreadSwarm?.();
+  $("t-sub").innerHTML = parts.join("");
+  if (typeof window !== "undefined") { window.refreshThreadSwarm?.(); window.refreshScreenButtons?.(); }
 }
 $("t-title").onclick = () => {
   const title=$("t-title"),expanded=title.getAttribute('aria-expanded')!=='true';
@@ -1827,7 +1851,7 @@ function renderTurn(el, t, animate) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  document.documentElement.classList.toggle("page-hidden", document.hidden);
+  document.documentElement.classList.toggle("page-hidden", document.hidden || !!S.covered);
   if (document.hidden) revealResponses(performance.now());
   if (document.hidden) pauseChatAudio();
 });
@@ -2948,7 +2972,8 @@ window.restoreVoiceSession = () => {
     voiceState.phase="idle";voiceState.id="";voiceState.target="";renderVoice();return;
   }
   const inVoiceThread = !state.thread || (S.view === "thread" && S.sid === state.server && S.id === state.thread && S.provider === state.provider);
-  if (!inVoiceThread && dismissedVoiceReturnId.has(state.id)) return;
+  // Never change the chat underneath Live Screen.
+  if (!inVoiceThread && (S.covered || dismissedVoiceReturnId.has(state.id))) return;
   if (!inVoiceThread) {
     voiceState.phase="idle";voiceState.id="";
     restoringVoiceSession = true;
@@ -3451,7 +3476,7 @@ let navStack = [];
 let sheetStack = [];
 let sheetHistoryDepth = 0;
 const NESTED_SHEETS = {
-  macs: new Set(["connection", "update"]),
+  macs: new Set(["update"]),
   agents: new Set(["agent"]),
   menu: new Set(["rename", "diff"]),
 };
@@ -3463,12 +3488,14 @@ function currentViewEntry() {
       ? { view: "project", group: { server: S.group.server, id: S.group.id }, cwd: S.cwd, provider: S.provider }
       : { view: "project", cwd: S.cwd, provider: S.provider };
   }
+  if (S.view === "panel") return { view: "panel", server: S.panelServer, provider: S.provider };
   if (S.view === "providers") return { view: "providers", provider: S.provider };
   return { view: "home", provider: S.provider };
 }
 function sameNavEntry(a, b) {
   if (!a || !b || a.view !== b.view || a.provider !== b.provider) return false;
   if (a.view === "swarm") return a.sid === b.sid && a.id === b.id;
+  if (a.view === "panel") return a.server === b.server;
   if (a.view === "thread") return a.sid === b.sid && a.id === b.id;
   if (a.view === "project") return (a.cwd || "") === (b.cwd || "") && (a.group?.server || "") === (b.group?.server || "") && (a.group?.id || "") === (b.group?.id || "");
   return true;
@@ -3674,9 +3701,9 @@ function closeSheet(fromPop) {
   else {
     const dragged = sh.style.transform && sh.style.transform !== "none" ? sh.style.transform : "";
     const transform = dragged || getComputedStyle(sh).transform;
-    const endTransform = sh.classList.contains("full") ? "translateX(32px)" : dragged ? `translateY(${Math.max(sh.offsetHeight || 360, 200)}px)` : "translateY(20px)";
+    const endTransform = sh.classList.contains("full") ? "translateX(24px)" : dragged ? `translateY(${Math.max(sh.offsetHeight || 360, 200)}px)` : "translateY(32px)";
     if (sh.getAnimations) for (const animation of sh.getAnimations()) animation.cancel();
-    sh.animate([{ transform, opacity: 1 }, { transform: endTransform, opacity: 0 }], { duration: 130, easing: "ease-in", fill: "forwards" }).finished.then(hide, () => {});
+    sh.animate([{ transform, opacity: 1 }, { transform: endTransform, opacity: 0 }], { duration: 160, easing: "cubic-bezier(0.3, 0, 0.8, 0.15)", fill: "forwards" }).finished.then(hide, () => {});
   }
   if (!fromPop && sheetHistoryDepth > 0 && history.state && history.state.sheet) {
     sheetHistoryDepth = 0;
@@ -3730,7 +3757,23 @@ window.handleAndroidBack = () => {
       catch { history.replaceState(currentViewEntry(), ""); }
       return true;
     }
-    if (S.view === "thread") leaveThread();
+    const resetURL = () => {
+      try { history.replaceState(currentViewEntry(), "", location.pathname + location.search); }
+      catch { history.replaceState(currentViewEntry(), ""); }
+    };
+    if (S.view === "panel" && S.id && prev && (prev.view === "thread" || prev.view === "swarm") && prev.sid === S.sid && prev.id === S.id) {
+      // The chat stayed open under the Control Panel, so its scroll position is intact.
+      if (prev.view === "swarm") window.openSwarm(prev.sid, prev.id, false, prev.provider, prev.tab);
+      else { show("thread", -1); renderThreadHeader(); }
+      resetURL();
+      return true;
+    }
+    if (S.view === "thread" || (S.view === "panel" && S.id)) leaveThread();
+    if (prev && prev.view !== "thread" && prev.provider !== S.provider && typeof applyProvider === "function") applyProvider(prev.provider);
+    if (prev && prev.view === "panel" && typeof window.openPanel === "function") {
+      window.openPanel(prev.server, false);
+      return true;
+    }
     if (prev && prev.view === "project") {
       if (prev.group && typeof window.openNativeGroup === "function") window.openNativeGroup(prev.group.server, prev.group.id, false);
       else if (prev.cwd) openProject(prev.cwd, false);
@@ -3741,7 +3784,7 @@ window.handleAndroidBack = () => {
       show("home");
       renderHome();
     }
-    history.replaceState(currentViewEntry(), "");
+    resetURL();
     return true;
   }
   return false;
@@ -3762,11 +3805,11 @@ const SHEETS = {
     return;
    }
    sh.dataset.updatePhase=u.phase;
-   const title={available:'Update available',ready:'Ready to install',current:"You're up to date",checking:'Checking for updates',downloading:'Downloading update',installing:'Android installer',error:'App update'}[u.phase] || 'App updates';
+   const title={available:'Update Available',ready:'Update Ready',current:'No Update Available',checking:'Checking For Updates',downloading:'Downloading Update',installing:'Android Installer',error:'App Update'}[u.phase] || 'App Updates';
    const size=u.size ? `${(u.size/1048576).toFixed(1)} MB` : '';
    const description=u.message || ({available:'Android will ask you to approve installation after the download.',ready:'Android will ask you to approve installation.',current:'You have the latest version of fastcontrol.',checking:'Checking GitHub releases.',downloading:'You can close this panel while the download finishes.',installing:'Finish or cancel installation in Android.'}[u.phase] || 'Check GitHub for the latest version.');
-   const action={available:'Download update',ready:'Install update',error:'Try again',idle:'Check for updates'}[u.phase];
-   sh.innerHTML=`<div class="grip"></div><h2>${title}</h2><div class="app-update-body"><p class="update-version">fastcontrol ${esc((u.phase==='current' ? u.installed : u.version) || u.installed || '')}</p><p class="hint">Installed ${esc(u.installed || '')}${size ? ' · '+size : ''}</p><p role="status">${esc(description)}</p>${busy ? `<div class="speech-install-progress">${u.phase==='downloading' ? `${u.progress || 0}%` : loadingHTML('Please wait')}</div>` : ''}${u.phase==='downloading' ? `<progress max="100" value="${u.progress || 0}" aria-label="Downloading update"></progress>` : ''}<a class="link-btn" href="${esc(u.url || 'https://github.com/qazi0/fastcontrol/releases/latest')}" target="_blank" rel="noopener">Download from GitHub</a></div><div class="sheet-actions"><button class="btn" data-update-later>${['available','ready','downloading'].includes(u.phase) ? 'Later' : 'Close'}</button><span class="grow"></span>${action ? `<button class="btn primary" data-update-action>${action}</button>` : ''}</div>`;
+   const action={available:'Download Update',ready:'Install Update',error:'Try Again',idle:'Check For Updates'}[u.phase];
+   sh.innerHTML=`<div class="grip"></div><h2>${title}</h2><div class="app-update-body"><p class="update-version">fastcontrol ${esc((u.phase==='current' ? u.installed : u.version) || u.installed || '')}</p><p class="hint">Installed ${esc(u.installed || '')}${size ? ', '+size+' download' : ''}</p><p role="status">${esc(description)}</p>${busy ? `<div class="speech-install-progress">${u.phase==='downloading' ? `${u.progress || 0}%` : loadingHTML('Please wait')}</div>` : ''}${u.phase==='downloading' ? `<progress max="100" value="${u.progress || 0}" aria-label="Downloading Update"></progress>` : ''}<a class="link-btn" href="${esc(u.url || 'https://github.com/qazi0/fastcontrol/releases/latest')}" target="_blank" rel="noopener">Download From GitHub</a></div><div class="sheet-actions"><button class="btn" data-update-later>${['available','ready','downloading'].includes(u.phase) ? 'Later' : 'Close'}</button><span class="grow"></span>${action ? `<button class="btn primary" data-update-action>${action}</button>` : ''}</div>`;
   };
   S.redraw=draw;draw();
   sh.onclick=e=>{
@@ -3796,7 +3839,7 @@ const SHEETS = {
    sh.innerHTML='<div class="grip"></div><h2>'+ (ready?'Speech Is Ready':downloading?'Installing Speech Model':'Speech Model Not Installed')+'</h2>'+`<p class="hint">${ready?'You can now record voice on ':downloading?'Downloading and preparing the model on ':'Install the local speech model on '}${esc(c.s.name)}.${!ready&&!downloading?' The download is about 57 MiB.':''}</p>`+
     (downloading?`<div class="speech-install-progress" role="status"><span class="voice-spinner"></span><span>${progress>=95?'Preparing Model':`Downloading ${Math.min(95,progress)}%`}</span></div><progress max="100" value="${progress}"></progress>`:'')+
     (status.error?`<p class="err">${esc(status.error)}</p>`:'')+
-    `<div class="sheet-actions"><button class="btn" data-x="close">${downloading||ready?'Close':'Later'}</button><span class="grow"></span><button class="btn primary" data-x="install" ${downloading||requesting?'disabled':''}>${ready?'Record Voice':status.error?'Retry':'Install On Computer'}</button></div>`;
+    `<div class="sheet-actions"><button class="btn" data-x="close">${downloading||ready?'Close':'Later'}</button><span class="grow"></span>${ready&&opts.panel?'':`<button class="btn primary" data-x="install" ${downloading||requesting?'disabled':''}>${ready?'Record Voice':status.error?'Retry':'Install Speech Model'}</button>`}</div>`;
   };
   const poll=async()=>{
    if(!active())return;
@@ -3899,6 +3942,8 @@ const SHEETS = {
       mi("diff", I.diff, "View Latest Changes") +
       mi("compact", I.squash, "Compact Context", known ? `${Math.round((used || 0) / max * 100)}% Used` : "") +
       (m.mode !== "live" && canWake(m, S.provider) ? mi("wake", I.mac, wakeActionLabel(m, S.provider)) : "") +
+      (window.threadHasSwarm?.() ? mi("agents", I.agent, "Subsessions") : "") +
+      (typeof window.openPanel === "function" ? mi("panel", I.mac, "Control Panel") : "") +
       mi("copy", I.copy, "Copy Thread ID") +
       (Native ? mi("share", I.share, "Share Last Reply") : "") +
       mi("archive", I.box, t ? "Archive Thread" : "Unarchive Thread", "", "", "danger");
@@ -3907,6 +3952,8 @@ const SHEETS = {
       if (!b) return;
       const act = b.dataset.act, c = conn();
       if(act==='rename'){openSheet('rename');return;}
+      if(act==='agents'){openSheet('agents',{server:S.sid,parent:S.id,provider:S.provider});return;}
+      if(act==='panel'){window.openPanel(S.sid,true);return;}
       if(act==='fork'){
         if(voiceState.phase!=='idle'){toast('Finish Recording Before Opening A Fork');return;}
         const source={server:S.sid,id:S.id,provider:S.provider};
@@ -4099,28 +4146,6 @@ const SHEETS = {
     };
   },
 
-  connection(sh,{server}) {
-    S.connectionID=server;
-    const draw=()=>{
-      const c=conns.get(server),s=S.servers.find(value=>value.id===server);if(!s)return;
-      const connected=c?.ok && c.state!=="wait",checking=c?.state==="wait",mac=!s.platform || s.platform==='darwin';
-      const last=c?.lastSeen || s.lastSeen;
-      const recovery=recoveryChoices(s),job=recoveryJobs.get(server);
-      const recoveryUI=`${job ? `<p role="status" class="hint">${job.busy ? loadingHTML(job.text) : esc(connected && job.text.startsWith('Recovery ran.') ? 'The computer is connected.' : job.text)}</p>` : ''}${!connected || job?.busy ? recovery.map(({helper,peer})=>`<button class="mi" data-recover-helper="${esc(helper.s.id)}" data-recover-peer="${esc(peer.id)}" ${job?.busy ? 'disabled' : ''}>${I.plug}<span class="txt">Restart Via ${esc(serverName(helper.s.id))}<span class="d">Reconnect Tailscale and restart the relay over SSH</span></span>${I.chev}</button>`).join('') : ''}`;
-      const seen=last ? new Date(last).toLocaleString([], {dateStyle:"medium",timeStyle:"short"}) : "No Connection Recorded";
-      sh.innerHTML=`<div class="grip"></div><h2>${esc(s.name || hostOf(s.url))}</h2><div class="connection-body"><p class="connection-state" role="status"><span class="dot ${computerDotClass(c)}"></span>${checking ? loadingHTML('Connecting') : esc(computerStatus(c))}</p><dl class="connection-details"><dt>${connected ? 'Connected Address' : 'Paired Address'}</dt><dd>${esc(connected ? c.base : s.url)}</dd><dt>Last Connected</dt><dd>${esc(connected ? 'Now' : seen)}</dd></dl>${connected ? '<p class="hint">The relay is responding. Usage and session controls are available.</p>' : '<p class="hint">Keep the computer awake. Away from home, connect Tailscale on both devices. If it stays offline, restart the relay on that computer. On a Mac, open fastcontrol Recovery in your home Applications folder.</p>'}${recoveryUI}<div class="sheet-actions"><button class="btn" data-connection-back>Settings</button><span class="grow"></span><button class="btn primary" data-connection-retry ${checking ? 'disabled' : ''}>${connected ? 'Reconnect' : 'Retry'}</button></div>${mac ? `<button class="mi" data-connection-copy>${I.copy}<span class="txt">Copy Mac Recovery Command<span class="d">Run in Terminal on ${esc(s.name || hostOf(s.url))}</span></span></button>` : ''}${connected ? `<button class="mi" data-connection-usage>${I.gear}<span class="txt">Usage And Limits</span>${I.chev}</button>` : ''}</div>`;
-    };
-    S.redraw=draw;draw();
-    sh.onclick=e=>{
-      const recover=e.target.closest('[data-recover-helper]');
-      if(recover){recoverComputer(server,recover.dataset.recoverHelper,recover.dataset.recoverPeer);return;}
-      if(e.target.closest('[data-connection-back]'))openSheet('macs');
-      if(e.target.closest('[data-connection-retry]')){const c=conns.get(server);if(c){c.paused=false;c.backoff=300;c.connect(true);}}
-      if(e.target.closest('[data-connection-copy]'))copyText('bash "$HOME/.fastcontrol/repair.command"');
-      if(e.target.closest('[data-connection-usage]'))openUsage(server);
-    };
-  },
-
   macs(sh) {
     const notifyItems = [
       { key: "completed", title: "Turn Completed", desc: "Notify When An Agent Finishes A Turn" },
@@ -4132,21 +4157,18 @@ const SHEETS = {
       const notif = Native ? (() => { try { return Native.notificationsEnabled(); } catch { return false; } })() : true;
       const prefs = readPrefs();
       const notifyControls = `<h3>Notifications</h3>` +
-        (Native ? `<div class="toggle"><div><div class="toggle-title">Push Notifications</div><div class="toggle-desc">Enable Background Alerts On This Phone</div></div><button type="button" role="switch" aria-checked="${notif}" class="switch${notif ? " on" : ""}" data-x="notif" aria-label="Push Notifications"></button></div>` : "") +
+        (Native ? `<button type="button" role="switch" aria-checked="${notif}" class="switch-row" data-x="notif" title="Enable Background Alerts On This Phone"><span>Push Notifications</span><span class="switch" aria-hidden="true"></span></button>` : "") +
         notifyItems.map((item) => {
           const on = prefs[item.key] !== false;
           const dim = Native && !notif ? " muted" : "";
-          return `<div class="toggle${dim}"><div><div class="toggle-title">${item.title}</div><div class="toggle-desc">${item.desc}</div></div><button type="button" role="switch" aria-checked="${on}" class="switch${on ? " on" : ""}" data-notify-pref="${item.key}" aria-label="${item.title}"></button></div>`;
+          return `<button type="button" role="switch" aria-checked="${on}" class="switch-row${dim}" data-notify-pref="${item.key}" title="${item.desc}"><span>${item.title}</span><span class="switch" aria-hidden="true"></span></button>`;
         }).join("");
 
       sh.innerHTML = `<div class="grip"></div><h2>Settings</h2>` +
         (S.servers.length ? `<h3>Computers</h3>` : "") +
         S.servers.map((s) => {
           const c = conns.get(s.id);
-          const link = `fastcontrol://pair?url=${encodeURIComponent(s.url)}&t=${encodeURIComponent(s.token)}&name=${encodeURIComponent(s.name || "")}${s.pin ? "&pin="+s.pin : ""}`;
-          return `<div class="mi"><span class="dot ${computerDotClass(c)}"></span><span class="txt">${esc(s.name || hostOf(s.url))}<span class="d">${esc(s.url)}<span class="computer-status" data-computer-status="${esc(s.id)}">${esc(computerStatus(c))}</span></span></span>` +
-            (!Native ? `<a class="btn" style="text-decoration:none;font-size:13px;padding:7px 10px" href="${esc(link)}">Open In App</a>` : "") +
-            `<button class="chip" data-connection="${esc(s.id)}">Connection</button><button class="icon-btn" data-del="${s.id}" aria-label="Remove Computer">${I.trash}</button></div>`;
+          return `<button type="button" class="mi computer" data-panel="${esc(s.id)}">${I.mac || ""}<span class="txt">${esc(s.name || hostOf(s.url))}<span class="d computer-status" data-computer-status="${esc(s.id)}">${esc(computerStatus(c))}</span></span><span class="dot ${computerDotClass(c)}"></span>${I.chev}</button>`;
         }).join("") +
         notifyControls +
         (Native?.checkAppUpdates ? mi('app-updates',I.download,'Check For Updates','fastcontrol '+esc(Native.appVersion()),I.chev) : '') +
@@ -4169,19 +4191,8 @@ const SHEETS = {
     draw();
     sh.onclick = async (e) => {
       if(e.target.closest('[data-act="app-updates"]')){openSheet('update');Native.checkAppUpdates(true);return;}
-      const connection=e.target.closest("[data-connection]");
-      if(connection){openSheet("connection",{server:connection.dataset.connection});return;}
-      const usage = e.target.closest("[data-usage]");
-      if(usage){openUsage(usage.dataset.usage);return;}
-      const del = e.target.closest("[data-del]");
-      if (del) {
-        const x = S.servers.find((s) => s.id === del.dataset.del);
-        if (!x || !confirm(`Remove ${x.name || x.url}?`)) return;
-        window.forgetComputerTranscripts?.(x.id);recoveryJobs.delete(x.id);
-        S.servers = S.servers.filter((s) => s !== x);
-        saveServers(); syncConns(); draw(); renderHome();
-        return;
-      }
+      const computer=e.target.closest("[data-panel]");
+      if(computer){window.openPanel?.(computer.dataset.panel,true);return;}
       const prefBtn = e.target.closest("[data-notify-pref]");
       if (prefBtn) {
         const key = prefBtn.dataset.notifyPref;
@@ -4200,7 +4211,7 @@ const SHEETS = {
         return;
       }
       if (x === "notif") {
-        const on = !xBtn.classList.contains("on");
+        const on = xBtn.getAttribute("aria-checked") !== "true";
         try { Native.setNotifications(on); } catch {}
         draw();
         toast(on ? "Notifications On" : "Notifications Off");
@@ -4320,7 +4331,7 @@ function requestAppUpdateInstall() {
  Native.installAppUpdate();
 }
 function considerAppUpdate() {
- if(!Native?.checkAppUpdates || document.hidden || S.sheet || voiceState.phase!=='idle' || input.value.trim() || S.meta?.running || S.meta?.requests?.length || pendingAsk()) return;
+ if(!Native?.checkAppUpdates || document.hidden || S.covered || S.sheet || voiceState.phase!=='idle' || input.value.trim() || S.meta?.running || S.meta?.requests?.length || pendingAsk()) return;
  if(appUpdate.automatic && appUpdate.offer && ['available','ready'].includes(appUpdate.phase) && appUpdateOffered!==appUpdate.version) {
   appUpdateOffered=appUpdate.version;openSheet('update');
  }

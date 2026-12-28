@@ -74,6 +74,7 @@ struct CodexAppServer {
     uint64_t seq;
     bool reader_running;
     bool stop_requested;
+    bool shutting_down;
     bool notify_reset_on_drop;
     pthread_t reader_thread;
 
@@ -769,7 +770,7 @@ static void teardown_transport_fds(CodexAppServer *as, bool fire_reset) {
         }
         if (!reaped) {
             (void)kill(-pid, SIGKILL);
-            (void)waitpid(pid, &status, 0);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
         }
     }
 
@@ -1038,6 +1039,12 @@ RelayStatus codex_appserver_connect_daemon(CodexAppServer *as) {
     }
 
     pthread_mutex_lock(&as->mu);
+    if (as->shutting_down) {
+        pthread_mutex_unlock(&as->mu);
+        close(fd);
+        connect_leave(as);
+        return STATUS_ERR_IO;
+    }
     as->stop_requested = false;
     pthread_mutex_unlock(&as->mu);
 
@@ -1162,6 +1169,16 @@ RelayStatus codex_appserver_connect_stdio(CodexAppServer *as) {
     }
 
     pthread_mutex_lock(&as->mu);
+    if (as->shutting_down) {
+        pthread_mutex_unlock(&as->mu);
+        close(in_p[1]);
+        close(out_p[0]);
+        (void)kill(-pid, SIGKILL);
+        int st_reap = 0;
+        while (waitpid(pid, &st_reap, 0) < 0 && errno == EINTR) {}
+        connect_leave(as);
+        return STATUS_ERR_IO;
+    }
     as->stop_requested = false;
     as->stdio_in_fd = in_p[1];
     as->stdio_out_fd = out_p[0];
@@ -1186,7 +1203,7 @@ RelayStatus codex_appserver_connect_stdio(CodexAppServer *as) {
         close(out_p[0]);
         (void)kill(-pid, SIGKILL);
         int st_reap = 0;
-        (void)waitpid(pid, &st_reap, 0);
+        while (waitpid(pid, &st_reap, 0) < 0 && errno == EINTR) {}
         connect_leave(as);
         return STATUS_ERR_IO;
     }
@@ -1425,6 +1442,7 @@ void codex_appserver_stop(CodexAppServer *as) {
     }
     /* Immediately wake any in-flight handshake or reader before waiting for connecting */
     pthread_mutex_lock(&as->mu);
+    as->shutting_down = true;
     as->stop_requested = true;
     as->notify_reset_on_drop = false;
     if (as->ws_fd >= 0) {

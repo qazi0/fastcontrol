@@ -2623,6 +2623,7 @@ bool ct_fork_file(const char *path, const char *source_id, const char *title,
         close(fd);
         return false;
     }
+    (void)fcntl(out_fd, F_SETFD, FD_CLOEXEC);
     (void)fchmod(out_fd, 0600);
 
     char now_str[40];

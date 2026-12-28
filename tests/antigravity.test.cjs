@@ -76,7 +76,7 @@ test("HTML, CSS, service worker, and guardrails support 3-provider Antigravity l
   assert.match(htmlSource, /data-provider="antigravity"/);
   assert.match(htmlSource, /id="slash-menu"/);
   assert.match(htmlSource, /Usage And Limits/);
-  assert.match(swSource, /const CACHE = "fastcontrol-v35";/);
+  assert.match(swSource, /const CACHE = "fastcontrol-v36";/);
   assert.match(cssSource, /\.slash-menu\s*\{\s*position:\s*absolute;/);
   assert.match(cssSource, /\.usage-providers\s*\{\s*display:\s*grid;\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/);
   assert.match(cssSource, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/);
@@ -1409,7 +1409,7 @@ test("window.handleAndroidBack unwinds slash menu, nested sheets, thread, projec
     appUpdateInstallWanted: false,
     SHEETS: {
       macs(_s, opts) { openedSheets.push(["macs", opts]); },
-      connection(_s, opts) { openedSheets.push(["connection", opts]); },
+      update(_s, opts) { openedSheets.push(["update", opts]); },
     },
     show(v) { ctx.S.view = v; },
     renderHome() { renderedHome++; },
@@ -1433,17 +1433,17 @@ test("window.handleAndroidBack unwinds slash menu, nested sheets, thread, projec
   const end = appSource.indexOf('$("scrim").onclick');
   vm.runInContext(appSource.slice(start, end), ctx);
 
-  // Navigate home -> project -> thread, open nested sheets macs -> connection, then open slash menu.
+  // Navigate home -> project -> thread, open nested sheets macs -> update, then open slash menu.
   ctx.openProject("/work/fastcontrol", true);
   ctx.openThread("m1", "ag-1", true);
   ctx.openSheet("macs", {});
-  ctx.openSheet("connection", { server: "m1" });
+  ctx.openSheet("update", {});
   ctx.slashState.open = true;
 
   // 1. Slash menu closes first.
   assert.equal(ctx.window.handleAndroidBack(), true);
   assert.equal(ctx.slashState.open, false);
-  assert.equal(ctx.S.sheet, "connection");
+  assert.equal(ctx.S.sheet, "update");
 
   // 2. Nested sheet returns to parent sheet (macs).
   assert.equal(ctx.window.handleAndroidBack(), true);

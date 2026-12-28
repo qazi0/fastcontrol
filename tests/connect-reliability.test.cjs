@@ -296,7 +296,7 @@ test("macs sheet initial render status dot and Title Case labels match refreshCo
 
   const statusStart = appSource.indexOf("function computerStatus(");
   const statusEnd = appSource.indexOf("const CONNECT_TIMEOUT_MS", statusStart);
-  const sheetStart = appSource.indexOf("  connection(sh,{server}) {");
+  const sheetStart = appSource.indexOf("  macs(sh) {");
   const sheetEnd = appSource.indexOf("// ------------------------------------------------------- Android intents --", sheetStart);
   vm.runInContext(
     appSource.slice(statusStart, statusEnd) +
@@ -314,12 +314,14 @@ test("macs sheet initial render status dot and Title Case labels match refreshCo
 
   assert.ok(sh.innerHTML.includes("Check For Updates"));
 
-  const rows = sh.innerHTML.split('<div class="mi">').slice(1);
+  const rows = sh.innerHTML.split('<button type="button" class="mi computer"').slice(1);
+  assert.equal(rows.length, servers.length);
   for (const s of servers) {
     const c = conns.get(s.id);
     const row = rows.find((r) => r.includes(`data-computer-status="${s.id}"`));
     assert.ok(row, `missing macs row for ${s.id}`);
-    const dotMatch = row.match(/^<span class="dot ([^"]+)"><\/span>/);
+    assert.ok(row.startsWith(` data-panel="${s.id}"`), `row for ${s.id} must open its Control Panel`);
+    const dotMatch = row.match(/<span class="dot ([^"]+)"><\/span>/);
     const labelMatch = row.match(new RegExp(`data-computer-status="${s.id}">([^<]+)</span>`));
     assert.ok(dotMatch && labelMatch, `missing dot/label for ${s.id}`);
     const renderedDot = dotMatch[1];
@@ -341,21 +343,16 @@ test("macs sheet initial render status dot and Title Case labels match refreshCo
   }
 
   // Verify explicit dot mapping for wait state specifically.
-  assert.match(sh.innerHTML, /<span class="dot wait"><\/span><span class="txt">Starting Mac/);
+  assert.match(sh.innerHTML, /Starting Mac<span class="d computer-status" data-computer-status="s-wait">Connecting<\/span><\/span><span class="dot wait"><\/span>/);
   assert.match(sh.innerHTML, /data-computer-status="s-off">Not Reachable</);
   assert.match(sh.innerHTML, /data-computer-status="s-rej">Pairing Token Rejected</);
 
-  // Verify Connection sheet Retry triggers explicit wait connect(true) and uses Title Case labels.
-  let retryArg;
-  conns.get("s-off").connect = (arg) => { retryArg = arg; };
-  const connSh = { innerHTML: "" };
-  ctx.S.sheet = "connection";
-  ctx.sheets.connection(connSh, { server: "s-off" });
-  assert.ok(connSh.innerHTML.includes("Paired Address"));
-  assert.ok(connSh.innerHTML.includes("Last Connected"));
-  assert.ok(connSh.innerHTML.includes("Copy Mac Recovery Command"));
-  connSh.onclick({ target: { closest: (sel) => sel === "[data-connection-retry]" } });
-  assert.equal(retryArg, true);
+  // The Control Panel page replaced the Connection sheet (see panel.test.cjs).
+  assert.equal(ctx.sheets.connection, undefined);
+  let opened = null;
+  ctx.window = { openPanel: (id, push) => { opened = [id, push]; } };
+  sh.onclick({ target: { closest: (sel) => (sel === "[data-panel]" ? { dataset: { panel: "s-off" } } : null) } });
+  assert.deepEqual(opened, ["s-off", true]);
 });
 
 test("non-destructive m.addrs merge retains .local, Tailscale MagicDNS, Tailscale IPs, and TLS invariants", () => {

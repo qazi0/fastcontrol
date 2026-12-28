@@ -18,11 +18,11 @@ import java.io.FilterInputStream
 import java.util.concurrent.TimeUnit
 
 /** Keeps pinned HTTPS and WebSockets on the existing native networking stack. */
-class RelayTransport(private val context: Context, private val emit: (JSONObject) -> Unit) {
+class RelayTransport(context: Context, private val emit: (JSONObject) -> Unit) {
+    private val appContext = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
-    private val socketClient = http.newBuilder().readTimeout(0, TimeUnit.SECONDS).pingInterval(25, TimeUnit.SECONDS).build()
+    private val http: OkHttpClient = HttpClients.shared
+    private val socketClient: OkHttpClient = HttpClients.socket
     // The bridge publishes an immutable candidate. Intercept workers only read it.
     @Volatile private var pairing: Server? = null
     // Socket entries and disposal are owned by the main thread. Network callbacks post there.
@@ -42,7 +42,7 @@ class RelayTransport(private val context: Context, private val emit: (JSONObject
     private fun paired(url: String, auth: Boolean = false): Server? {
         val address = origin(url) ?: return null
         if (auth) pairing?.let { if (origin(it.url) == address) return it }
-        return Store.servers(context).firstOrNull { it.pin.isNotEmpty() && it.urls.any { base -> origin(base) == address } }
+        return Store.servers(appContext).firstOrNull { it.pin.isNotEmpty() && it.urls.any { base -> origin(base) == address } }
     }
     fun intercept(request: WebResourceRequest): WebResourceResponse? {
         val url = request.url.toString()
@@ -50,11 +50,17 @@ class RelayTransport(private val context: Context, private val emit: (JSONObject
         val server = paired(url, path == "/auth") ?: return null
         val headers = mutableMapOf("Access-Control-Allow-Origin" to "https://${MainActivity.ASSET_HOST}",
             "Access-Control-Allow-Headers" to "Authorization, Content-Type, Range, If-Range",
-            "Access-Control-Allow-Methods" to "GET, HEAD, POST, OPTIONS", "Cache-Control" to "no-store")
+            "Access-Control-Allow-Methods" to "GET, HEAD, POST, DELETE, OPTIONS", "Cache-Control" to "no-store")
         fun error(code: Int, message: String) = WebResourceResponse("text/plain", "utf-8", code, "Relay Error", headers, ByteArrayInputStream(message.toByteArray()))
         if (request.method == "OPTIONS") return WebResourceResponse("text/plain", "utf-8", 204, "No Content", headers, ByteArrayInputStream(byteArrayOf()))
-        if (request.method !in setOf("GET", "HEAD") && !(request.method == "POST" && path == "/speech/install")) return error(405, "Use the native upload controls")
-        if (path !in setOf("/auth", "/usage", "/image", "/audio", "/file", "/transcribe", "/speech/install")) return error(404, "Unknown relay endpoint")
+        val allowEmptyPost = request.method == "POST" && path in setOf("/speech/install", "/api/voice/stop")
+        val allowDelete = request.method == "DELETE" && path == "/api/screen/session"
+        if (request.method !in setOf("GET", "HEAD") && !allowEmptyPost && !allowDelete) return error(405, "Use the native upload controls")
+        if (path !in setOf(
+                "/auth", "/usage", "/image", "/audio", "/file", "/transcribe", "/speech/install",
+                "/api/control-panel", "/api/screen/session", "/api/voice/stop",
+            )
+        ) return error(404, "Unknown relay endpoint")
         return try {
             val builder = Request.Builder().url(url).header("Authorization", "Bearer " + server.token)
                 .method(request.method, if (request.method == "POST") byteArrayOf().toRequestBody() else null)
@@ -77,7 +83,7 @@ class RelayTransport(private val context: Context, private val emit: (JSONObject
     fun open(id: String, serverId: String, base: String) = main.post {
         if (disposed) return@post
         val targetOrigin = origin(base)
-        val server = if (targetOrigin == null) null else Store.servers(context).firstOrNull {
+        val server = if (targetOrigin == null) null else Store.servers(appContext).firstOrNull {
             it.id == serverId && it.pin.isNotEmpty() && it.urls.any { url -> origin(url) == targetOrigin }
         }
         if (server == null || !base.startsWith("https://")) { emit(JSONObject().put("id", id).put("event", "close")); return@post }
@@ -117,5 +123,13 @@ class RelayTransport(private val context: Context, private val emit: (JSONObject
         active.forEach { it.socket?.close(1000, "background") }
         http.connectionPool.evictAll()
     }
-    fun dispose() { disposed = true; pairing = null; val active = sockets.values.toList(); sockets.clear(); active.forEach { it.socket?.cancel() }; http.connectionPool.evictAll() }
+    fun dispose() {
+        disposed = true
+        pairing = null
+        main.removeCallbacksAndMessages(null)
+        val active = sockets.values.toList()
+        sockets.clear()
+        active.forEach { it.socket?.cancel() }
+        http.connectionPool.evictAll()
+    }
 }

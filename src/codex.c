@@ -2622,14 +2622,18 @@ static bool load_codex_organization(CodexEngine *cx,
                             ncap = out_snap->placement_count;
                         }
                         char **gk = (char **)realloc(pkinds, ncap * sizeof(char *));
-                        char **gs = (char **)realloc(psources, ncap * sizeof(char *));
-                        if (gk && gs) {
+                        if (gk) {
+                            memset(gk + pmeta_cap, 0, (ncap - pmeta_cap) * sizeof(char *));
                             pkinds = gk;
-                            psources = gs;
-                            pmeta_cap = ncap;
+                            char **gs = (char **)realloc(psources, ncap * sizeof(char *));
+                            if (gs) {
+                                memset(gs + pmeta_cap, 0, (ncap - pmeta_cap) * sizeof(char *));
+                                psources = gs;
+                                pmeta_cap = ncap;
+                            }
                         }
                     }
-                    if (out_snap->placement_count <= pmeta_cap) {
+                    if (out_snap->placement_count <= pmeta_cap && pkinds && psources) {
                         pkinds[out_snap->placement_count - 1] = cx_dup(kind);
                         psources[out_snap->placement_count - 1] = cx_dup(src);
                     }
@@ -2691,15 +2695,18 @@ static bool load_codex_organization(CodexEngine *cx,
                     }
                     string_list_free(edge_parent, out_snap->placement_count);
                     free(edge_ambig);
+                } else {
+                    free(edge_parent);
+                    free(edge_ambig);
                 }
                 sqlite3_finalize(stmt);
             }
 
             if (pkinds) {
-                string_list_free(pkinds, out_snap->placement_count);
+                string_list_free(pkinds, pmeta_cap);
             }
             if (psources) {
-                string_list_free(psources, out_snap->placement_count);
+                string_list_free(psources, pmeta_cap);
             }
         }
         sqlite3_close(db);
@@ -4742,7 +4749,25 @@ static void *appserver_unsub_thread_main(void *arg) {
     return NULL;
 }
 
+static void session_purge_pending_reqs_locked(CodexEngine *cx, const char *thread_id) {
+    if (!cx || !thread_id || thread_id[0] == '\0') {
+        return;
+    }
+    PendingServerReq **pp = &cx->pending_reqs;
+    while (*pp) {
+        if (strcmp((*pp)->thread_id, thread_id) == 0) {
+            PendingServerReq *rm = *pp;
+            *pp = rm->next;
+            yyjson_doc_free(rm->doc);
+            free(rm);
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+}
+
 static void session_unfollow_locked(CodexEngine *cx, CodexSession *s) {
+    session_purge_pending_reqs_locked(cx, s->id);
     if (s->transport == SESS_DAEMON_WS || s->transport == SESS_STDIO) {
         if (!cx_is_stopping(cx)) {
             UnsubJob *job = (UnsubJob *)calloc(1, sizeof(UnsubJob));
@@ -5374,7 +5399,9 @@ static void session_poll_rollout_locked(CodexEngine *cx, CodexSession *s) {
         return;
     }
     RolloutChange ch;
+    memset(&ch, 0, sizeof(ch));
     if (rollout_poll(s->rv, &ch) != STATUS_OK) {
+        rollout_change_free(&ch);
         return;
     }
     if (ch.new_turn_count == 0 && ch.status_turn_count == 0 &&
@@ -5792,9 +5819,11 @@ static void *session_thread_main(void *arg) {
                 pthread_mutex_unlock(&s->mu);
 
                 if (active_refs == 0) {
+                    bool hub_dormant = (cx->hub && !hub_is_active(cx->hub));
                     if (s->idle_since_ms == 0) {
                         s->idle_since_ms = now;
-                    } else if ((now - s->idle_since_ms) > IDLE_SHUTDOWN_MS) {
+                    }
+                    if (hub_dormant || (now - s->idle_since_ms) > IDLE_SHUTDOWN_MS) {
                         session_unfollow_locked(cx, s);
                         *pp = s->next;
                         session_destroy(s);
@@ -5824,8 +5853,15 @@ static void *session_thread_main(void *arg) {
             /* Zero wakeups when no sessions or pending frames exist */
             (void)pthread_cond_wait(&cx->session_cv, &cx->session_mu);
         } else {
+            bool any_active_sess = false;
+            for (CodexSession *s = cx->sessions; s != NULL; s = s->next) {
+                if (s->idle_since_ms == 0 || s->dirty_meta || s->dirty_count > 0 || s->dirty_ord || s->pending_send_meta) {
+                    any_active_sess = true;
+                    break;
+                }
+            }
             struct timespec ts;
-            cx_timespec_add_ms(&ts, 50);
+            cx_timespec_add_ms(&ts, any_active_sess ? 50 : 500);
             (void)pthread_cond_timedwait(&cx->session_cv, &cx->session_mu, &ts);
         }
     }
@@ -7353,10 +7389,11 @@ static void *exec_monitor_thread_main(void *arg) {
         }
         if (!reaped) {
             (void)kill(-x->pid, SIGKILL);
-            (void)waitpid(x->pid, &status, WNOHANG);
+            while (waitpid(x->pid, &status, 0) < 0 && errno == EINTR) {}
         }
         pthread_mutex_lock(&x->mu);
         x->done = true;
+        x->pid = -1;
         pthread_mutex_unlock(&x->mu);
 
         pthread_mutex_lock(&cx->mu);
@@ -7380,7 +7417,11 @@ static void *exec_monitor_thread_main(void *arg) {
         return NULL;
     }
 
-    (void)waitpid(x->pid, &status, 0);
+    while (waitpid(x->pid, &status, 0) < 0 && errno == EINTR) {}
+
+    pthread_mutex_lock(&x->mu);
+    x->pid = -1;
+    pthread_mutex_unlock(&x->mu);
 
     if (!sent_id) {
         if (fail_msg[0] == '\0') {
@@ -9304,14 +9345,31 @@ static AsyncOpTask *make_async_task(CodexEngine *cx,
     return t;
 }
 
+typedef struct KillExecTask {
+    CodexEngine *cx;
+    ExecRun *x;
+} KillExecTask;
+
 static void *kill_exec_delayed(void *arg) {
-    ExecRun *x = (ExecRun *)arg;
-    struct timespec ts = {5, 0};
-    (void)nanosleep(&ts, NULL);
-    if (exec_run_is_running(x) && x->pid > 0) {
+    KillExecTask *kt = (KillExecTask *)arg;
+    CodexEngine *cx = kt->cx;
+    ExecRun *x = kt->x;
+    free(kt);
+
+    for (int i = 0; i < 50; i++) {
+        if (cx_is_stopping(cx) || !exec_run_is_running(x)) {
+            break;
+        }
+        struct timespec ts = {0, 100000000L};
+        (void)nanosleep(&ts, NULL);
+    }
+    pthread_mutex_lock(&x->mu);
+    if (!x->done && x->pid > 0) {
         (void)kill(-x->pid, SIGKILL);
     }
+    pthread_mutex_unlock(&x->mu);
     exec_run_unref(x);
+    cx_job_leave(cx);
     return NULL;
 }
 
@@ -9628,9 +9686,19 @@ bool codex_handle_ws(CodexEngine *cx,
                 pthread_mutex_unlock(&x->mu);
                 if (pid > 0) {
                     (void)kill(-pid, SIGINT);
-                    pthread_t ktid;
-                    if (pthread_create(&ktid, NULL, kill_exec_delayed, x) == 0) {
-                        (void)pthread_detach(ktid);
+                    KillExecTask *kt = (KillExecTask *)calloc(1, sizeof(*kt));
+                    if (kt) {
+                        kt->cx = cx;
+                        kt->x = x;
+                        cx_job_enter(cx);
+                        pthread_t ktid;
+                        if (pthread_create(&ktid, NULL, kill_exec_delayed, kt) == 0) {
+                            (void)pthread_detach(ktid);
+                        } else {
+                            cx_job_leave(cx);
+                            free(kt);
+                            exec_run_unref(x);
+                        }
                     } else {
                         exec_run_unref(x);
                     }
@@ -9788,6 +9856,9 @@ CodexEngine *codex_create(Hub *hub, const RelayConfig *cfg) {
     load_fork_links(cx);
     cx_refresh_commands_unlocked(cx, NULL);
     cx->ipc = ipc_create(ipc_path, on_ipc_broadcast, on_ipc_reset, cx);
+    if (cx->ipc && hub) {
+        ipc_set_hub(cx->ipc, hub);
+    }
     cx->app_server = codex_appserver_create(
         cx->daemon_sock_path, cx->codex_bin, cfg->home_dir,
         on_appserver_notify, on_appserver_request, on_appserver_reset, cx);
@@ -9828,6 +9899,9 @@ void codex_stop(CodexEngine *cx) {
         return;
     }
     atomic_store(&cx->stopping, true);
+    if (cx->hub) {
+        hub_wake_waiters(cx->hub);
+    }
 
     if (cx->ipc) {
         ipc_stop(cx->ipc);
@@ -9858,6 +9932,10 @@ void codex_stop(CodexEngine *cx) {
         pthread_cond_wait(&cx->jobs_cv, &cx->jobs_mu);
     }
     pthread_mutex_unlock(&cx->jobs_mu);
+
+    if (cx->app_server) {
+        codex_appserver_stop(cx->app_server);
+    }
 
     pthread_mutex_lock(&cx->mu);
     cx->started = false;
@@ -9992,4 +10070,27 @@ const char *codex_sync_mode(CodexEngine *cx) {
 
 size_t codex_running_count(const CodexManager *cx) {
     return cx ? atomic_load(&cx->running_count) : 0u;
+}
+
+void codex_append_active_sessions(CodexEngine *cx, yyjson_mut_doc *doc, yyjson_mut_val *arr) {
+    if (!cx || !doc || !arr) return;
+    pthread_mutex_lock(&cx->mu);
+    for (size_t i = 0u; i < cx->thread_count; i++) {
+        const ThreadInfo *t = &cx->threads[i];
+        if (t->running || t->attention) {
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "provider", "codex");
+            yyjson_mut_obj_add_strcpy(doc, o, "id", t->id ? t->id : "");
+            yyjson_mut_obj_add_strcpy(doc, o, "title", (t->title && t->title[0]) ? t->title : "Codex");
+            yyjson_mut_obj_add_bool(doc, o, "running", t->running);
+            yyjson_mut_obj_add_bool(doc, o, "needsYou", t->attention);
+            yyjson_mut_obj_add_bool(doc, o, "hasSwarm", false);
+            yyjson_mut_obj_add_bool(doc, o, "swarmActive", false);
+            yyjson_mut_obj_add_int(doc, o, "swarmWorking", 0);
+            yyjson_mut_obj_add_int(doc, o, "swarmTotal", 0);
+            yyjson_mut_obj_add_sint(doc, o, "updatedAt", t->recency);
+            yyjson_mut_arr_add_val(arr, o);
+        }
+    }
+    pthread_mutex_unlock(&cx->mu);
 }

@@ -442,6 +442,9 @@ typedef struct AgyThread {
     bool archived;
     bool is_cli;
     bool has_swarm;
+    bool swarm_active;
+    int swarm_working;
+    int swarm_total;
 } AgyThread;
 
 typedef struct AgyPrevState {
@@ -781,6 +784,7 @@ struct AntigravityManager {
     AgyAcpClient **acp_dead_clients;
     size_t acp_dead_count;
     size_t acp_dead_cap;
+    int acp_dead_in_use;
 
     AgyWatch **watches;
     size_t watch_count;
@@ -6681,6 +6685,9 @@ static void agy_append_thread_json(yyjson_mut_doc *doc, yyjson_mut_val *arr, con
     }
     if (t->has_swarm) {
         yyjson_mut_obj_add_bool(doc, to, "hasSwarm", true);
+        yyjson_mut_obj_add_bool(doc, to, "swarmActive", t->swarm_active);
+        yyjson_mut_obj_add_int(doc, to, "swarmWorking", t->swarm_working);
+        yyjson_mut_obj_add_int(doc, to, "swarmTotal", t->swarm_total);
     }
     if (t->subagent) {
         yyjson_mut_obj_add_bool(doc, to, "subagent", true);
@@ -7649,6 +7656,84 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
         }
     }
 
+    /* Populate swarmWorking / swarmTotal / swarmActive for threads that have a swarm */
+    for (size_t i = 0u; i < count; i++) {
+        if (!list[i].has_swarm) {
+            continue;
+        }
+        char mpath[PATH_MAX];
+        if (snprintf(mpath, sizeof(mpath),
+                     "%s/.gemini/antigravity/brain/%s/.system_generated/swarm/members.json",
+                     ag->home_dir, list[i].id) <= 0) {
+            continue;
+        }
+        uint8_t *mraw = NULL;
+        size_t mlen = 0u;
+        if (!read_file_bounded(mpath, AGY_SWARM_MEMBERS_MAX_BYTES, &mraw, &mlen) || !mraw || mlen == 0u) {
+            free(mraw);
+            continue;
+        }
+        yyjson_doc *mdoc = yyjson_read((const char *)mraw, mlen, 0);
+        free(mraw);
+        if (!mdoc) {
+            continue;
+        }
+        yyjson_val *mmap = yyjson_obj_get(yyjson_doc_get_root(mdoc), "members");
+        int s_total = 0;
+        int s_working = 0;
+        if (yyjson_is_obj(mmap)) {
+            size_t mi = 0u, mmax = 0u;
+            yyjson_val *mk = NULL, *mv = NULL;
+            yyjson_obj_foreach(mmap, mi, mmax, mk, mv) {
+                if (!yyjson_is_obj(mv) || agy_jbool(mv, "killed", false)) {
+                    continue;
+                }
+                s_total++;
+                const char *mname = yyjson_get_str(mk);
+                const char *mcid = agy_jstr(mv, "conversation_id");
+                bool m_run = false;
+                if (mname && strcmp(mname, "coordinator") == 0 && list[i].running) {
+                    m_run = true;
+                }
+                if (!m_run && mcid[0] != '\0') {
+                    for (size_t ti = 0u; ti < count; ti++) {
+                        if (strcmp(list[ti].id, mcid) == 0 && list[ti].running) {
+                            m_run = true;
+                            break;
+                        }
+                    }
+                }
+                if (!m_run && mcid[0] != '\0') {
+                    for (size_t wi = 0u; wi < ag->watch_count; wi++) {
+                        AgyWatch *w = ag->watches[wi];
+                        if (strcmp(w->id, mcid) == 0) {
+                            pthread_mutex_lock(&w->mu);
+                            if (w->have_snapshot && w->running) m_run = true;
+                            pthread_mutex_unlock(&w->mu);
+                            break;
+                        }
+                    }
+                }
+                if (!m_run && mcid[0] != '\0') {
+                    for (size_t li = 0u; li < ag->live_subagent_count; li++) {
+                        if (strcmp(ag->live_subagents[li].id, mcid) == 0 &&
+                            ag->live_subagents[li].running) {
+                            m_run = true;
+                            break;
+                        }
+                    }
+                }
+                if (m_run) {
+                    s_working++;
+                }
+            }
+        }
+        yyjson_doc_free(mdoc);
+        list[i].swarm_total = s_total;
+        list[i].swarm_working = s_working;
+        list[i].swarm_active = (s_working > 0);
+    }
+
     if (count > 1u) {
         qsort(list, count, sizeof(AgyThread), agy_thread_cmp);
     }
@@ -7905,6 +7990,10 @@ static AgyWatch *agy_watch_get_or_create_mode(
     const char *app_data_dir_hint
 ) {
     pthread_mutex_lock(&ag->mu);
+    if (atomic_load_explicit(&ag->stopping, memory_order_acquire)) {
+        pthread_mutex_unlock(&ag->mu);
+        return NULL;
+    }
     AgyWatch *found = NULL;
     for (size_t i = 0u; i < ag->watch_count; i++) {
         if (strcmp(ag->watches[i]->id, id) == 0) {
@@ -8058,6 +8147,8 @@ static AgyWatch *agy_watch_get_or_create_mode(
         }
     }
     pthread_mutex_unlock(&found->mu);
+    /* Caller always receives a retained reference (must pair with agy_watch_unref). */
+    found->refcount++;
     pthread_mutex_unlock(&ag->mu);
 
     (void)need_start;
@@ -8345,8 +8436,7 @@ static void agy_acp_reap_dead_clients(AntigravityManager *ag) {
     size_t dead_n = 0u;
 
     pthread_mutex_lock(&ag->mu);
-    bool any_in_use = (ag->acp_slots[0].in_use > 0 || ag->acp_slots[1].in_use > 0);
-    if (!any_in_use && ag->acp_dead_count > 0u) {
+    if (ag->acp_dead_in_use == 0 && ag->acp_dead_count > 0u) {
         dead = ag->acp_dead_clients;
         dead_n = ag->acp_dead_count;
         ag->acp_dead_clients = NULL;
@@ -8461,6 +8551,7 @@ static void agy_acp_stop_all(AntigravityManager *ag) {
     ag->acp_dead_clients = NULL;
     ag->acp_dead_count = 0u;
     ag->acp_dead_cap = 0u;
+    ag->acp_dead_in_use = 0;
     pthread_mutex_unlock(&ag->mu);
 
     for (size_t i = 0u; i < sc_n; i++) {
@@ -8497,10 +8588,16 @@ static void agy_acp_slot_release(AntigravityManager *ag, bool skip_permissions, 
     bool need_reap = false;
     pthread_mutex_lock(&ag->mu);
     AgyAcpDaemonSlot *slot = &ag->acp_slots[idx];
-    if (slot->in_use > 0) {
-        slot->in_use--;
+    if (slot->client == c) {
+        if (slot->in_use > 0) {
+            slot->in_use--;
+        }
+    } else {
+        if (ag->acp_dead_in_use > 0) {
+            ag->acp_dead_in_use--;
+        }
     }
-    if (slot->in_use == 0 && ag->acp_dead_count > 0u) {
+    if (ag->acp_dead_in_use == 0 && ag->acp_dead_count > 0u) {
         need_reap = true;
     }
     pthread_mutex_unlock(&ag->mu);
@@ -9359,6 +9456,8 @@ static void agy_acp_on_event(
             if (c && agy_acp_is_closed(c)) {
                 ag->acp_slots[si].client = NULL;
                 ag->acp_slots[si].idle_since_ms = 0u;
+                ag->acp_dead_in_use += ag->acp_slots[si].in_use;
+                ag->acp_slots[si].in_use = 0;
                 agy_acp_queue_dead_locked(ag, c);
                 for (size_t wi = 0u; wi < ag->watch_count; wi++) {
                     AgyWatch *w = ag->watches[wi];
@@ -10213,10 +10312,6 @@ static bool agy_acp_ensure_session(
         return false;
     }
 
-    pthread_mutex_lock(&ag->mu);
-    w->refcount++;
-    pthread_mutex_unlock(&ag->mu);
-
     pthread_mutex_lock(&w->mu);
     bool already_loaded = w->acp_session_loaded;
     bool cur_skip = w->acp_skip_permissions;
@@ -10650,9 +10745,6 @@ static void agy_acp_handle_new(AntigravityManager *ag, Client *client, yyjson_va
         agy_send_ack(ag, client, "new", new_id, nonce, false, "Out of memory", NULL, NULL);
         return;
     }
-    pthread_mutex_lock(&ag->mu);
-    w->refcount++;
-    pthread_mutex_unlock(&ag->mu);
 
     pthread_mutex_lock(&w->mu);
     w->acp_session_loaded = true;
@@ -11505,10 +11597,6 @@ static void agy_handle_open_offline_op(
         }
         return;
     }
-
-    pthread_mutex_lock(&ag->mu);
-    w->refcount++;
-    pthread_mutex_unlock(&ag->mu);
 
     int window = AGY_OFFLINE_DEFAULT_WINDOW;
     pthread_mutex_lock(&w->mu);
@@ -14745,8 +14833,8 @@ void antigravity_stop(AntigravityManager *ag) {
     }
     atomic_store_explicit(&ag->stopping, true, memory_order_release);
     atomic_store_explicit(&ag->running_count, 0u, memory_order_release);
-    if (ag->hub && !hub_stopping(ag->hub)) {
-        hub_touch_activity(ag->hub);
+    if (ag->hub) {
+        hub_wake_waiters(ag->hub);
     }
     agy_wake_signal(ag->wake_pipe[1]);
 
@@ -14768,14 +14856,18 @@ void antigravity_stop(AntigravityManager *ag) {
     ag->watch_count = 0u;
     ag->watch_cap = 0u;
     for (size_t i = 0u; i < 2u; i++) {
-        abort_clients[i] = ag->acp_slots[i].client;
+        if (ag->acp_slots[i].client) {
+            ag->acp_slots[i].in_use++;
+            abort_clients[i] = ag->acp_slots[i].client;
+        }
     }
     pthread_mutex_unlock(&ag->mu);
 
-    /* Abort in-flight ACP calls before joining jobs/watches (clients freed after active_jobs == 0) */
+    /* Abort in-flight ACP calls while holding slot->in_use so poller cannot UAF them */
     for (size_t i = 0u; i < 2u; i++) {
         if (abort_clients[i]) {
             agy_acp_abort(abort_clients[i]);
+            agy_acp_slot_release(ag, i == 1u, abort_clients[i]);
         }
     }
 
@@ -14897,6 +14989,32 @@ size_t antigravity_running_count(const AntigravityManager *ag) {
         return 0u;
     }
     return atomic_load_explicit(&ag->running_count, memory_order_acquire);
+}
+
+void antigravity_append_active_sessions(AntigravityManager *ag, yyjson_mut_doc *doc, yyjson_mut_val *arr) {
+    if (!ag || !doc || !arr) {
+        return;
+    }
+    pthread_mutex_lock(&ag->mu);
+    for (size_t i = 0u; i < ag->thread_count; i++) {
+        const AgyThread *t = &ag->threads[i];
+        if (t->subagent) continue;
+        if (t->running || t->attention || (t->has_swarm && t->swarm_working > 0)) {
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "provider", "antigravity");
+            yyjson_mut_obj_add_strcpy(doc, o, "id", t->id);
+            yyjson_mut_obj_add_strcpy(doc, o, "title", t->title[0] ? t->title : "Antigravity");
+            yyjson_mut_obj_add_bool(doc, o, "running", t->running);
+            yyjson_mut_obj_add_bool(doc, o, "needsYou", t->attention);
+            yyjson_mut_obj_add_bool(doc, o, "hasSwarm", t->has_swarm);
+            yyjson_mut_obj_add_bool(doc, o, "swarmActive", t->swarm_active);
+            yyjson_mut_obj_add_int(doc, o, "swarmWorking", t->swarm_working);
+            yyjson_mut_obj_add_int(doc, o, "swarmTotal", t->swarm_total);
+            yyjson_mut_obj_add_sint(doc, o, "updatedAt", t->recency_ms);
+            yyjson_mut_arr_add_val(arr, o);
+        }
+    }
+    pthread_mutex_unlock(&ag->mu);
 }
 
 void antigravity_send_threads(AntigravityManager *ag, Client *client) {
@@ -15265,6 +15383,7 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
             AgyWatch *w = agy_watch_get_or_create(ag, client, id);
             if (w) {
                 agy_wake_signal(w->wake_pipe[1]);
+                agy_watch_unref(ag, w);
             }
             agy_send_ack(ag, client, "wake", id, nonce, w != NULL,
                          w ? NULL : "Could not reconnect conversation", NULL, NULL);
@@ -15356,6 +15475,8 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
                         }
                         sqlite3_finalize(stmt);
                     }
+                }
+                if (db) {
                     sqlite3_close(db);
                 }
 
@@ -15478,6 +15599,8 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
                 }
                 sqlite3_finalize(stmt);
             }
+        }
+        if (db) {
             sqlite3_close(db);
         }
 
@@ -15508,6 +15631,7 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
                              "Could not open subagent stream", NULL, NULL);
                 return true;
             }
+            agy_watch_unref(ag, w);
         } else {
             yyjson_mut_doc *odoc = yyjson_mut_doc_new(NULL);
             if (odoc) {
@@ -15556,8 +15680,10 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
         }
         if (agy_hub_is_live(ag, false)) {
             AgyWatch *w = agy_watch_get_or_create(ag, client, id);
-            agy_send_ack(ag, client, "open", id, nonce, w != NULL,
-                         w ? NULL : "Could not open conversation stream", NULL, NULL);
+            bool ok_w = (w != NULL);
+            if (w) agy_watch_unref(ag, w);
+            agy_send_ack(ag, client, "open", id, nonce, ok_w,
+                         ok_w ? NULL : "Could not open conversation stream", NULL, NULL);
             return true;
         }
         /* Desktop Hub LS is closed: attach to existing live ACP watch if any, else offline read-only transcript */
@@ -15572,8 +15698,10 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
         pthread_mutex_unlock(&ag->mu);
         if (has_acp_watch) {
             AgyWatch *w = agy_watch_get_or_create_mode(ag, client, id, AGY_WATCH_ACP, false, NULL, NULL, NULL);
-            agy_send_ack(ag, client, "open", id, nonce, w != NULL,
-                         w ? NULL : "Could not open conversation", NULL, NULL);
+            bool ok_w = (w != NULL);
+            if (w) agy_watch_unref(ag, w);
+            agy_send_ack(ag, client, "open", id, nonce, ok_w,
+                         ok_w ? NULL : "Could not open conversation", NULL, NULL);
             return true;
         }
         if (!agy_spawn_async_op(ag, client, "open_offline", root)) {

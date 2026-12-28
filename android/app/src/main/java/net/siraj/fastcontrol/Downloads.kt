@@ -11,21 +11,36 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
-class Downloads(private val context: Context, private val emit: (JSONObject) -> Unit,
-    private val chooseFile: (File, String, String) -> Unit) {
-    private val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS).build()
-    private val pairedClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+class Downloads(
+    context: Context,
+    private val emit: (JSONObject) -> Unit,
+    private val chooseFile: (File, String, String) -> Unit,
+) {
+    private val appContext = context.applicationContext
+    private val client: OkHttpClient = HttpClients.downloadExternal
+    private val pairedClient: OkHttpClient = HttpClients.downloadPaired
+    private val activeCalls = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<okhttp3.Call, Boolean>())
+
+    fun cancelAll() {
+        for (call in activeCalls.toList()) {
+            call.cancel()
+        }
+        activeCalls.clear()
+    }
 
     fun download(url: String, token: String? = null, fileName: String? = null, server: Server? = null) {
         Thread({
             val label = if (fileName == null) "Image" else "File"
             var temporary: File? = null
             var inserted: android.net.Uri? = null
+            var call: okhttp3.Call? = null
             try {
                 val builder = Request.Builder().url(url)
                 if (token != null) builder.header("Authorization", "Bearer $token")
-                (if (token == null) client else RelayTLS.client(server, pairedClient)).newCall(builder.build()).execute().use { response ->
+                val createdCall = (if (token == null) client else RelayTLS.client(server, pairedClient)).newCall(builder.build())
+                call = createdCall
+                activeCalls.add(createdCall)
+                createdCall.execute().use { response ->
                     check(response.isSuccessful) { "$label Is Unavailable" }
                     val body = response.body ?: error("$label Is Unavailable")
                     val mime = body.contentType()?.toString()?.substringBefore(';') ?: "application/octet-stream"
@@ -49,7 +64,7 @@ class Downloads(private val context: Context, private val emit: (JSONObject) -> 
                         }
                     }
                     if (Build.VERSION.SDK_INT >= 29) {
-                        val resolver = context.contentResolver
+                        val resolver = appContext.contentResolver
                         val values = ContentValues().apply {
                             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                             put(MediaStore.MediaColumns.MIME_TYPE, mime)
@@ -61,17 +76,20 @@ class Downloads(private val context: Context, private val emit: (JSONObject) -> 
                         (resolver.openOutputStream(uri) ?: error("Could Not Save $label")).use { transfer(it) }
                         check(resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) > 0)
                         inserted = null
-                        emit(JSONObject().put("ok", true).put("message", "$label Saved to Downloads"))
+                        emit(JSONObject().put("ok", true).put("message", "$label Saved To Downloads"))
                     } else {
-                        val file = File.createTempFile("download-", ".tmp", context.cacheDir); temporary = file
+                        val file = File.createTempFile("download-", ".tmp", appContext.cacheDir); temporary = file
                         file.outputStream().use { transfer(it) }
                         chooseFile(file, mime, name); temporary = null
                     }
                 }
             } catch (_: Exception) {
-                inserted?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                inserted?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
                 emit(JSONObject().put("ok", false).put("message", "Could Not Download $label. Check The Computer Connection And Try Again"))
-            } finally { temporary?.delete() }
+            } finally {
+                call?.let { activeCalls.remove(it) }
+                temporary?.delete()
+            }
         }, "FileDownload").start()
     }
 }

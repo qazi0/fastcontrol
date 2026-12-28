@@ -47,6 +47,7 @@ IpcClient *ipc_create(const char *sock_path,
                            IpcBroadcastFn on_broadcast,
                            IpcResetFn on_reset,
                            void *cb_ctx);
+void ipc_set_hub(IpcClient *ipc, Hub *hub);
 void ipc_start(IpcClient *ipc);
 void ipc_stop(IpcClient *ipc);
 void ipc_destroy(IpcClient *ipc);

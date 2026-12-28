@@ -196,11 +196,7 @@ class RelayWatchService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val client = OkHttpClient.Builder()
-        .pingInterval(25, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .connectTimeout(CONNECT_TIMEOUT_SEC, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = HttpClients.socket
     private val conns = LinkedHashMap<String, Conn>()
     private val watchedServerIds = LinkedHashSet<String>()
     private lateinit var nm: NotificationManager
@@ -847,7 +843,7 @@ class RelayWatchService : Service() {
             activeBase = null
             heartbeatSupported = false
             connected = false
-            active?.close(1000, null)
+            active?.cancel()
             cancelRacingSockets()
         }
     }

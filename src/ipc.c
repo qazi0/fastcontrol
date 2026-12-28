@@ -70,6 +70,7 @@ struct IpcClient {
     IpcBroadcastFn on_broadcast;
     IpcResetFn on_reset;
     void *cb_ctx;
+    Hub *hub;
 
     int wake_pipe[2];
     atomic_bool connected_flag;
@@ -594,8 +595,29 @@ static void *ipc_thread_main(void *arg) {
             break;
         }
 
-        if (ipc->on_reset) {
+        if (connected_once && ipc->on_reset) {
             ipc->on_reset(ipc->cb_ctx);
+        }
+
+        /* When Codex Desktop IPC is not running and Hub is dormant, sleep on ActivityGate (0.0% CPU). */
+        if (!connected_once && ipc->hub && !hub_is_active(ipc->hub)) {
+            while (!hub_is_active(ipc->hub)) {
+                pthread_mutex_lock(&ipc->mu);
+                bool st_now = ipc->stop_requested;
+                pthread_mutex_unlock(&ipc->mu);
+                if (st_now || hub_stopping(ipc->hub)) {
+                    return NULL;
+                }
+                (void)hub_wait_active(ipc->hub, -1);
+                pthread_mutex_lock(&ipc->mu);
+                st_now = ipc->stop_requested;
+                pthread_mutex_unlock(&ipc->mu);
+                if (st_now || hub_stopping(ipc->hub)) {
+                    return NULL;
+                }
+            }
+            backoff_ms = IPC_BACKOFF_MIN_MS;
+            continue;
         }
 
         if (!sleep_interruptible_ms(ipc, backoff_ms)) {
@@ -645,6 +667,15 @@ IpcClient *ipc_create(const char *sock_path,
     return ipc;
 }
 
+void ipc_set_hub(IpcClient *ipc, Hub *hub) {
+    if (!ipc) {
+        return;
+    }
+    pthread_mutex_lock(&ipc->mu);
+    ipc->hub = hub;
+    pthread_mutex_unlock(&ipc->mu);
+}
+
 void ipc_start(IpcClient *ipc) {
     if (!ipc) {
         return;
@@ -678,6 +709,9 @@ void ipc_stop(IpcClient *ipc) {
     pthread_mutex_unlock(&ipc->mu);
 
     wake_pipe_signal(ipc);
+    if (ipc->hub) {
+        hub_wake_waiters(ipc->hub);
+    }
 
     if (was_running) {
         pthread_join(ipc->thread, NULL);

@@ -22,6 +22,10 @@ data class DiscoveredRelay(
     val host: String,
     val tls: Boolean,
     val source: String = "mdns",
+    val agents: Boolean = true,
+    val screen: Boolean = false,
+    val voice: Boolean = false,
+    val udpPort: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", serverId)
@@ -32,6 +36,10 @@ data class DiscoveredRelay(
         .put("host", host)
         .put("tls", tls)
         .put("source", source)
+        .put("agents", agents)
+        .put("screen", screen)
+        .put("voice", voice)
+        .put("udpPort", udpPort)
 }
 
 internal data class ResolvedNsdService(
@@ -42,6 +50,10 @@ internal data class ResolvedNsdService(
     val version: String,
     val port: Int,
     val addresses: List<InetAddress>,
+    val agents: Boolean = true,
+    val screen: Boolean = false,
+    val voice: Boolean = false,
+    val udpPort: Int = 0,
 )
 
 /**
@@ -489,6 +501,10 @@ object RelayDiscovery {
         val tlsRaw = attrs["tls"].orEmpty().lowercase().trim()
         val tls = tlsRaw == "1" || tlsRaw == "true"
         val version = attrs["v"].orEmpty().trim()
+        val agents = parseCapabilityFlag(attrs["agents"], defaultValue = true)
+        val screen = parseCapabilityFlag(attrs["screen"], defaultValue = false)
+        val voice = parseCapabilityFlag(attrs["voice"], defaultValue = false)
+        val udpPort = attrs["udp_port"]?.toIntOrNull()?.takeIf { it in 1..65535 } ?: 0
         val port = info.port
         val addresses: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             info.hostAddresses
@@ -504,6 +520,10 @@ object RelayDiscovery {
             version = version,
             port = port,
             addresses = addresses,
+            agents = agents,
+            screen = screen,
+            voice = voice,
+            udpPort = udpPort,
         )
         if (resolved.serviceName.isNotEmpty()) {
             resolvedServices[resolved.serviceName] = resolved
@@ -528,6 +548,10 @@ object RelayDiscovery {
                 host = resolved.host.ifEmpty { result.server.name },
                 tls = resolved.tls,
                 source = "mdns",
+                agents = resolved.agents,
+                screen = resolved.screen,
+                voice = resolved.voice,
+                udpPort = resolved.udpPort,
             )
             val prev = synchronized(discoveredByServer) {
                 discoveredByServer.put(result.server.id, discovery)
@@ -557,6 +581,12 @@ object RelayDiscovery {
     }
 
     // ---- Pure helpers (tested directly in JVM unit tests) ----
+
+    internal fun parseCapabilityFlag(raw: String?, defaultValue: Boolean): Boolean {
+        val cleaned = raw?.trim()?.lowercase().orEmpty()
+        if (cleaned.isEmpty()) return defaultValue
+        return cleaned == "1" || cleaned == "true"
+    }
 
     internal fun parseTxtRecords(attributes: Map<String, ByteArray?>?): Map<String, String> {
         if (attributes.isNullOrEmpty()) return emptyMap()

@@ -327,13 +327,41 @@ bool agy_discover_daemon_dir(
             continue;
         }
 
-        yyjson_doc *doc = yyjson_read_file(path, 0, NULL, NULL);
+        uint8_t *raw_buf = NULL;
+        size_t raw_len = 0u;
+        if (!read_file_bounded(path, AGY_MAX_DAEMON_FILE_BYTES, &raw_buf, &raw_len) || !raw_buf || raw_len == 0u) {
+            free(raw_buf);
+            continue;
+        }
+        /* Parse in-situ so wiping raw_buf scrubs csrfToken bytes from heap before free. */
+        char *insitu = (char *)malloc(raw_len + YYJSON_PADDING_SIZE);
+        if (!insitu) {
+            volatile unsigned char *vp = (volatile unsigned char *)raw_buf;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(raw_buf);
+            continue;
+        }
+        memcpy(insitu, raw_buf, raw_len);
+        memset(insitu + raw_len, 0, YYJSON_PADDING_SIZE);
+        {
+            volatile unsigned char *vp = (volatile unsigned char *)raw_buf;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+        }
+        free(raw_buf);
+
+        yyjson_doc *doc = yyjson_read_opts(insitu, raw_len, YYJSON_READ_INSITU, NULL, NULL);
         if (!doc) {
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(insitu);
             continue;
         }
         yyjson_val *root = yyjson_doc_get_root(doc);
         if (!yyjson_is_obj(root)) {
             yyjson_doc_free(doc);
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(insitu);
             continue;
         }
 
@@ -345,6 +373,9 @@ bool agy_discover_daemon_dir(
 
         if (!yyjson_is_int(v_pid) || !yyjson_is_int(v_port) || !yyjson_is_str(v_csrf)) {
             yyjson_doc_free(doc);
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(insitu);
             continue;
         }
 
@@ -356,6 +387,9 @@ bool agy_discover_daemon_dir(
         if (pid64 <= 0 || pid64 > INT32_MAX || port64 <= 0 || port64 > 65535 ||
             !agy_header_token_safe(csrf_str, csrf_len)) {
             yyjson_doc_free(doc);
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(insitu);
             continue;
         }
 
@@ -365,11 +399,17 @@ bool agy_discover_daemon_dir(
         /* Verify BOTH process liveness AND loopback TCP reachability */
         if (kill(pid, 0) != 0) {
             yyjson_doc_free(doc);
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(insitu);
             continue;
         }
         int probe_fd = agy_connect_loopback(port, connect_timeout_ms, -1, NULL);
         if (probe_fd < 0) {
             yyjson_doc_free(doc);
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+            free(insitu);
             continue;
         }
         close(probe_fd);
@@ -405,6 +445,11 @@ bool agy_discover_daemon_dir(
             cand.csrf_token_len = csrf_len;
         }
         yyjson_doc_free(doc);
+        {
+            volatile unsigned char *vp = (volatile unsigned char *)insitu;
+            for (size_t zi = 0u; zi < raw_len; zi++) vp[zi] = 0u;
+        }
+        free(insitu);
 
         if (!cand.csrf_token) {
             continue;
@@ -3687,6 +3732,12 @@ void agy_acp_close(AgyAcpClient *c) {
     if (c->reader_started) {
         (void)pthread_join(c->reader_thread, NULL);
         c->reader_started = false;
+    } else {
+        /* If reader_thread failed to spawn, wake dispatch_thread so join cannot deadlock */
+        pthread_mutex_lock(&c->ev_mu);
+        c->ev_closed = true;
+        pthread_cond_broadcast(&c->ev_cv);
+        pthread_mutex_unlock(&c->ev_mu);
     }
     if (c->dispatch_started) {
         (void)pthread_join(c->dispatch_thread, NULL);

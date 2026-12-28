@@ -1,0 +1,10 @@
+# ThreadSanitizer Suppressions For Apple System Frameworks Only
+# STRICT RULE: Never suppress any symbol inside src/, include/, tests/, or third_party/.
+# Only add verified benign internal races inside Apple system dylibs if observed on Darwin.
+
+race:^libobjc\.A\.dylib$
+race:^libdispatch\.dylib$
+race:^libsystem_c\.dylib$
+race:^CoreFoundation$
+race:^VideoToolbox$
+race:^ScreenCaptureKit$

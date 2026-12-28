@@ -4,6 +4,7 @@
 /legacy-go/web/
 /legacy-go/fastcontrol
 /legacy-go/fastcontrol.exe
+/android/app/.cxx/
 relay.log
 dist/
 .remember/

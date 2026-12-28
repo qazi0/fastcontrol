@@ -63,9 +63,12 @@ class QrScannerActivity : Activity() {
     private var decodeThread: HandlerThread? = null
     private var decodeHandler: Handler? = null
 
+    private val cameraLock = Any()
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
+    private var previewSurface: Surface? = null
+    @Volatile private var activityActive: Boolean = false
     private var previewSize: Size = Size(1280, 720)
     private var sensorOrientation: Int = 90
     private var cameraId: String? = null
@@ -221,6 +224,7 @@ class QrScannerActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        activityActive = true
         startThreads()
         if (textureView.isAvailable) {
             openCamera(textureView.width, textureView.height)
@@ -230,6 +234,7 @@ class QrScannerActivity : Activity() {
     }
 
     override fun onPause() {
+        activityActive = false
         closeCamera()
         stopThreads()
         super.onPause()
@@ -244,7 +249,13 @@ class QrScannerActivity : Activity() {
             configureTransform(width, height)
         }
 
-        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+            synchronized(cameraLock) {
+                runCatching { previewSurface?.release() }
+                previewSurface = null
+            }
+            return true
+        }
 
         override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
     }
@@ -351,18 +362,33 @@ class QrScannerActivity : Activity() {
         try {
             manager.openCamera(cameraId!!, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
+                    val shouldUse = synchronized(cameraLock) {
+                        if (!activityActive || completed.get()) {
+                            false
+                        } else {
+                            cameraDevice = camera
+                            true
+                        }
+                    }
+                    if (!shouldUse) {
+                        runCatching { camera.close() }
+                        return
+                    }
                     createCaptureSession(camera)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    if (cameraDevice == camera) cameraDevice = null
+                    synchronized(cameraLock) {
+                        if (cameraDevice == camera) cameraDevice = null
+                    }
+                    runCatching { camera.close() }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    if (cameraDevice == camera) cameraDevice = null
+                    synchronized(cameraLock) {
+                        if (cameraDevice == camera) cameraDevice = null
+                    }
+                    runCatching { camera.close() }
                     finishWithError("Could Not Open Camera")
                 }
             }, cameraHandler)
@@ -393,20 +419,38 @@ class QrScannerActivity : Activity() {
     private fun createCaptureSession(camera: CameraDevice) {
         val surfaceTexture = textureView.surfaceTexture ?: return
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-        val previewSurface = Surface(surfaceTexture)
-        val readerSurface = imageReader?.surface ?: return
+        val newSurface = Surface(surfaceTexture)
+        val readerSurface = synchronized(cameraLock) {
+            runCatching { previewSurface?.release() }
+            previewSurface = newSurface
+            imageReader?.surface
+        } ?: run {
+            runCatching { newSurface.release() }
+            return
+        }
 
         try {
             camera.createCaptureSession(
-                listOf(previewSurface, readerSurface),
+                listOf(newSurface, readerSurface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null || completed.get()) return
-                        captureSession = session
-                        applyRepeatingRequest(session, camera, previewSurface, readerSurface)
+                        val valid = synchronized(cameraLock) {
+                            if (!activityActive || cameraDevice !== camera || completed.get()) {
+                                false
+                            } else {
+                                captureSession = session
+                                true
+                            }
+                        }
+                        if (!valid) {
+                            runCatching { session.close() }
+                            return
+                        }
+                        applyRepeatingRequest(session, camera, newSurface, readerSurface)
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
+                        runCatching { session.close() }
                         finishWithError("Could Not Start Camera Preview")
                     }
                 },
@@ -443,13 +487,19 @@ class QrScannerActivity : Activity() {
 
     private fun toggleTorch() {
         if (!hasFlash) return
-        val session = captureSession ?: return
-        val camera = cameraDevice ?: return
-        val surfaceTexture = textureView.surfaceTexture ?: return
-        val readerSurface = imageReader?.surface ?: return
+        val session: CameraCaptureSession
+        val camera: CameraDevice
+        val surface: Surface
+        val readerSurface: Surface
+        synchronized(cameraLock) {
+            session = captureSession ?: return
+            camera = cameraDevice ?: return
+            surface = previewSurface?.takeIf { it.isValid } ?: return
+            readerSurface = imageReader?.surface ?: return
+        }
         torchEnabled = !torchEnabled
         flashButton.text = if (torchEnabled) "Flash On" else "Flash Off"
-        applyRepeatingRequest(session, camera, Surface(surfaceTexture), readerSurface)
+        applyRepeatingRequest(session, camera, surface, readerSurface)
     }
 
     @Suppress("DEPRECATION")
@@ -515,12 +565,24 @@ class QrScannerActivity : Activity() {
     }
 
     private fun closeCamera() {
-        runCatching { captureSession?.close() }
-        captureSession = null
-        runCatching { cameraDevice?.close() }
-        cameraDevice = null
-        runCatching { imageReader?.close() }
-        imageReader = null
+        val session: CameraCaptureSession?
+        val camera: CameraDevice?
+        val reader: ImageReader?
+        val surface: Surface?
+        synchronized(cameraLock) {
+            session = captureSession
+            captureSession = null
+            camera = cameraDevice
+            cameraDevice = null
+            reader = imageReader
+            imageReader = null
+            surface = previewSurface
+            previewSurface = null
+        }
+        runCatching { session?.close() }
+        runCatching { camera?.close() }
+        runCatching { reader?.close() }
+        runCatching { surface?.release() }
     }
 
     private fun finishWithError(message: String) {

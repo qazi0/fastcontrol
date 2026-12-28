@@ -424,9 +424,9 @@ test("threadModelBadge isolates provider catalogs in All Agents view", () => {
   assert.match(codexBadge, /title="GPT-6\.3-Astra"/);
 });
 
-test("Responsive effort label CSS, sw cache v33, and zero em/en dashes guardrail", () => {
+test("Responsive effort label CSS, sw cache v36, and zero em/en dashes guardrail", () => {
   assert.match(cssSource, /\.eo-label\s*\{[^}]*font-size:\s*clamp\(20px,\s*6vw,\s*26px\);/);
-  assert.match(swSource, /const CACHE = "fastcontrol-v35";/);
+  assert.match(swSource, /const CACHE = "fastcontrol-v36";/);
   assert.doesNotMatch(appSource, /const EFFORT_D\s*=/);
 
   const selfSource = fs.readFileSync(__filename, "utf8");

@@ -26,13 +26,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
 extern bool net_is_loopback_ip(const char *ip);
-extern RelayStatus tls_refresh_sans(TlsContext *ctx, const char *const *san_ips, size_t san_count);
-extern void *tls_acquire_ssl_ctx(TlsContext *ctx);
 extern void ws_serve_connection_ex(
     Hub *hub,
     int fd,
@@ -519,6 +518,25 @@ static void handle_pairing_get(Hub *hub, const HttpRequest *req, HttpResponse *r
         yyjson_mut_obj_add_str(doc, root, "pin", pin);
     }
 
+    ScreenHost *sh = hub_screen_host(hub);
+    SpeechManager *sp = hub_speech(hub);
+    bool has_screen = screen_host_available(sh);
+    uint16_t udp_port = has_screen ? screen_host_udp_port(sh) : 0u;
+    if (udp_port > 0u) {
+        yyjson_mut_obj_add_uint(doc, root, "udpPort", udp_port);
+    }
+    yyjson_mut_val *caps = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, caps, "agents", true);
+    yyjson_mut_obj_add_bool(doc, caps, "screen", has_screen);
+    yyjson_mut_obj_add_bool(doc, caps, "voice", speech_available(sp) || host_freefall_available());
+#ifdef __APPLE__
+    yyjson_mut_obj_add_bool(doc, caps, "clipboard", true);
+#else
+    yyjson_mut_obj_add_bool(doc, caps, "clipboard", false);
+#endif
+    yyjson_mut_obj_add_bool(doc, caps, "freefall", host_freefall_available());
+    yyjson_mut_obj_add_val(doc, root, "capabilities", caps);
+
     size_t json_len = 0;
     char *json_str = yyjson_mut_to_str(doc, &json_len);
     yyjson_mut_doc_free(doc);
@@ -544,7 +562,18 @@ static bool is_api_cors_route(const char *path) {
            strcmp(path, "/file") == 0 ||
            strcmp(path, "/upload") == 0 ||
            strcmp(path, "/transcribe") == 0 ||
-           strcmp(path, "/speech/install") == 0;
+           strcmp(path, "/speech/install") == 0 ||
+           strcmp(path, "/api/control-panel") == 0 ||
+           strcmp(path, "/api/control-panel/settings") == 0 ||
+           strcmp(path, "/api/screen/bootstrap") == 0 ||
+           strcmp(path, "/api/screen/session") == 0 ||
+           strcmp(path, "/api/screen/devices/revoke") == 0 ||
+           strcmp(path, "/api/screen/windows") == 0 ||
+           strcmp(path, "/api/screen/focus") == 0 ||
+           strcmp(path, "/api/clipboard") == 0 ||
+           strcmp(path, "/api/voice/task") == 0 ||
+           strcmp(path, "/api/voice/stop") == 0 ||
+           strcmp(path, "/api/voice/dictate") == 0;
 }
 
 /* Pre-body HTTP method validation (P1 #1) so wrong methods never buffer 25 MiB. */
@@ -564,10 +593,13 @@ static bool validate_api_method(const char *path, const char *method, const char
         }
         return true;
     }
-    if (strcmp(path, "/usage") == 0) {
+    if (strcmp(path, "/usage") == 0 ||
+        strcmp(path, "/api/control-panel") == 0 ||
+        strcmp(path, "/api/screen/windows") == 0) {
         if (strcmp(method, "GET") != 0) {
             *out_allow = "GET";
             *out_msg = "Use GET";
+            *out_json_err = (strncmp(path, "/api/", 5) == 0);
             return false;
         }
         return true;
@@ -596,10 +628,35 @@ static bool validate_api_method(const char *path, const char *method, const char
         }
         return true;
     }
+    if (strcmp(path, "/api/control-panel/settings") == 0 ||
+        strcmp(path, "/api/screen/bootstrap") == 0 ||
+        strcmp(path, "/api/screen/devices/revoke") == 0 ||
+        strcmp(path, "/api/screen/focus") == 0 ||
+        strcmp(path, "/api/clipboard") == 0 ||
+        strcmp(path, "/api/voice/task") == 0 ||
+        strcmp(path, "/api/voice/stop") == 0 ||
+        strcmp(path, "/api/voice/dictate") == 0) {
+        if (strcmp(method, "POST") != 0) {
+            *out_allow = "POST";
+            *out_msg = "Use POST";
+            *out_json_err = true;
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(path, "/api/screen/session") == 0) {
+        if (strcmp(method, "DELETE") != 0) {
+            *out_allow = "DELETE";
+            *out_msg = "Use DELETE";
+            *out_json_err = true;
+            return false;
+        }
+        return true;
+    }
     if (strcmp(path, "/transcribe") == 0 || strcmp(path, "/speech/install") == 0) {
         if (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) {
             *out_allow = "GET, POST";
-            *out_msg = "Use GET or POST";
+            *out_msg = "Use GET Or POST";
             *out_json_err = true;
             return false;
         }
@@ -651,6 +708,48 @@ static void compact_io_buf(StrBuf *io_buf, size_t *io_pos) {
     *io_pos = 0;
 }
 
+static bool write_all_http_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t pos = 0u;
+    while (pos < len) {
+        ssize_t n = write(fd, p + pos, len - pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        pos += (size_t)n;
+    }
+    return true;
+}
+
+static int open_voice_upload_temp_file(Hub *hub, char out_path[768]) {
+    out_path[0] = '\0';
+    const RelayConfig *cfg = hub ? hub_config(hub) : NULL;
+    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : getenv("HOME");
+    if (!home || !home[0]) home = "/tmp";
+
+    char fc_dir[640];
+    snprintf(fc_dir, sizeof(fc_dir), "%s/.fastcontrol", home);
+    (void)mkdir(fc_dir, 0700);
+    char voice_dir[680];
+    snprintf(voice_dir, sizeof(voice_dir), "%s/.fastcontrol/voice", home);
+    (void)mkdir(voice_dir, 0700);
+
+    char uuid_str[37];
+    random_uuid(uuid_str);
+    int n = snprintf(out_path, 768, "%s/recording-http-%s.tmp", voice_dir, uuid_str);
+    if (n <= 0 || (size_t)n >= 768u) {
+        out_path[0] = '\0';
+        return -1;
+    }
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        out_path[0] = '\0';
+        return -1;
+    }
+    return fd;
+}
+
 static bool read_chunked_body(
     HttpServer *srv,
     int fd,
@@ -658,13 +757,17 @@ static bool read_chunked_body(
     StrBuf *io_buf,
     size_t *io_pos,
     StrBuf *body_out,
+    int out_fd,
+    size_t *out_written,
     size_t max_body_bytes,
     int read_timeout_ms,
     bool *too_large
 ) {
     *too_large = false;
+    if (out_written) *out_written = 0u;
     compact_io_buf(io_buf, io_pos);
     size_t total_wire = io_buf->len;
+    size_t cur_body_len = 0u;
     size_t max_wire_bytes = (max_body_bytes > MAX_UPLOAD_BYTES)
         ? (max_body_bytes + 8u * 1024u * 1024u)
         : MAX_CHUNKED_WIRE_BYTES;
@@ -806,8 +909,8 @@ static bool read_chunked_body(
         }
 
         /* Overflow-safe payload size bound check */
-        if (body_out->len > max_body_bytes ||
-            chunk_len > (unsigned long long)(max_body_bytes - body_out->len)) {
+        if (cur_body_len > max_body_bytes ||
+            chunk_len > (unsigned long long)(max_body_bytes - cur_body_len)) {
             *too_large = true;
             return false;
         }
@@ -836,9 +939,17 @@ static bool read_chunked_body(
                 return false;
             }
         }
-        if (!strbuf_append(body_out, io_buf->data + *io_pos, (size_t)chunk_len)) {
-            return false;
+        if (out_fd >= 0) {
+            if (!write_all_http_fd(out_fd, io_buf->data + *io_pos, (size_t)chunk_len)) {
+                return false;
+            }
+        } else {
+            if (!strbuf_append(body_out, io_buf->data + *io_pos, (size_t)chunk_len)) {
+                return false;
+            }
         }
+        cur_body_len += (size_t)chunk_len;
+        if (out_written) *out_written = cur_body_len;
         *io_pos += (size_t)chunk_len;
         if (io_buf->data[*io_pos] != '\r' || io_buf->data[*io_pos + 1] != '\n') {
             return false;
@@ -1192,7 +1303,7 @@ static void *conn_worker_main(void *arg) {
             resp_init(&resp);
             resp.status = 204;
             snprintf(resp.extra_headers, sizeof(resp.extra_headers),
-                     "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+                     "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
                      "Access-Control-Allow-Headers: Authorization, Content-Type, X-File-Name, Range, If-Range\r\n"
                      "Access-Control-Allow-Private-Network: true\r\n"
                      "Access-Control-Max-Age: 600\r\n");
@@ -1265,9 +1376,10 @@ static void *conn_worker_main(void *arg) {
             }
         }
 
-        /* P2 #3: 413 includes CORS headers and briefly drains before closing.
-           /transcribe accepts up to 128 MiB and returns JSON errors. */
-        bool is_transcribe = (strcmp(req.path, "/transcribe") == 0);
+        /* /transcribe and /api/voice/dictate stream up to 128 MiB directly to an O_CLOEXEC 0600
+           temp file (zero 128 MiB heap StrBuf spike). */
+        bool is_transcribe = (strcmp(req.path, "/transcribe") == 0 ||
+                              strcmp(req.path, "/api/voice/dictate") == 0);
         size_t max_body_bytes = is_transcribe ? MAX_TRANSCRIBE_BYTES : MAX_UPLOAD_BYTES;
         const char *too_large_msg = is_transcribe
             ? "Recording Must Be Smaller Than 128 MB"
@@ -1291,6 +1403,9 @@ static void *conn_worker_main(void *arg) {
         StrBuf body_buf;
         strbuf_init(&body_buf);
         size_t next_req_offset = body_offset;
+        bool stream_to_disk = is_transcribe && (strcmp(req.method, "POST") == 0) &&
+                              (is_chunked || (has_content_length && content_length > 0));
+        int body_tmp_fd = -1;
 
         if (expect_continue && (has_content_length || is_chunked)) {
             const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -1303,13 +1418,39 @@ static void *conn_worker_main(void *arg) {
         int body_read_timeout_sec = is_transcribe ? 120 : 30;
         int body_read_timeout_ms = is_transcribe ? 120000 : 30000;
 
+        if (stream_to_disk) {
+            body_tmp_fd = open_voice_upload_temp_file(srv->hub, req.body_file_path);
+            if (body_tmp_fd < 0) {
+                HttpResponse resp;
+                resp_init(&resp);
+                resp_set_json_error(&resp, 500, "Could Not Save Recording", NULL);
+                (void)send_http_response(srv, fd, ssl, &req, &resp, api_route ? cors_hdrs : NULL, false);
+                resp_cleanup(&resp);
+                strbuf_free(&body_buf);
+                break;
+            }
+        }
+
         if (is_chunked) {
             struct timeval body_tv;
             body_tv.tv_sec = body_read_timeout_sec;
             body_tv.tv_usec = 0;
             (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &body_tv, sizeof(body_tv));
             bool too_large = false;
-            if (!read_chunked_body(srv, fd, ssl, &io_buf, &next_req_offset, &body_buf, max_body_bytes, body_read_timeout_ms, &too_large)) {
+            size_t chunk_written = 0u;
+            bool ok_chunk = read_chunked_body(
+                srv, fd, ssl, &io_buf, &next_req_offset, &body_buf,
+                body_tmp_fd, &chunk_written, max_body_bytes, body_read_timeout_ms, &too_large
+            );
+            if (body_tmp_fd >= 0) {
+                if (close(body_tmp_fd) != 0) ok_chunk = false;
+                body_tmp_fd = -1;
+            }
+            if (!ok_chunk) {
+                if (req.body_file_path[0] != '\0') {
+                    unlink(req.body_file_path);
+                    req.body_file_path[0] = '\0';
+                }
                 if (too_large) {
                     HttpResponse resp;
                     resp_init(&resp);
@@ -1325,45 +1466,65 @@ static void *conn_worker_main(void *arg) {
                 strbuf_free(&body_buf);
                 break;
             }
-            req.body = (const uint8_t *)body_buf.data;
-            req.body_len = body_buf.len;
+            req.body = stream_to_disk ? NULL : (const uint8_t *)body_buf.data;
+            req.body_len = stream_to_disk ? chunk_written : body_buf.len;
         } else if (has_content_length && content_length > 0) {
             struct timeval body_tv;
             body_tv.tv_sec = body_read_timeout_sec;
             body_tv.tv_usec = 0;
             (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &body_tv, sizeof(body_tv));
-            if (!strbuf_reserve(&body_buf, content_length)) {
+            size_t received = 0u;
+            bool write_ok = true;
+            if (!stream_to_disk && !strbuf_reserve(&body_buf, content_length)) {
                 strbuf_free(&body_buf);
                 break;
             }
             size_t avail_in_io = io_buf.len - body_offset;
             size_t take_from_io = avail_in_io < content_length ? avail_in_io : content_length;
             if (take_from_io > 0) {
-                (void)strbuf_append(&body_buf, io_buf.data + body_offset, take_from_io);
+                if (stream_to_disk) {
+                    write_ok = write_all_http_fd(body_tmp_fd, io_buf.data + body_offset, take_from_io);
+                } else {
+                    write_ok = strbuf_append(&body_buf, io_buf.data + body_offset, take_from_io);
+                }
+                received += take_from_io;
                 next_req_offset = body_offset + take_from_io;
             }
-            while (body_buf.len < content_length) {
+            while (write_ok && received < content_length) {
                 if (atomic_load_explicit(&srv->stop_flag, memory_order_acquire) != 0 ||
                     hub_stopping(srv->hub)) {
+                    write_ok = false;
                     break;
                 }
                 uint8_t tmp[16384];
-                size_t want = content_length - body_buf.len;
+                size_t want = content_length - received;
                 if (want > sizeof(tmp)) want = sizeof(tmp);
                 ssize_t n = conn_read_some_timeout(fd, ssl, tmp, want, body_read_timeout_ms);
                 if (n <= 0) {
+                    write_ok = false;
                     break;
                 }
-                if (!strbuf_append(&body_buf, tmp, (size_t)n)) {
-                    break;
+                if (stream_to_disk) {
+                    write_ok = write_all_http_fd(body_tmp_fd, tmp, (size_t)n);
+                } else {
+                    write_ok = strbuf_append(&body_buf, tmp, (size_t)n);
                 }
+                received += (size_t)n;
             }
-            if (body_buf.len < content_length) {
+            if (body_tmp_fd >= 0) {
+                if (close(body_tmp_fd) != 0) write_ok = false;
+                body_tmp_fd = -1;
+            }
+            if (!write_ok || received < content_length) {
+                if (req.body_file_path[0] != '\0') {
+                    unlink(req.body_file_path);
+                    req.body_file_path[0] = '\0';
+                }
                 strbuf_free(&body_buf);
                 break;
             }
-            req.body = (const uint8_t *)body_buf.data;
-            req.body_len = body_buf.len;
+            req.body = stream_to_disk ? NULL : (const uint8_t *)body_buf.data;
+            req.body_len = stream_to_disk ? received : body_buf.len;
         }
 
         /* Restore 10s socket timeout for next keep-alive request */
@@ -1406,6 +1567,33 @@ static void *conn_worker_main(void *arg) {
                 } else {
                     resp_set_plain(&resp, 503, "Speech Unavailable");
                 }
+            } else if (strcmp(req.path, "/api/control-panel") == 0) {
+                handle_control_panel_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/control-panel/settings") == 0) {
+                handle_control_panel_settings_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/screen/bootstrap") == 0) {
+                handle_screen_bootstrap_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/screen/session") == 0) {
+                handle_screen_session_delete(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/screen/devices/revoke") == 0) {
+                handle_screen_revoke_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/screen/windows") == 0) {
+                handle_screen_windows_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/screen/focus") == 0) {
+                handle_screen_focus_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/clipboard") == 0) {
+                handle_clipboard_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/voice/task") == 0) {
+                handle_voice_task_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/voice/stop") == 0) {
+                handle_voice_stop_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/voice/dictate") == 0) {
+                SpeechManager *sp = hub_speech(srv->hub);
+                if (sp) {
+                    speech_handle_voice_dictate(sp, &req, &resp);
+                } else {
+                    resp_set_json_error(&resp, 503, "Speech Unavailable", NULL);
+                }
             }
         } else {
             /* Embedded WebFS static asset server */
@@ -1432,6 +1620,10 @@ static void *conn_worker_main(void *arg) {
         bool wrote_ok = send_http_response(srv, fd, ssl, &req, &resp, api_route ? cors_hdrs : NULL, keep_alive);
         resp_cleanup(&resp);
         strbuf_free(&body_buf);
+        if (req.body_file_path[0] != '\0') {
+            unlink(req.body_file_path);
+            req.body_file_path[0] = '\0';
+        }
 
         if (!wrote_ok || !keep_alive) {
             break;
@@ -1622,7 +1814,9 @@ static void reconcile_listeners(HttpServer *srv) {
         }
     }
     uint64_t now_ts_ms = monotonic_ms();
-    if (wanted_changed || srv->next_ts_check_ms == 0u || now_ts_ms >= srv->next_ts_check_ms) {
+    bool allow_ts_poll = wanted_changed || (srv->next_ts_check_ms == 0u) ||
+                         (now_ts_ms >= srv->next_ts_check_ms && hub_is_active(srv->hub));
+    if (allow_ts_poll) {
         srv->last_wanted_count = wanted_count;
         for (size_t i = 0; i < wanted_count; i++) {
             memcpy(srv->last_wanted_ips[i], wanted[i], 64);
@@ -1808,10 +2002,16 @@ static void *accept_loop_main(void *arg) {
 
     struct pollfd pfds[MAX_LISTENERS + 1];
     while (atomic_load_explicit(&srv->stop_flag, memory_order_acquire) == 0) {
+        pthread_mutex_lock(&srv->conn_mu);
+        size_t active_conns = srv->active_conns;
+        pthread_mutex_unlock(&srv->conn_mu);
+
+        bool active_now = (active_conns > 0u) || hub_is_active(srv->hub);
         uint64_t now = monotonic_ms();
-        if (now >= next_reconcile_ms) {
+        if ((active_now || srv->listener_count == 0u) && now >= next_reconcile_ms) {
             reconcile_listeners(srv);
             next_reconcile_ms = monotonic_ms() + RECONCILE_INTERVAL_MS;
+            now = monotonic_ms();
         }
 
         size_t nfds = 0;
@@ -1827,7 +2027,15 @@ static void *accept_loop_main(void *arg) {
             nfds++;
         }
 
-        int pr = poll(pfds, (nfds_t)nfds, 500);
+        /* Strict 0.0% idle dormancy: block indefinitely when dormant with listeners bound. */
+        int poll_ms = -1;
+        if (active_now || srv->listener_count == 0u) {
+            uint64_t rem = (next_reconcile_ms > now) ? (next_reconcile_ms - now) : 0u;
+            poll_ms = (rem > RECONCILE_INTERVAL_MS) ? RECONCILE_INTERVAL_MS : (int)rem;
+            if (poll_ms < 250) poll_ms = 250;
+        }
+
+        int pr = poll(pfds, (nfds_t)nfds, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -2022,7 +2230,35 @@ RelayStatus http_server_start(
         }
     }
 
-    net_mdns_start(cfg ? cfg->host_name : "fastcontrol", port, tls_ctx != NULL, fp12, local_short);
+    bool loopback_only = false;
+    if (!srv->auto_bind && srv->fixed_ip_count > 0u) {
+        loopback_only = true;
+        for (size_t i = 0u; i < srv->fixed_ip_count; i++) {
+            if (!net_is_loopback_ip(srv->fixed_ips[i])) {
+                loopback_only = false;
+                break;
+            }
+        }
+    }
+
+    if (!loopback_only) {
+        ScreenHost *sh = hub_screen_host(hub);
+        SpeechManager *sp = hub_speech(hub);
+        bool has_screen = screen_host_available(sh);
+        bool has_voice = speech_available(sp) || host_freefall_available();
+        uint16_t udp_port = has_screen ? screen_host_udp_port(sh) : 0u;
+
+        net_mdns_start_ex(
+            cfg ? cfg->host_name : "fastcontrol",
+            port,
+            tls_ctx != NULL,
+            fp12,
+            local_short,
+            has_screen,
+            has_voice,
+            udp_port
+        );
+    }
 
     *out_srv = srv;
     return STATUS_OK;

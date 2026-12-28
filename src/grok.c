@@ -691,17 +691,38 @@ static void gr_broadcast_event(
 
 /* --- Strict auth guard & binary discovery --- */
 
-static bool gr_json_has_nonempty_cred(yyjson_val *val, int depth) {
+static bool gr_is_cred_key(const char *k) {
+    if (!k || k[0] == '\0') return false;
+    return strcasecmp(k, "token") == 0 ||
+           strcasecmp(k, "access_token") == 0 ||
+           strcasecmp(k, "accessToken") == 0 ||
+           strcasecmp(k, "refresh_token") == 0 ||
+           strcasecmp(k, "refreshToken") == 0 ||
+           strcasecmp(k, "auth_token") == 0 ||
+           strcasecmp(k, "authToken") == 0 ||
+           strcasecmp(k, "api_key") == 0 ||
+           strcasecmp(k, "apiKey") == 0 ||
+           strcasecmp(k, "xai_api_key") == 0 ||
+           strcasecmp(k, "session_token") == 0 ||
+           strcasecmp(k, "sessionToken") == 0 ||
+           strcasecmp(k, "cookie") == 0 ||
+           strcasecmp(k, "cookies") == 0 ||
+           strcasecmp(k, "secret") == 0 ||
+           strcasecmp(k, "key") == 0;
+}
+
+static bool gr_json_has_nonempty_cred(yyjson_val *val, bool in_cred_key, int depth) {
     if (!val || depth > 6) return false;
     if (yyjson_is_str(val)) {
-        return gr_str_has_non_ws(yyjson_get_str(val));
+        return in_cred_key && gr_str_has_non_ws(yyjson_get_str(val));
     }
     if (yyjson_is_obj(val)) {
         size_t idx = 0u, max_i = 0u;
         yyjson_val *k = NULL, *v = NULL;
         yyjson_obj_foreach(val, idx, max_i, k, v) {
-            (void)k;
-            if (gr_json_has_nonempty_cred(v, depth + 1)) return true;
+            const char *ks = yyjson_is_str(k) ? yyjson_get_str(k) : NULL;
+            bool match = in_cred_key || gr_is_cred_key(ks);
+            if (gr_json_has_nonempty_cred(v, match, depth + 1)) return true;
         }
         return false;
     }
@@ -709,7 +730,7 @@ static bool gr_json_has_nonempty_cred(yyjson_val *val, int depth) {
         size_t idx = 0u, max_i = 0u;
         yyjson_val *el = NULL;
         yyjson_arr_foreach(val, idx, max_i, el) {
-            if (gr_json_has_nonempty_cred(el, depth + 1)) return true;
+            if (gr_json_has_nonempty_cred(el, in_cred_key, depth + 1)) return true;
         }
         return false;
     }
@@ -717,18 +738,19 @@ static bool gr_json_has_nonempty_cred(yyjson_val *val, int depth) {
 }
 
 /*
- * Hard auth guard: returns true ONLY when non-empty GROK_API_KEY / XAI_API_KEY
- * is set OR <grok_home>/auth.json is a valid non-empty JSON object containing at
- * least one non-whitespace credential string. Rejects {}, whitespace, null, and
- * empty token fields so `grok` is NEVER spawned while signed out.
+ * Unified hard auth guard shared by grok.c and usage.c: returns true ONLY when
+ * non-empty GROK_API_KEY / XAI_API_KEY is set OR <grok_home>/auth.json is a valid
+ * non-empty JSON object containing a non-whitespace value under a recognized
+ * credential key. Rejects {}, metadata-only objects (e.g. {"version":"1","token":null}),
+ * whitespace, null, and empty token fields so `grok` is NEVER spawned while signed out.
  */
-static bool grok_has_auth(const GrokManager *gr) {
+bool grok_auth_configured(const char *grok_home) {
     if (gr_str_has_non_ws(getenv("GROK_API_KEY")) || gr_str_has_non_ws(getenv("XAI_API_KEY"))) {
         return true;
     }
-    if (!gr || gr->grok_home[0] == '\0') return false;
+    if (!grok_home || grok_home[0] == '\0') return false;
     char auth_path[PATH_MAX];
-    int pn = snprintf(auth_path, sizeof(auth_path), "%s/auth.json", gr->grok_home);
+    int pn = snprintf(auth_path, sizeof(auth_path), "%s/auth.json", grok_home);
     if (pn <= 0 || (size_t)pn >= sizeof(auth_path)) return false;
 
     struct stat st;
@@ -746,9 +768,13 @@ static bool grok_has_auth(const GrokManager *gr) {
     if (!doc) return false;
     yyjson_val *r = yyjson_doc_get_root(doc);
     bool ok = (r && yyjson_is_obj(r) && yyjson_obj_size(r) > 0u &&
-               gr_json_has_nonempty_cred(r, 0));
+               gr_json_has_nonempty_cred(r, false, 0));
     yyjson_doc_free(doc);
     return ok;
+}
+
+static bool grok_has_auth(const GrokManager *gr) {
+    return grok_auth_configured(gr ? gr->grok_home : NULL);
 }
 
 static bool gr_is_regular_exec(const char *path) {
@@ -6148,11 +6174,15 @@ static bool gr_run_start_prompt(
     GrPromptTask *task = (GrPromptTask *)calloc(1u, sizeof(*task));
     if (!task) {
         free(params_json);
-        if (!steering) {
-            pthread_mutex_lock(&run->mu);
+        bool became_idle = false;
+        pthread_mutex_lock(&run->mu);
+        if (run->active_prompts > 0) run->active_prompts--;
+        if (run->active_prompts == 0) {
             run->running = false;
-            if (run->active_prompts > 0) run->active_prompts--;
-            pthread_mutex_unlock(&run->mu);
+            became_idle = true;
+        }
+        pthread_mutex_unlock(&run->mu);
+        if (became_idle) {
             gr_run_set_running_transition(run, false);
         }
         if (err_buf) (void)snprintf(err_buf, err_cap, "Out Of Memory");
@@ -6175,11 +6205,15 @@ static bool gr_run_start_prompt(
         gr->active_workers--;
         pthread_cond_broadcast(&gr->stop_cv);
         pthread_mutex_unlock(&gr->mu);
-        if (!steering) {
-            pthread_mutex_lock(&run->mu);
+        bool became_idle = false;
+        pthread_mutex_lock(&run->mu);
+        if (run->active_prompts > 0) run->active_prompts--;
+        if (run->active_prompts == 0) {
             run->running = false;
-            if (run->active_prompts > 0) run->active_prompts--;
-            pthread_mutex_unlock(&run->mu);
+            became_idle = true;
+        }
+        pthread_mutex_unlock(&run->mu);
+        if (became_idle) {
             gr_run_set_running_transition(run, false);
         }
         gr_run_unref(run);
@@ -6275,7 +6309,7 @@ static GrokRun *gr_ensure_run(GrokManager *gr, const char *id, char *err_buf, si
     if (snap.model[0]) (void)snprintf(run->model, sizeof(run->model), "%s", snap.model);
     if (snap.effort[0]) (void)snprintf(run->effort, sizeof(run->effort), "%s", snap.effort);
 
-    /* Register run before session/resume or session/load so status notifications route cleanly. */
+    /* Register run atomically (deduplicating concurrent gr_ensure_run for same id). */
     pthread_mutex_lock(&gr->mu);
     if (gr->stopping) {
         pthread_mutex_unlock(&gr->mu);
@@ -6283,6 +6317,19 @@ static GrokRun *gr_ensure_run(GrokManager *gr, const char *id, char *err_buf, si
         gr_daemon_unref(d);
         if (err_buf) (void)snprintf(err_buf, err_cap, "Relay Is Shutting Down");
         return NULL;
+    }
+    GrokRun *dup = gr_find_run_locked(gr, id);
+    if (dup) {
+        pthread_mutex_lock(&dup->mu);
+        bool dup_alive = dup->alive;
+        pthread_mutex_unlock(&dup->mu);
+        if (dup_alive) {
+            gr_run_ref(dup);
+            pthread_mutex_unlock(&gr->mu);
+            gr_run_unref(run);
+            gr_daemon_unref(d);
+            return dup;
+        }
     }
     if (gr->run_count == gr->run_cap) {
         size_t ncap = gr->run_cap > 0u ? gr->run_cap * 2u : 8u;
@@ -7000,34 +7047,45 @@ static void *gr_async_op_thread(void *arg) {
                                         err_buf[0] ? err_buf : "Grok Did Not Return A Session ID");
                         } else {
                             GrokRun *run = gr_run_create(gr, d, sid, cwd, pm);
-                            if (nresp) {
-                                gr_apply_session_state_to_run(
-                                    run, yyjson_obj_get(yyjson_doc_get_root(nresp), "result"));
-                                yyjson_doc_free(nresp);
-                            }
-                            pthread_mutex_lock(&d->mu);
-                            if (d->pending_new > 0) d->pending_new--;
-                            d->attached_runs++;
-                            d->idle_since_ms = 0u;
-                            pthread_mutex_unlock(&d->mu);
-
-                            if (!gr_apply_session_prefs(run, model, effort, pm, true, true,
-                                                        err_buf, sizeof(err_buf))) {
-                                gr_run_detach_and_close(run, 2000u);
-                                gr_run_unref(run);
+                            if (!run) {
+                                pthread_mutex_lock(&d->mu);
+                                if (d->pending_new > 0) d->pending_new--;
+                                if (d->attached_runs == 0u && d->pending_new == 0) {
+                                    d->idle_since_ms = monotonic_ms();
+                                }
+                                pthread_mutex_unlock(&d->mu);
+                                if (nresp) yyjson_doc_free(nresp);
                                 gr_daemon_unref(d);
-                                gr_send_ack(gr, client, "new", task->id, task->nonce, false, err_buf);
+                                gr_send_ack(gr, client, "new", task->id, task->nonce, false, "Out Of Memory");
                             } else {
-                                pthread_mutex_lock(&gr->mu);
-                                if (gr->run_count == gr->run_cap) {
-                                    size_t ncap = gr->run_cap > 0u ? gr->run_cap * 2u : 8u;
-                                    GrokRun **nr = (GrokRun **)realloc(gr->runs, ncap * sizeof(*nr));
-                                    if (nr) { gr->runs = nr; gr->run_cap = ncap; }
+                                if (nresp) {
+                                    gr_apply_session_state_to_run(
+                                        run, yyjson_obj_get(yyjson_doc_get_root(nresp), "result"));
+                                    yyjson_doc_free(nresp);
                                 }
-                                if (gr->run_count < gr->run_cap) {
-                                    gr_run_ref(run);
-                                    gr->runs[gr->run_count++] = run;
-                                }
+                                pthread_mutex_lock(&d->mu);
+                                if (d->pending_new > 0) d->pending_new--;
+                                d->attached_runs++;
+                                d->idle_since_ms = 0u;
+                                pthread_mutex_unlock(&d->mu);
+
+                                if (!gr_apply_session_prefs(run, model, effort, pm, true, true,
+                                                            err_buf, sizeof(err_buf))) {
+                                    gr_run_detach_and_close(run, 2000u);
+                                    gr_run_unref(run);
+                                    gr_daemon_unref(d);
+                                    gr_send_ack(gr, client, "new", task->id, task->nonce, false, err_buf);
+                                } else {
+                                    pthread_mutex_lock(&gr->mu);
+                                    if (gr->run_count == gr->run_cap) {
+                                        size_t ncap = gr->run_cap > 0u ? gr->run_cap * 2u : 8u;
+                                        GrokRun **nr = (GrokRun **)realloc(gr->runs, ncap * sizeof(*nr));
+                                        if (nr) { gr->runs = nr; gr->run_cap = ncap; }
+                                    }
+                                    if (gr->run_count < gr->run_cap) {
+                                        gr_run_ref(run);
+                                        gr->runs[gr->run_count++] = run;
+                                    }
                                 GrokPref *pp = gr_upsert_pref_locked(gr, sid);
                                 if (pp) {
                                     if (model[0]) (void)snprintf(pp->model, sizeof(pp->model), "%s", model);
@@ -7048,6 +7106,7 @@ static void *gr_async_op_thread(void *arg) {
                                 gr_send_ack_extra(gr, client, "new", task->id, task->nonce,
                                                   pok, pok ? NULL : err_buf, "thread", sid, false, false);
                                 if (pok) gr_broadcast_threads(gr);
+                                }
                             }
                         }
                     }
@@ -7375,9 +7434,9 @@ static void *gr_monitor_thread(void *arg) {
         if (stopping) break;
 
         if (gr->hub && !hub_is_active(gr->hub)) {
-            /* Dormancy: immediately reap idle ACP daemons and stay asleep with zero polling. */
+            /* Dormancy: immediately reap idle ACP daemons and block until ActivityGate wakes (0.0% CPU). */
             gr_reap_idle_daemons(gr, true);
-            (void)hub_wait_active(gr->hub, 1000);
+            (void)hub_wait_active(gr->hub, -1);
             continue;
         }
 
@@ -7620,6 +7679,10 @@ void grok_stop(GrokManager *gr) {
     pthread_cond_broadcast(&gr->stop_cv);
     pthread_mutex_unlock(&gr->mu);
 
+    if (gr->hub) {
+        hub_wake_waiters(gr->hub);
+    }
+
     if (join_mon) {
         (void)pthread_join(mtid, NULL);
     }
@@ -7688,9 +7751,41 @@ bool grok_available(const GrokManager *gr) {
     return (stat(sess_dir, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
+bool grok_signed_in(const GrokManager *gr) {
+    return grok_has_auth(gr);
+}
+
 size_t grok_running_count(const GrokManager *gr) {
     if (!gr) return 0u;
     return atomic_load_explicit(&gr->active_runs, memory_order_relaxed);
+}
+
+void grok_append_active_sessions(GrokManager *gr, yyjson_mut_doc *doc, yyjson_mut_val *arr) {
+    if (!gr || !doc || !arr) return;
+    pthread_mutex_lock(&gr->mu);
+    for (size_t i = 0u; i < gr->run_count; i++) {
+        GrokRun *r = gr->runs[i];
+        if (!r) continue;
+        pthread_mutex_lock(&r->mu);
+        bool running = r->alive && (r->running || r->active_prompts > 0);
+        bool needs_you = r->alive && r->request_count > 0u;
+        if (running || needs_you) {
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "provider", "grok");
+            yyjson_mut_obj_add_strcpy(doc, o, "id", r->id);
+            yyjson_mut_obj_add_strcpy(doc, o, "title", r->title[0] ? r->title : "Grok");
+            yyjson_mut_obj_add_bool(doc, o, "running", running);
+            yyjson_mut_obj_add_bool(doc, o, "needsYou", needs_you);
+            yyjson_mut_obj_add_bool(doc, o, "hasSwarm", false);
+            yyjson_mut_obj_add_bool(doc, o, "swarmActive", false);
+            yyjson_mut_obj_add_int(doc, o, "swarmWorking", 0);
+            yyjson_mut_obj_add_int(doc, o, "swarmTotal", 0);
+            yyjson_mut_obj_add_sint(doc, o, "updatedAt", r->recency_ms);
+            yyjson_mut_arr_add_val(arr, o);
+        }
+        pthread_mutex_unlock(&r->mu);
+    }
+    pthread_mutex_unlock(&gr->mu);
 }
 
 void grok_send_threads(GrokManager *gr, Client *client) {
@@ -7959,6 +8054,8 @@ bool grok_handle_ws(GrokManager *gr, Client *client, const char *op, yyjson_val 
                             }
                             sqlite3_finalize(stmt);
                         }
+                    }
+                    if (db) {
                         sqlite3_close(db);
                     }
                 }

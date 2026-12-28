@@ -1323,15 +1323,26 @@ void ws_serve_connection_ex(
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
 
-        int poll_ms = 250;
+        int poll_ms = WS_HEARTBEAT_MS;
+        uint64_t cur_ms = monotonic_ms();
         if (closing) {
-            uint64_t cur_ms = monotonic_ms();
             if (cur_ms >= close_deadline_ms) {
                 break;
             }
             uint64_t rem_ms = close_deadline_ms - cur_ms;
             if (rem_ms < (uint64_t)poll_ms) {
                 poll_ms = (int)rem_ms;
+            }
+        } else {
+            /* Sleep cleanly until exact next heartbeat ping or pong deadline (0 wasted 4Hz wakes). */
+            uint64_t target_ms = awaiting_pong
+                ? (ping_sent_ms + WS_PONG_TIMEOUT_MS)
+                : (last_ping_ms + WS_HEARTBEAT_MS);
+            if (target_ms <= cur_ms) {
+                poll_ms = 0;
+            } else {
+                uint64_t rem_ms = target_ms - cur_ms;
+                poll_ms = (rem_ms > 60000u) ? 60000 : (int)rem_ms;
             }
         }
 

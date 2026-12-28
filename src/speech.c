@@ -23,11 +23,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 extern char **environ;
 
@@ -35,23 +40,45 @@ extern char **environ;
 #define BUNDLED_MODEL_BYTES 59707625LL
 #define BUNDLED_MODEL_SHA256 "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
 #define BUNDLED_MODEL_URL "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin"
-#define PARAKEET_BIN "/Applications/LightDesk.app/Contents/MacOS/parakeet-ane"
 
 struct SpeechManager {
     pthread_mutex_t mu;
+    pthread_cond_t workers_cv;
     char home_dir[512];
+    char parakeet_sock[512];
+
+    /* Independent runtime discovery for both local engines */
+    char parakeet_bin[512];
+    char parakeet_model_path[512];
+    char whisper_bin[512];
+    char whisper_model_path[512];
+    char whisper_model[128];
+
+    /* Active selected fields (for legacy status + active dispatch) */
+    char configured_provider[24]; /* "parakeet" | "whisper" | "android" */
     char bin[512];
     char model[128];
     char engine[32];
     char model_path[512];
     bool prefer_ane;
+
+    pid_t parakeet_daemon_pid;
     bool busy;
     bool installing;
     int64_t progress;
     char install_error[256];
     bool has_install_thread;
     pthread_t install_thread;
+    int active_workers;
     atomic_int stopping;
+
+    /* Single persistent 128 MiB streaming PCM receiver (zero per-chunk SSD open/close churn) */
+    pthread_mutex_t stream_mu;
+    bool stream_active;
+    int stream_fd;
+    uint8_t stream_next_seq;
+    size_t stream_bytes;
+    char stream_path[768];
 };
 
 static uint16_t read_le16(const uint8_t *p) {
@@ -320,37 +347,134 @@ static bool discover_whisper_runtime_and_model(
     return false;
 }
 
-static void discover_locked(SpeechManager *sp) {
+static bool find_parakeet_bin(const char *home_dir, char out_bin[512]) {
+    out_bin[0] = '\0';
+#ifdef __APPLE__
+    char exe_raw[1024];
+    uint32_t exe_sz = (uint32_t)sizeof(exe_raw);
+    if (_NSGetExecutablePath(exe_raw, &exe_sz) == 0) {
+        char exe_res[1024];
+        const char *base = realpath(exe_raw, exe_res) ? exe_res : exe_raw;
+        const char *slash = strrchr(base, '/');
+        if (slash && slash > base) {
+            size_t dlen = (size_t)(slash - base);
+            if (dlen + 14u < 512u) {
+                char sib[512];
+                int n = snprintf(sib, sizeof(sib), "%.*s/parakeet-ane", (int)dlen, base);
+                if (n > 0 && (size_t)n < sizeof(sib) && is_exec_file(sib)) {
+                    snprintf(out_bin, 512, "%s", sib);
+                    return true;
+                }
+            }
+        }
+    }
+#endif
+    if (home_dir && home_dir[0] != '\0') {
+        char bundled[512];
+        int bn = snprintf(bundled, sizeof(bundled), "%s/.fastcontrol/speech/parakeet-ane", home_dir);
+        if (bn > 0 && (size_t)bn < sizeof(bundled) && is_exec_file(bundled)) {
+            snprintf(out_bin, 512, "%s", bundled);
+            return true;
+        }
+    }
+    static const char *const kAppPaths[] = {
+        "/Applications/FastControl.app/Contents/MacOS/parakeet-ane",
+        "/Applications/LightDesk.app/Contents/MacOS/parakeet-ane"
+    };
+    for (size_t i = 0u; i < sizeof(kAppPaths) / sizeof(kAppPaths[0]); i++) {
+        if (is_exec_file(kAppPaths[i])) {
+            snprintf(out_bin, 512, "%s", kAppPaths[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool find_parakeet_model(const char *home_dir, char out_dir[512]) {
+    out_dir[0] = '\0';
+    if (!home_dir || home_dir[0] == '\0') {
+        return false;
+    }
+    static const char *const rel_dirs[] = {
+        ".fastcontrol/models/parakeet-ultra",
+        "Library/Application Support/LightDesk/models/parakeet-ultra",
+        "Library/Application Support/MachDesk/models/parakeet-ultra",
+        "Library/Application Support/FluidAudio/Models/parakeet-ultra",
+        "Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"
+    };
+    for (size_t i = 0u; i < sizeof(rel_dirs) / sizeof(rel_dirs[0]); i++) {
+        char dir[512];
+        int dn = snprintf(dir, sizeof(dir), "%s/%s", home_dir, rel_dirs[i]);
+        if (dn > 0 && (size_t)dn < sizeof(dir) && has_parakeet_model_dir(dir)) {
+            snprintf(out_dir, 512, "%s", dir);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void apply_active_engine_locked(SpeechManager *sp) {
     sp->bin[0] = '\0';
     sp->model[0] = '\0';
     sp->engine[0] = '\0';
     sp->model_path[0] = '\0';
 
-    /* Priority 1: Parakeet ANE (~46 ms Apple Neural Engine) */
-    if (sp->prefer_ane && is_exec_file(PARAKEET_BIN)) {
-        const char *rel_dirs[] = {
-            "Library/Application Support/LightDesk/models/parakeet-ultra",
-            "Library/Application Support/MachDesk/models/parakeet-ultra",
-            "Library/Application Support/FluidAudio/Models/parakeet-ultra",
-            "Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"
-        };
-        for (size_t i = 0; i < sizeof(rel_dirs) / sizeof(rel_dirs[0]); i++) {
-            char dir[512];
-            int dn = snprintf(dir, sizeof(dir), "%s/%s", sp->home_dir, rel_dirs[i]);
-            if (dn > 0 && (size_t)dn < sizeof(dir) && has_parakeet_model_dir(dir)) {
-                snprintf(sp->bin, sizeof(sp->bin), "%s", PARAKEET_BIN);
-                snprintf(sp->engine, sizeof(sp->engine), "parakeet-ane");
-                snprintf(sp->model, sizeof(sp->model), "parakeet-ane:v3");
-                snprintf(sp->model_path, sizeof(sp->model_path), "%s", dir);
-                return;
-            }
+    bool pk_ok = (sp->parakeet_bin[0] != '\0' && sp->parakeet_model_path[0] != '\0');
+    bool wh_ok = (sp->whisper_bin[0] != '\0' && sp->whisper_model_path[0] != '\0');
+    bool want_whisper = (strcmp(sp->configured_provider, "whisper") == 0) || !sp->prefer_ane;
+
+    if (!want_whisper && pk_ok) {
+        snprintf(sp->bin, sizeof(sp->bin), "%s", sp->parakeet_bin);
+        snprintf(sp->engine, sizeof(sp->engine), "parakeet-ane");
+        snprintf(sp->model, sizeof(sp->model), "parakeet-ane:v3");
+        snprintf(sp->model_path, sizeof(sp->model_path), "%s", sp->parakeet_model_path);
+        return;
+    }
+    if (wh_ok) {
+        snprintf(sp->bin, sizeof(sp->bin), "%s", sp->whisper_bin);
+        snprintf(sp->engine, sizeof(sp->engine), "whispercpp");
+        snprintf(sp->model, sizeof(sp->model), "%s", sp->whisper_model);
+        snprintf(sp->model_path, sizeof(sp->model_path), "%s", sp->whisper_model_path);
+        return;
+    }
+    if (pk_ok) {
+        snprintf(sp->bin, sizeof(sp->bin), "%s", sp->parakeet_bin);
+        snprintf(sp->engine, sizeof(sp->engine), "parakeet-ane");
+        snprintf(sp->model, sizeof(sp->model), "parakeet-ane:v3");
+        snprintf(sp->model_path, sizeof(sp->model_path), "%s", sp->parakeet_model_path);
+    }
+}
+
+static void discover_locked(SpeechManager *sp) {
+    sp->parakeet_bin[0] = '\0';
+    sp->parakeet_model_path[0] = '\0';
+    sp->whisper_bin[0] = '\0';
+    sp->whisper_model_path[0] = '\0';
+    sp->whisper_model[0] = '\0';
+
+    if (find_parakeet_bin(sp->home_dir, sp->parakeet_bin)) {
+        if (!find_parakeet_model(sp->home_dir, sp->parakeet_model_path)) {
+            sp->parakeet_bin[0] = '\0';
         }
     }
+    (void)discover_whisper_runtime_and_model(
+        sp->home_dir, sp->whisper_bin, sp->whisper_model_path, sp->whisper_model
+    );
+    apply_active_engine_locked(sp);
+}
 
-    /* Priority 2 & 3: Bundled or Homebrew whisper-cli + GGML model */
-    if (discover_whisper_runtime_and_model(sp->home_dir, sp->bin, sp->model_path, sp->model)) {
-        snprintf(sp->engine, sizeof(sp->engine), "whispercpp");
-    }
+static bool parakeet_ready_locked(const SpeechManager *sp) {
+    return sp->parakeet_bin[0] != '\0' &&
+           sp->parakeet_model_path[0] != '\0' &&
+           is_exec_file(sp->parakeet_bin) &&
+           has_parakeet_model_dir(sp->parakeet_model_path);
+}
+
+static bool whisper_ready_locked(const SpeechManager *sp) {
+    return sp->whisper_bin[0] != '\0' &&
+           sp->whisper_model_path[0] != '\0' &&
+           is_exec_file(sp->whisper_bin) &&
+           is_reg_file(sp->whisper_model_path);
 }
 
 static bool available_locked(const SpeechManager *sp) {
@@ -373,26 +497,256 @@ static bool compressed_voice_available(void) {
     return is_exec_file("/usr/bin/afconvert");
 }
 
-static char *build_capability_json_locked(const SpeechManager *sp, size_t *out_len) {
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    if (!doc) {
-        return NULL;
-    }
-    yyjson_mut_val *root = yyjson_mut_obj(doc);
-    yyjson_mut_doc_set_root(doc, root);
+typedef enum ParakeetSockStatus {
+    PK_SOCK_OK = 0,
+    PK_SOCK_CONNECT_FAIL = 1,
+    PK_SOCK_DAEMON_ERR = 2,
+    PK_SOCK_ABORTED = 3
+} ParakeetSockStatus;
 
+static ParakeetSockStatus parakeet_query_socket(
+    const char *sock_path,
+    const char *request,
+    uint64_t read_timeout_ms,
+    const atomic_int *stop_flag,
+    StrBuf *out_reply
+) {
+    if (!sock_path || sock_path[0] == '\0' || !request) {
+        return PK_SOCK_CONNECT_FAIL;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    if (strlen(sock_path) >= sizeof(addr.sun_path)) {
+        return PK_SOCK_CONNECT_FAIL;
+    }
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return PK_SOCK_CONNECT_FAIL;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    struct timeval snd_tv = {5, 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
+    if (connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) != 0) {
+        close(fd);
+        return PK_SOCK_CONNECT_FAIL;
+    }
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+
+    size_t req_len = strlen(request);
+    char *line = (char *)malloc(req_len + 2u);
+    if (!line) {
+        close(fd);
+        return PK_SOCK_CONNECT_FAIL;
+    }
+    memcpy(line, request, req_len);
+    line[req_len] = '\n';
+    line[req_len + 1u] = '\0';
+
+    size_t sent = 0u;
+    size_t total_send = req_len + 1u;
+    uint64_t send_deadline = monotonic_ms() + 5000u;
+    while (sent < total_send) {
+        if (stop_flag && atomic_load_explicit(stop_flag, memory_order_acquire) != 0) {
+            free(line);
+            close(fd);
+            return PK_SOCK_ABORTED;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 200);
+        if (pr < 0 && errno == EINTR) {
+            continue;
+        }
+        if (pr <= 0) {
+            if (monotonic_ms() >= send_deadline) {
+                free(line);
+                close(fd);
+                return PK_SOCK_CONNECT_FAIL;
+            }
+            continue;
+        }
+        ssize_t n = send(fd, line + sent, total_send - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            free(line);
+            close(fd);
+            return PK_SOCK_CONNECT_FAIL;
+        }
+        if (n == 0) {
+            free(line);
+            close(fd);
+            return PK_SOCK_CONNECT_FAIL;
+        }
+        sent += (size_t)n;
+    }
+    free(line);
+
+    StrBuf raw;
+    strbuf_init(&raw);
+    bool has_deadline = (read_timeout_ms > 0u);
+    uint64_t deadline = has_deadline ? (monotonic_ms() + read_timeout_ms) : 0u;
+    bool saw_nl = false;
+
+    for (;;) {
+        if (stop_flag && atomic_load_explicit(stop_flag, memory_order_acquire) != 0) {
+            strbuf_free(&raw);
+            close(fd);
+            return PK_SOCK_ABORTED;
+        }
+        int wait_ms = 250;
+        if (has_deadline) {
+            uint64_t now = monotonic_ms();
+            if (now >= deadline) {
+                strbuf_free(&raw);
+                close(fd);
+                return PK_SOCK_CONNECT_FAIL;
+            }
+            uint64_t rem = deadline - now;
+            if (rem < (uint64_t)wait_ms) {
+                wait_ms = (int)rem;
+            }
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            continue;
+        }
+        char buf[8192];
+        for (;;) {
+            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            if (n > 0) {
+                const char *nl = (const char *)memchr(buf, '\n', (size_t)n);
+                size_t take = nl ? (size_t)(nl - buf) : (size_t)n;
+                if (raw.len + take <= 2u * 1024u * 1024u) {
+                    (void)strbuf_append(&raw, buf, take);
+                }
+                if (nl) {
+                    saw_nl = true;
+                    break;
+                }
+            } else if (n == 0) {
+                break;
+            } else {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                strbuf_free(&raw);
+                close(fd);
+                return PK_SOCK_CONNECT_FAIL;
+            }
+        }
+        if (saw_nl || (pfd.revents & POLLHUP) != 0) {
+            break;
+        }
+    }
+    close(fd);
+
+    if (!saw_nl || !raw.data) {
+        strbuf_free(&raw);
+        return PK_SOCK_CONNECT_FAIL;
+    }
+    if (strncmp(raw.data, "OK:", 3u) == 0) {
+        if (out_reply) {
+            (void)strbuf_append(out_reply, raw.data + 3, raw.len - 3u);
+        }
+        strbuf_free(&raw);
+        return PK_SOCK_OK;
+    }
+    if (strncmp(raw.data, "ERR:", 4u) == 0) {
+        if (out_reply) {
+            (void)strbuf_append(out_reply, raw.data + 4, raw.len - 4u);
+        }
+        strbuf_free(&raw);
+        return PK_SOCK_DAEMON_ERR;
+    }
+    strbuf_free(&raw);
+    return PK_SOCK_DAEMON_ERR;
+}
+
+static bool parakeet_daemon_is_warm(const char *sock_path) {
+    StrBuf reply;
+    strbuf_init(&reply);
+    ParakeetSockStatus st = parakeet_query_socket(sock_path, "__PING__", 150u, NULL, &reply);
+    bool warm = (st == PK_SOCK_OK && reply.data && strcmp(reply.data, "PONG") == 0);
+    strbuf_free(&reply);
+    return warm;
+}
+
+static void speech_reap_parakeet_child_locked(SpeechManager *sp) {
+    if (sp->parakeet_daemon_pid > 0) {
+        int wst = 0;
+        pid_t r = waitpid(sp->parakeet_daemon_pid, &wst, WNOHANG);
+        if (r == sp->parakeet_daemon_pid || (r < 0 && errno == ECHILD)) {
+            sp->parakeet_daemon_pid = -1;
+        }
+    }
+}
+
+static void populate_capability_fields(
+    const SpeechManager *sp,
+    bool daemon_warm,
+    yyjson_mut_doc *doc,
+    yyjson_mut_val *root
+) {
     bool avail = available_locked(sp);
+    bool pk_ready = parakeet_ready_locked(sp);
+    bool wh_ready = whisper_ready_locked(sp);
     char wbin[512];
     find_whisper_runtime(sp->home_dir, wbin);
     bool installable = avail || (wbin[0] != '\0');
 
     yyjson_mut_obj_add_bool(doc, root, "available", avail);
-    yyjson_mut_obj_add_str(doc, root, "model", sp->model);
-    yyjson_mut_obj_add_str(doc, root, "engine", sp->engine);
+    yyjson_mut_obj_add_strcpy(doc, root, "provider",
+                              sp->configured_provider[0] ? sp->configured_provider : "parakeet");
+    yyjson_mut_obj_add_strcpy(doc, root, "model", sp->model);
+    yyjson_mut_obj_add_strcpy(doc, root, "engine", sp->engine);
+    yyjson_mut_obj_add_bool(doc, root, "daemonWarm", daemon_warm);
     yyjson_mut_obj_add_bool(doc, root, "installable", installable);
     yyjson_mut_obj_add_bool(doc, root, "installing", sp->installing);
     yyjson_mut_obj_add_int(doc, root, "progress", sp->progress);
-    yyjson_mut_obj_add_str(doc, root, "error", sp->install_error);
+    yyjson_mut_obj_add_strcpy(doc, root, "error", sp->install_error);
+
+    yyjson_mut_val *engines = yyjson_mut_arr(doc);
+    yyjson_mut_val *e_pk = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, e_pk, "id", "parakeet");
+    yyjson_mut_obj_add_str(doc, e_pk, "label", "Parakeet ANE");
+    yyjson_mut_obj_add_bool(doc, e_pk, "ready", pk_ready);
+    yyjson_mut_arr_add_val(engines, e_pk);
+
+    yyjson_mut_val *e_wh = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, e_wh, "id", "whisper");
+    yyjson_mut_obj_add_str(doc, e_wh, "label", "Whisper");
+    yyjson_mut_obj_add_bool(doc, e_wh, "ready", wh_ready);
+    yyjson_mut_arr_add_val(engines, e_wh);
+
+    yyjson_mut_val *e_an = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_str(doc, e_an, "id", "android");
+    yyjson_mut_obj_add_str(doc, e_an, "label", "Android");
+    yyjson_mut_obj_add_bool(doc, e_an, "ready", true);
+    yyjson_mut_arr_add_val(engines, e_an);
+    yyjson_mut_obj_add_val(doc, root, "engines", engines);
 
     yyjson_mut_val *formats = yyjson_mut_arr(doc);
     yyjson_mut_arr_add_str(doc, formats, "wav");
@@ -400,7 +754,16 @@ static char *build_capability_json_locked(const SpeechManager *sp, size_t *out_l
         yyjson_mut_arr_add_str(doc, formats, "aac");
     }
     yyjson_mut_obj_add_val(doc, root, "formats", formats);
+}
 
+static char *build_capability_json_locked(const SpeechManager *sp, bool daemon_warm, size_t *out_len) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        return NULL;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    populate_capability_fields(sp, daemon_warm, doc, root);
     char *json = yyjson_mut_to_str(doc, out_len);
     yyjson_mut_doc_free(doc);
     return json;
@@ -569,6 +932,7 @@ static bool canonicalize_wav_file(const char *path, int64_t *out_bytes) {
         close(in_fd);
         return false;
     }
+    (void)fcntl(out_fd, F_SETFD, FD_CLOEXEC);
     (void)fchmod(out_fd, 0600);
 
     bool ok = (write(out_fd, canonical, 44) == 44);
@@ -842,6 +1206,7 @@ static RelayStatus install_model_worker(SpeechManager *sp, char *err_buf, size_t
             snprintf(err_buf, err_cap, "Could Not Save The Speech Model");
             return STATUS_ERR_IO;
         }
+        (void)fcntl(pfd, F_SETFD, FD_CLOEXEC);
         (void)fchmod(pfd, 0600);
         close(pfd);
 
@@ -898,6 +1263,7 @@ static RelayStatus install_model_worker(SpeechManager *sp, char *err_buf, size_t
         snprintf(err_buf, err_cap, "Could Not Prepare The Speech Model");
         return STATUS_ERR_IO;
     }
+    (void)fcntl(wfd, F_SETFD, FD_CLOEXEC);
     (void)fchmod(wfd, 0600);
     size_t wav_len = 44u + 32000u;
     uint8_t *wav = (uint8_t *)calloc(1, wav_len);
@@ -1032,23 +1398,74 @@ static void sweep_stale_voice_recordings(const char *home_dir) {
     closedir(dp);
 }
 
+static void speech_stream_reset_locked(SpeechManager *sp) {
+    if (sp->stream_fd >= 0) {
+        close(sp->stream_fd);
+        sp->stream_fd = -1;
+    }
+    if (sp->stream_path[0] != '\0') {
+        unlink(sp->stream_path);
+        sp->stream_path[0] = '\0';
+    }
+    sp->stream_active = false;
+    sp->stream_next_seq = 0u;
+    sp->stream_bytes = 0u;
+}
+
+void speech_cancel_stream(SpeechManager *sp) {
+    if (!sp) {
+        return;
+    }
+    pthread_mutex_lock(&sp->stream_mu);
+    speech_stream_reset_locked(sp);
+    pthread_mutex_unlock(&sp->stream_mu);
+}
+
+static void normalize_provider_name(const char *in, char out[24]) {
+    if (!in || in[0] == '\0') {
+        snprintf(out, 24, "parakeet");
+        return;
+    }
+    if (strcasecmp(in, "parakeet") == 0 || strcasecmp(in, "parakeet-ane") == 0) {
+        snprintf(out, 24, "parakeet");
+    } else if (strcasecmp(in, "whisper") == 0 || strcasecmp(in, "whispercpp") == 0) {
+        snprintf(out, 24, "whisper");
+    } else if (strcasecmp(in, "android") == 0) {
+        snprintf(out, 24, "android");
+    } else {
+        snprintf(out, 24, "parakeet");
+    }
+}
+
 SpeechManager *speech_create(const char *home_dir) {
     SpeechManager *sp = (SpeechManager *)calloc(1, sizeof(*sp));
     if (!sp) {
         return NULL;
     }
     pthread_mutex_init(&sp->mu, NULL);
+    pthread_cond_init(&sp->workers_cv, NULL);
+    pthread_mutex_init(&sp->stream_mu, NULL);
     atomic_init(&sp->stopping, 0);
+    sp->parakeet_daemon_pid = -1;
+    sp->stream_fd = -1;
+
     const char *h = (home_dir && home_dir[0] != '\0') ? home_dir : getenv("HOME");
     if (!h || h[0] == '\0') {
         h = "/tmp";
     }
     snprintf(sp->home_dir, sizeof(sp->home_dir), "%s", h);
+    snprintf(sp->parakeet_sock, sizeof(sp->parakeet_sock), "%s/.fastcontrol/parakeet_ane.sock", sp->home_dir);
 
     sweep_stale_voice_recordings(sp->home_dir);
 
     const char *env_engine = getenv("FASTCONTROL_SPEECH_ENGINE");
-    sp->prefer_ane = !(env_engine && strcmp(env_engine, "whispercpp") == 0);
+    if (env_engine && (strcmp(env_engine, "whispercpp") == 0 || strcmp(env_engine, "whisper") == 0)) {
+        sp->prefer_ane = false;
+        snprintf(sp->configured_provider, sizeof(sp->configured_provider), "whisper");
+    } else {
+        sp->prefer_ane = true;
+        snprintf(sp->configured_provider, sizeof(sp->configured_provider), "parakeet");
+    }
 
     pthread_mutex_lock(&sp->mu);
     discover_locked(sp);
@@ -1068,6 +1485,8 @@ void speech_destroy(SpeechManager *sp) {
         return;
     }
     speech_begin_shutdown(sp);
+    speech_cancel_stream(sp);
+
     pthread_t th;
     bool join_it = false;
     pthread_mutex_lock(&sp->mu);
@@ -1080,16 +1499,133 @@ void speech_destroy(SpeechManager *sp) {
     if (join_it) {
         pthread_join(th, NULL);
     }
+
+    pthread_mutex_lock(&sp->mu);
+    while (sp->active_workers > 0) {
+        pthread_cond_wait(&sp->workers_cv, &sp->mu);
+    }
+    pid_t pk_pid = sp->parakeet_daemon_pid;
+    sp->parakeet_daemon_pid = -1;
+    char sock_copy[512];
+    snprintf(sock_copy, sizeof(sock_copy), "%s", sp->parakeet_sock);
+    pthread_mutex_unlock(&sp->mu);
+
+    if (pk_pid > 0) {
+        StrBuf reply;
+        strbuf_init(&reply);
+        (void)parakeet_query_socket(sock_copy, "__QUIT__", 150u, NULL, &reply);
+        strbuf_free(&reply);
+        int wst = 0;
+        if (waitpid(pk_pid, &wst, WNOHANG) == 0) {
+            (void)kill(pk_pid, SIGTERM);
+            for (int i = 0; i < 10; i++) {
+                if (waitpid(pk_pid, &wst, WNOHANG) != 0) {
+                    break;
+                }
+                struct timespec ts = {0, 20000000L};
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+
+    pthread_mutex_destroy(&sp->stream_mu);
+    pthread_cond_destroy(&sp->workers_cv);
     pthread_mutex_destroy(&sp->mu);
     free(sp);
+}
+
+bool speech_available(SpeechManager *sp) {
+    if (!sp) {
+        return false;
+    }
+    pthread_mutex_lock(&sp->mu);
+    bool avail = available_locked(sp);
+    pthread_mutex_unlock(&sp->mu);
+    return avail;
+}
+
+bool speech_parakeet_ready(SpeechManager *sp) {
+    if (!sp) {
+        return false;
+    }
+    pthread_mutex_lock(&sp->mu);
+    bool ready = parakeet_ready_locked(sp);
+    pthread_mutex_unlock(&sp->mu);
+    return ready;
+}
+
+bool speech_whisper_ready(SpeechManager *sp) {
+    if (!sp) {
+        return false;
+    }
+    pthread_mutex_lock(&sp->mu);
+    bool ready = whisper_ready_locked(sp);
+    pthread_mutex_unlock(&sp->mu);
+    return ready;
+}
+
+void speech_set_provider(SpeechManager *sp, const char *provider) {
+    if (!sp) {
+        return;
+    }
+    char norm[24];
+    normalize_provider_name(provider, norm);
+    pthread_mutex_lock(&sp->mu);
+    snprintf(sp->configured_provider, sizeof(sp->configured_provider), "%s", norm);
+    sp->prefer_ane = (strcmp(norm, "whisper") != 0);
+    apply_active_engine_locked(sp);
+    pthread_mutex_unlock(&sp->mu);
+}
+
+void speech_get_provider(SpeechManager *sp, char out_provider[24]) {
+    if (!out_provider) {
+        return;
+    }
+    if (!sp) {
+        snprintf(out_provider, 24, "parakeet");
+        return;
+    }
+    pthread_mutex_lock(&sp->mu);
+    snprintf(out_provider, 24, "%s",
+             sp->configured_provider[0] ? sp->configured_provider : "parakeet");
+    pthread_mutex_unlock(&sp->mu);
+}
+
+void speech_append_status_obj(SpeechManager *sp, yyjson_mut_doc *doc, yyjson_mut_val *obj) {
+    if (!sp || !doc || !obj) {
+        return;
+    }
+    char sock_path[512];
+    bool pk_ready = false;
+    pthread_mutex_lock(&sp->mu);
+    speech_reap_parakeet_child_locked(sp);
+    pk_ready = parakeet_ready_locked(sp);
+    snprintf(sock_path, sizeof(sock_path), "%s", sp->parakeet_sock);
+    pthread_mutex_unlock(&sp->mu);
+
+    bool warm = pk_ready ? parakeet_daemon_is_warm(sock_path) : false;
+
+    pthread_mutex_lock(&sp->mu);
+    populate_capability_fields(sp, warm, doc, obj);
+    pthread_mutex_unlock(&sp->mu);
 }
 
 char *speech_status_json(SpeechManager *sp, size_t *out_len) {
     if (!sp) {
         return NULL;
     }
+    char sock_path[512];
+    bool pk_ready = false;
     pthread_mutex_lock(&sp->mu);
-    char *json = build_capability_json_locked(sp, out_len);
+    speech_reap_parakeet_child_locked(sp);
+    pk_ready = parakeet_ready_locked(sp);
+    snprintf(sock_path, sizeof(sock_path), "%s", sp->parakeet_sock);
+    pthread_mutex_unlock(&sp->mu);
+
+    bool warm = pk_ready ? parakeet_daemon_is_warm(sock_path) : false;
+
+    pthread_mutex_lock(&sp->mu);
+    char *json = build_capability_json_locked(sp, warm, out_len);
     pthread_mutex_unlock(&sp->mu);
     return json;
 }
@@ -1149,14 +1685,19 @@ void speech_handle_install(SpeechManager *sp, const HttpRequest *req, HttpRespon
         return;
     }
     if (strcmp(req->method, "POST") != 0) {
-        set_json_error(resp, 405, "Use GET or POST", "Allow: GET, POST\r\n");
+        set_json_error(resp, 405, "Use GET Or POST", "Allow: GET, POST\r\n");
         return;
     }
 
     pthread_mutex_lock(&sp->mu);
+    if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+        pthread_mutex_unlock(&sp->mu);
+        set_json_error(resp, 503, "Speech Service Stopping", NULL);
+        return;
+    }
     if (available_locked(sp)) {
         size_t len = 0;
-        char *json = build_capability_json_locked(sp, &len);
+        char *json = build_capability_json_locked(sp, false, &len);
         pthread_mutex_unlock(&sp->mu);
         resp->status = 200;
         snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
@@ -1182,20 +1723,40 @@ void speech_handle_install(SpeechManager *sp, const HttpRequest *req, HttpRespon
             pthread_mutex_unlock(&sp->mu);
             pthread_join(prev, NULL);
             pthread_mutex_lock(&sp->mu);
+            /* Re-check stopping, availability, and installing after re-locking */
+            if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+                pthread_mutex_unlock(&sp->mu);
+                set_json_error(resp, 503, "Speech Service Stopping", NULL);
+                return;
+            }
+            if (available_locked(sp)) {
+                size_t len = 0;
+                char *json = build_capability_json_locked(sp, false, &len);
+                pthread_mutex_unlock(&sp->mu);
+                resp->status = 200;
+                snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
+                resp->extra_headers[0] = '\0';
+                resp->body = (uint8_t *)json;
+                resp->body_len = json ? len : 0;
+                resp->owns_body = (json != NULL);
+                return;
+            }
         }
-        sp->installing = true;
-        sp->progress = 0;
-        sp->install_error[0] = '\0';
-        if (pthread_create(&sp->install_thread, NULL, install_thread_main, sp) == 0) {
-            sp->has_install_thread = true;
-        } else {
-            sp->installing = false;
-            snprintf(sp->install_error, sizeof(sp->install_error), "Could Not Start Speech Installation");
+        if (!sp->installing) {
+            sp->installing = true;
+            sp->progress = 0;
+            sp->install_error[0] = '\0';
+            if (pthread_create(&sp->install_thread, NULL, install_thread_main, sp) == 0) {
+                sp->has_install_thread = true;
+            } else {
+                sp->installing = false;
+                snprintf(sp->install_error, sizeof(sp->install_error), "Could Not Start Speech Installation");
+            }
         }
     }
 
     size_t len = 0;
-    char *json = build_capability_json_locked(sp, &len);
+    char *json = build_capability_json_locked(sp, false, &len);
     pthread_mutex_unlock(&sp->mu);
     resp->status = 202;
     snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
@@ -1281,11 +1842,203 @@ static int run_whisper_transcribe(
     return rc;
 }
 
-void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpResponse *resp) {
+static bool spawn_parakeet_daemon(SpeechManager *sp, const char *pk_bin, const char *pk_model, const char *sock_path) {
+    char fc_dir[640];
+    snprintf(fc_dir, sizeof(fc_dir), "%s/.fastcontrol", sp->home_dir);
+    (void)mkdir_p(fc_dir, 0700);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return false;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        return false;
+    }
+    (void)posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+    (void)posix_spawnattr_setflags(&attr, flags);
+    (void)posix_spawnattr_setpgroup(&attr, 0);
+
+    char b[512], m[512], s[512];
+    snprintf(b, sizeof(b), "%s", pk_bin);
+    snprintf(m, sizeof(m), "%s", pk_model);
+    snprintf(s, sizeof(s), "%s", sock_path);
+    char a_daemon[] = "--daemon";
+    char a_mdir[] = "--model-dir";
+    char a_sock[] = "--socket";
+    char *argv[] = {b, a_daemon, a_mdir, m, a_sock, s, NULL};
+
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, b, &actions, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+
+    if (rc == 0 && pid > 0) {
+        pthread_mutex_lock(&sp->mu);
+        speech_reap_parakeet_child_locked(sp);
+        sp->parakeet_daemon_pid = pid;
+        pthread_mutex_unlock(&sp->mu);
+        return true;
+    }
+    return false;
+}
+
+static int run_parakeet_transcribe_direct(
+    SpeechManager *sp,
+    const char *pk_bin,
+    const char *pk_model,
+    const char *sock_path,
+    const char *audio_path,
+    StrBuf *out_text
+) {
+    /* 1. Fast path: already-warm AF_UNIX daemon (0 process spawns, no read timeout). */
+    ParakeetSockStatus st = parakeet_query_socket(sock_path, audio_path, 0u, &sp->stopping, out_text);
+    if (st == PK_SOCK_OK) {
+        return 0;
+    }
+    if (st == PK_SOCK_DAEMON_ERR || st == PK_SOCK_ABORTED) {
+        return -1;
+    }
+
+    /* 2. Cold start: launch single flock-guarded parakeet-ane --daemon and wait for __PING__. */
+    if (!spawn_parakeet_daemon(sp, pk_bin, pk_model, sock_path)) {
+        return -1;
+    }
+    uint64_t deadline = monotonic_ms() + 25000u;
+    bool ready = false;
+    while (monotonic_ms() < deadline) {
+        if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+            return -1;
+        }
+        if (parakeet_daemon_is_warm(sock_path)) {
+            ready = true;
+            break;
+        }
+        struct timespec ts = {0, 100000000L}; /* 100 ms */
+        nanosleep(&ts, NULL);
+    }
+    if (!ready) {
+        return -1;
+    }
+    out_text->len = 0u;
+    if (out_text->data) {
+        out_text->data[0] = '\0';
+    }
+    st = parakeet_query_socket(sock_path, audio_path, 0u, &sp->stopping, out_text);
+    return (st == PK_SOCK_OK) ? 0 : -1;
+}
+
+static int speech_transcribe_wav_internal(
+    SpeechManager *sp,
+    const char *audio_path,
+    const char *engine_override,
+    StrBuf *text_buf,
+    char out_engine[32],
+    char out_model[128],
+    bool *out_timed_out,
+    bool *out_read_failed
+) {
+    char pk_bin[512], pk_model[512], pk_sock[512];
+    char wh_bin[512], wh_model_path[512], wh_model[128];
+    char pref[24];
+    bool pk_ready = false;
+    bool wh_ready = false;
+
+    pthread_mutex_lock(&sp->mu);
+    pk_ready = parakeet_ready_locked(sp);
+    wh_ready = whisper_ready_locked(sp);
+    snprintf(pk_bin, sizeof(pk_bin), "%s", sp->parakeet_bin);
+    snprintf(pk_model, sizeof(pk_model), "%s", sp->parakeet_model_path);
+    snprintf(pk_sock, sizeof(pk_sock), "%s", sp->parakeet_sock);
+    snprintf(wh_bin, sizeof(wh_bin), "%s", sp->whisper_bin);
+    snprintf(wh_model_path, sizeof(wh_model_path), "%s", sp->whisper_model_path);
+    snprintf(wh_model, sizeof(wh_model), "%s", sp->whisper_model);
+    snprintf(pref, sizeof(pref), "%s", sp->configured_provider[0] ? sp->configured_provider : "parakeet");
+    pthread_mutex_unlock(&sp->mu);
+
+    bool want_whisper_first = false;
+    bool allow_fallback = true;
+    if (engine_override && engine_override[0] != '\0') {
+        if (strcasecmp(engine_override, "whisper") == 0 || strcasecmp(engine_override, "whispercpp") == 0) {
+            want_whisper_first = true;
+        } else if (strcasecmp(engine_override, "parakeet") == 0 || strcasecmp(engine_override, "parakeet-ane") == 0) {
+            want_whisper_first = false;
+        }
+    } else if (strcmp(pref, "whisper") == 0) {
+        want_whisper_first = true;
+    }
+
+    char txt_path[800];
+    txt_path[0] = '\0';
+    int rc = -1;
+
+    if (!want_whisper_first && pk_ready) {
+        rc = run_parakeet_transcribe_direct(sp, pk_bin, pk_model, pk_sock, audio_path, text_buf);
+        if (rc == 0) {
+            snprintf(out_engine, 32, "parakeet-ane");
+            snprintf(out_model, 128, "parakeet-tdt-0.6b-v3-ane");
+        } else if (allow_fallback && wh_ready &&
+                   atomic_load_explicit(&sp->stopping, memory_order_acquire) == 0) {
+            text_buf->len = 0u;
+            if (text_buf->data) text_buf->data[0] = '\0';
+            rc = run_whisper_transcribe(
+                wh_bin, wh_model_path, audio_path, 0u,
+                &sp->stopping, txt_path, text_buf, out_timed_out, out_read_failed
+            );
+            if (txt_path[0] != '\0') unlink(txt_path);
+            if (rc == 0) {
+                snprintf(out_engine, 32, "whispercpp");
+                snprintf(out_model, 128, "%s", wh_model);
+            }
+        }
+    } else if (wh_ready) {
+        rc = run_whisper_transcribe(
+            wh_bin, wh_model_path, audio_path, 0u,
+            &sp->stopping, txt_path, text_buf, out_timed_out, out_read_failed
+        );
+        if (txt_path[0] != '\0') unlink(txt_path);
+        if (rc == 0) {
+            snprintf(out_engine, 32, "whispercpp");
+            snprintf(out_model, 128, "%s", wh_model);
+        } else if (allow_fallback && pk_ready &&
+                   atomic_load_explicit(&sp->stopping, memory_order_acquire) == 0) {
+            text_buf->len = 0u;
+            if (text_buf->data) text_buf->data[0] = '\0';
+            if (out_read_failed) *out_read_failed = false;
+            rc = run_parakeet_transcribe_direct(sp, pk_bin, pk_model, pk_sock, audio_path, text_buf);
+            if (rc == 0) {
+                snprintf(out_engine, 32, "parakeet-ane");
+                snprintf(out_model, 128, "parakeet-tdt-0.6b-v3-ane");
+            }
+        }
+    } else if (pk_ready) {
+        rc = run_parakeet_transcribe_direct(sp, pk_bin, pk_model, pk_sock, audio_path, text_buf);
+        if (rc == 0) {
+            snprintf(out_engine, 32, "parakeet-ane");
+            snprintf(out_model, 128, "parakeet-tdt-0.6b-v3-ane");
+        }
+    }
+    return rc;
+}
+
+static void speech_handle_http_transcribe_impl(
+    SpeechManager *sp,
+    const HttpRequest *req,
+    HttpResponse *resp,
+    bool paste_into_host
+) {
     if (!sp || !req || !resp) {
         return;
     }
-    if (strcmp(req->method, "GET") == 0) {
+    if (!paste_into_host && strcmp(req->method, "GET") == 0) {
         size_t len = 0;
         char *json = speech_status_json(sp, &len);
         resp->status = 200;
@@ -1297,26 +2050,23 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
         return;
     }
     if (strcmp(req->method, "POST") != 0) {
-        set_json_error(resp, 405, "Use GET or POST", "Allow: GET, POST\r\n");
+        set_json_error(resp, 405, paste_into_host ? "Use POST" : "Use GET Or POST",
+                       paste_into_host ? "Allow: POST\r\n" : "Allow: GET, POST\r\n");
         return;
     }
 
-    char bin[512];
-    char model[128];
-    char engine[32];
-    char model_path[512];
     char home_dir[512];
-
     pthread_mutex_lock(&sp->mu);
+    if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+        pthread_mutex_unlock(&sp->mu);
+        set_json_error(resp, 503, "Speech Service Stopping", NULL);
+        return;
+    }
     bool avail = available_locked(sp);
-    snprintf(bin, sizeof(bin), "%s", sp->bin);
-    snprintf(model, sizeof(model), "%s", sp->model);
-    snprintf(engine, sizeof(engine), "%s", sp->engine);
-    snprintf(model_path, sizeof(model_path), "%s", sp->model_path);
     snprintf(home_dir, sizeof(home_dir), "%s", sp->home_dir);
     pthread_mutex_unlock(&sp->mu);
 
-    if (!avail || bin[0] == '\0' || model[0] == '\0') {
+    if (!avail) {
         set_json_error(resp, 503, "No Local Speech Model On This Mac", NULL);
         return;
     }
@@ -1325,79 +2075,113 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
     parse_ct_base(req->content_type, base_ct);
     bool compressed = (strcmp(base_ct, "audio/mp4") == 0);
     if (strcmp(base_ct, "audio/wav") != 0 && !compressed) {
-        set_json_error(resp, 415, "Send WAV or AAC Audio", NULL);
+        set_json_error(resp, 415, "Send WAV Or AAC Audio", NULL);
         return;
     }
 
     pthread_mutex_lock(&sp->mu);
+    if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+        pthread_mutex_unlock(&sp->mu);
+        set_json_error(resp, 503, "Speech Service Stopping", NULL);
+        return;
+    }
     if (sp->busy) {
         pthread_mutex_unlock(&sp->mu);
         set_json_error(resp, 429, "This Mac Is Transcribing Another Recording", "Retry-After: 2\r\n");
         return;
     }
     sp->busy = true;
+    sp->active_workers++;
     pthread_mutex_unlock(&sp->mu);
 
     char raw_path[768];
     char wav_path[768];
-    char txt_path[800];
     raw_path[0] = '\0';
     wav_path[0] = '\0';
-    txt_path[0] = '\0';
+    bool owns_raw_path = false;
+    int64_t upload_bytes = 0;
 
     if (compressed && !compressed_voice_available()) {
         set_json_error(resp, 415, "Compressed Voice Is Unavailable On This Computer", NULL);
         goto cleanup;
     }
 
-    if (!compressed) {
-        if (!req->body || !validate_voice_header(req->body, req->body_len, (int64_t)req->body_len)) {
-            set_json_error(resp, 400, "Record Mono PCM Audio at 16 kHz", NULL);
+    if (req->body_file_path[0] != '\0') {
+        int fd = open(req->body_file_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            set_json_error(resp, 400, "Could Not Read Recording", NULL);
             goto cleanup;
         }
-    } else {
-        if (!req->body || req->body_len < 12 || memcmp(req->body + 4, "ftyp", 4) != 0) {
-            set_json_error(resp, 400, "Invalid AAC Recording", NULL);
+        struct stat st;
+        uint8_t hdr[44];
+        memset(hdr, 0, sizeof(hdr));
+        ssize_t hr = pread(fd, hdr, sizeof(hdr), 0);
+        int st_rc = fstat(fd, &st);
+        close(fd);
+        if (st_rc != 0 || !S_ISREG(st.st_mode) || hr < 12) {
+            set_json_error(resp, 400, "Invalid Recording", NULL);
             goto cleanup;
         }
-    }
-
-    char voice_dir[640];
-    snprintf(voice_dir, sizeof(voice_dir), "%s/.fastcontrol/voice", home_dir);
-    if (!mkdir_p(voice_dir, 0700)) {
-        set_json_error(resp, 500, "Could Not Save Recording", NULL);
-        goto cleanup;
-    }
-
-    char uuid_str[37];
-    random_uuid(uuid_str);
-    snprintf(raw_path, sizeof(raw_path), "%s/recording-%s%s", voice_dir, uuid_str, compressed ? ".m4a" : ".wav");
-
-    int rfd = open(raw_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (rfd < 0) {
-        raw_path[0] = '\0';
-        set_json_error(resp, 500, "Could Not Save Recording", NULL);
-        goto cleanup;
-    }
-    size_t wpos = 0;
-    while (wpos < req->body_len) {
-        ssize_t n = write(rfd, req->body + wpos, req->body_len - wpos);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
+        upload_bytes = (int64_t)st.st_size;
+        if (!compressed) {
+            if (hr < 44 || !validate_voice_header(hdr, 44u, upload_bytes)) {
+                set_json_error(resp, 400, "Record Mono PCM Audio At 16 kHz", NULL);
+                goto cleanup;
             }
-            close(rfd);
+        } else {
+            if (memcmp(hdr + 4, "ftyp", 4) != 0) {
+                set_json_error(resp, 400, "Invalid AAC Recording", NULL);
+                goto cleanup;
+            }
+        }
+        snprintf(raw_path, sizeof(raw_path), "%s", req->body_file_path);
+        owns_raw_path = false; /* http.c unlinks req->body_file_path unconditionally */
+    } else {
+        if (!compressed) {
+            if (!req->body || !validate_voice_header(req->body, req->body_len, (int64_t)req->body_len)) {
+                set_json_error(resp, 400, "Record Mono PCM Audio At 16 kHz", NULL);
+                goto cleanup;
+            }
+        } else {
+            if (!req->body || req->body_len < 12 || memcmp(req->body + 4, "ftyp", 4) != 0) {
+                set_json_error(resp, 400, "Invalid AAC Recording", NULL);
+                goto cleanup;
+            }
+        }
+        char voice_dir[640];
+        snprintf(voice_dir, sizeof(voice_dir), "%s/.fastcontrol/voice", home_dir);
+        if (!mkdir_p(voice_dir, 0700)) {
             set_json_error(resp, 500, "Could Not Save Recording", NULL);
             goto cleanup;
         }
-        wpos += (size_t)n;
-    }
-    if (close(rfd) != 0) {
-        set_json_error(resp, 500, "Could Not Save Recording", NULL);
-        goto cleanup;
+        char uuid_str[37];
+        random_uuid(uuid_str);
+        snprintf(raw_path, sizeof(raw_path), "%s/recording-%s%s", voice_dir, uuid_str, compressed ? ".m4a" : ".wav");
+        int rfd = open(raw_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (rfd < 0) {
+            raw_path[0] = '\0';
+            set_json_error(resp, 500, "Could Not Save Recording", NULL);
+            goto cleanup;
+        }
+        owns_raw_path = true;
+        size_t wpos = 0;
+        while (wpos < req->body_len) {
+            ssize_t n = write(rfd, req->body + wpos, req->body_len - wpos);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                close(rfd);
+                set_json_error(resp, 500, "Could Not Save Recording", NULL);
+                goto cleanup;
+            }
+            wpos += (size_t)n;
+        }
+        if (close(rfd) != 0) {
+            set_json_error(resp, 500, "Could Not Save Recording", NULL);
+            goto cleanup;
+        }
+        upload_bytes = (int64_t)req->body_len;
     }
 
-    int64_t upload_bytes = (int64_t)req->body_len;
     int64_t audio_bytes = upload_bytes;
     const char *audio_path = raw_path;
 
@@ -1420,54 +2204,28 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
         audio_path = wav_path;
     }
 
+    char engine_override[32];
+    engine_override[0] = '\0';
+    (void)query_get(req->query, "engine", engine_override, sizeof(engine_override));
+
     uint64_t start_ms = monotonic_ms();
     StrBuf text_buf;
     strbuf_init(&text_buf);
+    char used_engine[32] = "";
+    char used_model[128] = "";
     bool proc_timed_out = false;
     bool read_failed = false;
-    int rc = -1;
 
-    if (strcmp(engine, "parakeet-ane") == 0) {
-        char arg_audio[768];
-        snprintf(arg_audio, sizeof(arg_audio), "%s", audio_path);
-        char arg_mdir[] = "--model-dir";
-        char *argv[] = {bin, arg_audio, arg_mdir, model_path, NULL};
-        rc = run_spawn_process(argv, 0u, &text_buf, &proc_timed_out, NULL, NULL, &sp->stopping);
-        if (rc != 0 && atomic_load_explicit(&sp->stopping, memory_order_acquire) == 0) {
-            /* Automatic single fallback to bundled/Homebrew whisper-cli if installed */
-            char fb_bin[512];
-            char fb_model_path[512];
-            char fb_model_name[128];
-            if (discover_whisper_runtime_and_model(home_dir, fb_bin, fb_model_path, fb_model_name)) {
-                text_buf.len = 0;
-                if (text_buf.data) {
-                    text_buf.data[0] = '\0';
-                }
-                proc_timed_out = false;
-                read_failed = false;
-                rc = run_whisper_transcribe(
-                    fb_bin, fb_model_path, audio_path, 0u,
-                    &sp->stopping, txt_path, &text_buf, &proc_timed_out, &read_failed
-                );
-                if (rc == 0) {
-                    snprintf(engine, sizeof(engine), "whispercpp");
-                    snprintf(model, sizeof(model), "%s", fb_model_name);
-                }
-            }
-        }
-    } else {
-        rc = run_whisper_transcribe(
-            bin, model_path, audio_path, 0u,
-            &sp->stopping, txt_path, &text_buf, &proc_timed_out, &read_failed
-        );
-    }
+    int rc = speech_transcribe_wav_internal(
+        sp, audio_path, engine_override, &text_buf,
+        used_engine, used_model, &proc_timed_out, &read_failed
+    );
 
     if (read_failed) {
         strbuf_free(&text_buf);
         set_json_error(resp, 502, "Could Not Read The Transcript", NULL);
         goto cleanup;
     }
-
     if (rc != 0) {
         strbuf_free(&text_buf);
         if (proc_timed_out) {
@@ -1480,7 +2238,7 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
 
     if (text_buf.data) {
         trim_whitespace_inplace(text_buf.data);
-        if (strcmp(engine, "whispercpp") == 0 && strcmp(text_buf.data, "[BLANK_AUDIO]") == 0) {
+        if (strcmp(used_engine, "whispercpp") == 0 && strcmp(text_buf.data, "[BLANK_AUDIO]") == 0) {
             text_buf.data[0] = '\0';
         }
     }
@@ -1488,6 +2246,10 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
         strbuf_free(&text_buf);
         set_json_error(resp, 422, "No Speech Detected", NULL);
         goto cleanup;
+    }
+
+    if (paste_into_host) {
+        (void)host_paste_text_preserve_clipboard(text_buf.data, strlen(text_buf.data));
     }
 
     uint64_t duration_ms = monotonic_ms() - start_ms;
@@ -1500,8 +2262,12 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
     }
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
+    if (paste_into_host) {
+        yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    }
     yyjson_mut_obj_add_str(doc, root, "text", text_buf.data);
-    yyjson_mut_obj_add_str(doc, root, "model", model);
+    yyjson_mut_obj_add_str(doc, root, "engine", used_engine);
+    yyjson_mut_obj_add_str(doc, root, "model", used_model);
     yyjson_mut_obj_add_int(doc, root, "durationMs", (int64_t)duration_ms);
     yyjson_mut_obj_add_int(doc, root, "audioBytes", audio_bytes);
     yyjson_mut_obj_add_int(doc, root, "uploadBytes", upload_bytes);
@@ -1523,10 +2289,294 @@ void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpRes
     resp->owns_body = true;
 
 cleanup:
-    if (txt_path[0] != '\0') unlink(txt_path);
     if (wav_path[0] != '\0') unlink(wav_path);
-    if (raw_path[0] != '\0') unlink(raw_path);
+    if (owns_raw_path && raw_path[0] != '\0') unlink(raw_path);
     pthread_mutex_lock(&sp->mu);
     sp->busy = false;
+    if (sp->active_workers > 0) sp->active_workers--;
+    pthread_cond_broadcast(&sp->workers_cv);
     pthread_mutex_unlock(&sp->mu);
+}
+
+void speech_handle_transcribe(SpeechManager *sp, const HttpRequest *req, HttpResponse *resp) {
+    speech_handle_http_transcribe_impl(sp, req, resp, false);
+}
+
+void speech_handle_voice_dictate(SpeechManager *sp, const HttpRequest *req, HttpResponse *resp) {
+    speech_handle_http_transcribe_impl(sp, req, resp, true);
+}
+
+typedef struct DictateJob {
+    SpeechManager *sp;
+    char wav_path[768];
+    char engine_override[24];
+} DictateJob;
+
+static void *dictate_job_thread_main(void *arg) {
+    DictateJob *job = (DictateJob *)arg;
+    SpeechManager *sp = job->sp;
+
+    if (atomic_load_explicit(&sp->stopping, memory_order_acquire) == 0) {
+        StrBuf text_buf;
+        strbuf_init(&text_buf);
+        char used_engine[32] = "";
+        char used_model[128] = "";
+        bool timed_out = false;
+        bool read_failed = false;
+
+        int rc = speech_transcribe_wav_internal(
+            sp, job->wav_path, job->engine_override, &text_buf,
+            used_engine, used_model, &timed_out, &read_failed
+        );
+        if (rc == 0 && !read_failed && text_buf.data) {
+            trim_whitespace_inplace(text_buf.data);
+            if (strcmp(used_engine, "whispercpp") == 0 && strcmp(text_buf.data, "[BLANK_AUDIO]") == 0) {
+                text_buf.data[0] = '\0';
+            }
+            if (text_buf.data[0] != '\0' &&
+                atomic_load_explicit(&sp->stopping, memory_order_acquire) == 0) {
+                (void)host_paste_text_preserve_clipboard(text_buf.data, strlen(text_buf.data));
+            }
+        }
+        strbuf_free(&text_buf);
+    }
+
+    if (job->wav_path[0] != '\0') {
+        unlink(job->wav_path);
+    }
+    free(job);
+
+    pthread_mutex_lock(&sp->mu);
+    if (sp->active_workers > 0) {
+        sp->active_workers--;
+    }
+    pthread_cond_broadcast(&sp->workers_cv);
+    pthread_mutex_unlock(&sp->mu);
+    return NULL;
+}
+
+static RelayStatus speech_spawn_dictate_job(SpeechManager *sp, const char *wav_path, uint8_t engine_mode) {
+    DictateJob *job = (DictateJob *)calloc(1, sizeof(*job));
+    if (!job) {
+        unlink(wav_path);
+        return STATUS_ERR_NOMEM;
+    }
+    job->sp = sp;
+    snprintf(job->wav_path, sizeof(job->wav_path), "%s", wav_path);
+    if (engine_mode == 1u) {
+        snprintf(job->engine_override, sizeof(job->engine_override), "parakeet");
+    } else if (engine_mode == 2u) {
+        snprintf(job->engine_override, sizeof(job->engine_override), "whisper");
+    }
+
+    pthread_mutex_lock(&sp->mu);
+    if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+        pthread_mutex_unlock(&sp->mu);
+        unlink(wav_path);
+        free(job);
+        return STATUS_ERR_UNSUPPORTED;
+    }
+    sp->active_workers++;
+    pthread_mutex_unlock(&sp->mu);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int prc = pthread_create(&th, &attr, dictate_job_thread_main, job);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) {
+        unlink(wav_path);
+        free(job);
+        pthread_mutex_lock(&sp->mu);
+        if (sp->active_workers > 0) sp->active_workers--;
+        pthread_cond_broadcast(&sp->workers_cv);
+        pthread_mutex_unlock(&sp->mu);
+        return STATUS_ERR_IO;
+    }
+    return STATUS_OK;
+}
+
+RelayStatus speech_dictate_wav_async(
+    SpeechManager *sp,
+    const uint8_t *wav_bytes,
+    size_t wav_len,
+    uint8_t engine_mode
+) {
+    if (!sp || !wav_bytes || wav_len < 46u || wav_len > MAX_TRANSCRIBE_BYTES) {
+        return STATUS_ERR_INVALID;
+    }
+    if (atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+        return STATUS_ERR_UNSUPPORTED;
+    }
+    char voice_dir[640];
+    snprintf(voice_dir, sizeof(voice_dir), "%s/.fastcontrol/voice", sp->home_dir);
+    if (!mkdir_p(voice_dir, 0700)) {
+        return STATUS_ERR_IO;
+    }
+    char uuid_str[37];
+    random_uuid(uuid_str);
+    char path[768];
+    snprintf(path, sizeof(path), "%s/recording-udp-%s.wav", voice_dir, uuid_str);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return STATUS_ERR_IO;
+    }
+    size_t pos = 0u;
+    while (pos < wav_len) {
+        ssize_t n = write(fd, wav_bytes + pos, wav_len - pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(path);
+            return STATUS_ERR_IO;
+        }
+        pos += (size_t)n;
+    }
+    if (close(fd) != 0) {
+        unlink(path);
+        return STATUS_ERR_IO;
+    }
+    return speech_spawn_dictate_job(sp, path, engine_mode);
+}
+
+static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t pos = 0u;
+    while (pos < len) {
+        ssize_t n = write(fd, buf + pos, len - pos);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        pos += (size_t)n;
+    }
+    return true;
+}
+
+static void build_pcm16_wav_header(uint8_t hdr[44], uint32_t data_bytes) {
+    memcpy(hdr, "RIFF", 4);
+    write_le32(hdr + 4, data_bytes + 36u);
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    write_le32(hdr + 16, 16u);
+    write_le16(hdr + 20, 1u);
+    write_le16(hdr + 22, 1u);
+    write_le32(hdr + 24, 16000u);
+    write_le32(hdr + 28, 32000u);
+    write_le16(hdr + 32, 2u);
+    write_le16(hdr + 34, 16u);
+    memcpy(hdr + 36, "data", 4);
+    write_le32(hdr + 40, data_bytes);
+}
+
+RelayStatus speech_dictate_pcm_chunk(
+    SpeechManager *sp,
+    const uint8_t *pcm_bytes,
+    size_t pcm_len,
+    uint8_t engine_mode,
+    uint8_t flags,
+    uint8_t seq
+) {
+    if (!sp) {
+        return STATUS_ERR_INVALID;
+    }
+    const bool is_start = (flags & 0x01u) != 0u;
+    const bool is_final = (flags & 0x02u) != 0u;
+    const bool is_cancel = (flags & 0x04u) != 0u;
+
+    pthread_mutex_lock(&sp->stream_mu);
+    if (is_cancel || atomic_load_explicit(&sp->stopping, memory_order_acquire) != 0) {
+        speech_stream_reset_locked(sp);
+        pthread_mutex_unlock(&sp->stream_mu);
+        return STATUS_OK;
+    }
+
+    if (is_start) {
+        speech_stream_reset_locked(sp);
+        char voice_dir[640];
+        snprintf(voice_dir, sizeof(voice_dir), "%s/.fastcontrol/voice", sp->home_dir);
+        if (!mkdir_p(voice_dir, 0700)) {
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_IO;
+        }
+        char uuid_str[37];
+        random_uuid(uuid_str);
+        snprintf(sp->stream_path, sizeof(sp->stream_path), "%s/recording-stream-%s.wav", voice_dir, uuid_str);
+        int fd = open(sp->stream_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            sp->stream_path[0] = '\0';
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_IO;
+        }
+        uint8_t placeholder[44];
+        build_pcm16_wav_header(placeholder, 0u);
+        if (!write_all_fd(fd, placeholder, sizeof(placeholder))) {
+            close(fd);
+            unlink(sp->stream_path);
+            sp->stream_path[0] = '\0';
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_IO;
+        }
+        sp->stream_fd = fd;
+        sp->stream_active = true;
+        sp->stream_next_seq = (uint8_t)(seq + 1u);
+        sp->stream_bytes = 0u;
+    } else {
+        if (!sp->stream_active || sp->stream_fd < 0) {
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_PROTO;
+        }
+        if (seq != sp->stream_next_seq) {
+            /* Strict seq mismatch cleanup: prevent stranded fd + 128 MiB temp file */
+            speech_stream_reset_locked(sp);
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_PROTO;
+        }
+        sp->stream_next_seq = (uint8_t)(seq + 1u);
+    }
+
+    if (pcm_len > 0u) {
+        if (!pcm_bytes || pcm_len > MAX_TRANSCRIBE_BYTES ||
+            sp->stream_bytes + pcm_len + 44u > MAX_TRANSCRIBE_BYTES) {
+            speech_stream_reset_locked(sp);
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_INVALID;
+        }
+        if (!write_all_fd(sp->stream_fd, pcm_bytes, pcm_len)) {
+            speech_stream_reset_locked(sp);
+            pthread_mutex_unlock(&sp->stream_mu);
+            return STATUS_ERR_IO;
+        }
+        sp->stream_bytes += pcm_len;
+    }
+
+    if (!is_final) {
+        pthread_mutex_unlock(&sp->stream_mu);
+        return STATUS_OK;
+    }
+
+    size_t data_bytes = sp->stream_bytes;
+    if (data_bytes < 2u || (data_bytes % 2u) != 0u) {
+        speech_stream_reset_locked(sp);
+        pthread_mutex_unlock(&sp->stream_mu);
+        return STATUS_ERR_INVALID;
+    }
+    uint8_t final_hdr[44];
+    build_pcm16_wav_header(final_hdr, (uint32_t)data_bytes);
+    bool hdr_ok = (pwrite(sp->stream_fd, final_hdr, sizeof(final_hdr), 0) == (ssize_t)sizeof(final_hdr));
+    int close_rc = close(sp->stream_fd);
+    sp->stream_fd = -1;
+    sp->stream_active = false;
+    sp->stream_next_seq = 0u;
+    sp->stream_bytes = 0u;
+
+    char finished_path[768];
+    snprintf(finished_path, sizeof(finished_path), "%s", sp->stream_path);
+    sp->stream_path[0] = '\0';
+    pthread_mutex_unlock(&sp->stream_mu);
+
+    if (!hdr_ok || close_rc != 0) {
+        unlink(finished_path);
+        return STATUS_ERR_IO;
+    }
+    return speech_spawn_dictate_job(sp, finished_path, engine_mode);
 }

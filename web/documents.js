@@ -36,7 +36,7 @@ SHEETS.document = (sh,opts) => {
   const controller=new AbortController();documentRequest=controller;
   const directory=path.replace(/[\\/][^\\/]*$/,''),name=base(path);
   const download=fileHTML(path,name,true,server).replace('data-file-path=','data-file-download data-file-path=');
-  sh.innerHTML=`<header class="document-head"><button class="icon-btn" data-document-close aria-label="Close document">${svg('<path d="M15 5l-7 7 7 7"/>')}</button><div class="head-text"><h2 class="h-title">${esc(name)}</h2><div class="h-sub">${esc(serverName(server))}</div></div>${download}</header><main class="document-body scroll"><div class="empty">${loadingHTML('Opening document')}</div></main>`;
+  sh.innerHTML=`<header class="document-head"><button class="icon-btn" data-document-close aria-label="Close Document">${svg('<path d="M15 5l-7 7 7 7"/>')}</button><div class="head-text"><h2 class="h-title">${esc(name)}</h2><div class="h-sub">${esc(serverName(server))}</div></div>${download}</header><main class="document-body scroll"><div class="empty">${loadingHTML('Opening Document')}</div></main>`;
   const body=sh.querySelector('.document-body');
   sh.onclick=event=>{
     if(event.target.closest('[data-document-close]'))closeSheet();
@@ -55,7 +55,7 @@ SHEETS.document = (sh,opts) => {
       queueImages(body);
     } catch(error) {
       if(controller.signal.aborted || documentRequest!==controller)return;
-      body.innerHTML=`<div class="empty"><p>${esc(error instanceof TypeError ? 'Could not open this file. Check the computer connection and try again.' : error.message)}</p><button class="btn" data-document-retry>Try again</button></div>`;
+      body.innerHTML=`<div class="empty"><p>${esc(error instanceof TypeError ? 'Could not open this file. Check the computer connection and try again.' : error.message)}</p><button class="btn" data-document-retry>Try Again</button></div>`;
     }
   })();
 };

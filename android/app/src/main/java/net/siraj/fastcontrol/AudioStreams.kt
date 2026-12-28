@@ -11,18 +11,19 @@ import java.io.FilterInputStream
 import java.util.concurrent.TimeUnit
 
 /** Streams authenticated relay audio without buffering the full clip in JavaScript. */
-class AudioStreams(private val context: Context) {
-    private val client = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
+class AudioStreams(context: Context) {
+    private val appContext = context.applicationContext
+    private val client: OkHttpClient = HttpClients.audio
 
     fun serve(request: WebResourceRequest): WebResourceResponse {
         if (request.method !in setOf("GET", "HEAD")) return unavailable(405)
         val uri = request.url
-        val server = Store.servers(context).find { it.id == uri.getQueryParameter("server") }
+        val server = Store.servers(appContext).find { it.id == uri.getQueryParameter("server") }
             ?: return unavailable(404)
         val base = uri.getQueryParameter("base")?.trimEnd('/') ?: return unavailable(400)
         if (base !in server.urls.map { it.trimEnd('/') }) return unavailable(403)
         val path = uri.getQueryParameter("path") ?: return unavailable(400)
+        var response: okhttp3.Response? = null
         return try {
             val url = base.toHttpUrl().newBuilder().addPathSegment("audio")
                 .addQueryParameter("path", path).build()
@@ -33,20 +34,22 @@ class AudioStreams(private val context: Context) {
                     builder.header(name, it.value)
                 }
             }
-            val response = RelayTLS.client(server, client).newCall(builder.build()).execute()
-            val body = response.body
+            val resp = RelayTLS.client(server, client).newCall(builder.build()).execute()
+            response = resp
+            val body = resp.body
             val mime = body?.contentType()?.toString()?.substringBefore(';') ?: ""
-            if (response.code !in setOf(200, 206) || !mime.startsWith("audio/") || body == null) {
-                val code = if (response.code in 400..599) response.code else 502
-                response.close()
+            if (resp.code !in setOf(200, 206) || !mime.startsWith("audio/") || body == null) {
+                val code = if (resp.code in 400..599) resp.code else 502
+                resp.close()
+                response = null
                 unavailable(code)
             } else {
                 val headers = mutableMapOf("Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff")
                 for (name in listOf("Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified")) {
-                    response.header(name)?.let { headers[name] = it }
+                    resp.header(name)?.let { headers[name] = it }
                 }
                 // WebView closes the stream when playback, seeking or activity destruction ends the request.
-                val start = response.header("Content-Range")?.substringAfter("bytes ")
+                val start = resp.header("Content-Range")?.substringAfter("bytes ")
                     ?.substringBefore('-')?.toLongOrNull() ?: 0L
                 val stream = object : FilterInputStream(body.byteStream()) {
                     private var leadingSkip = start
@@ -61,11 +64,22 @@ class AudioStreams(private val context: Context) {
                     override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
                         leadingSkip = 0; return super.read(bytes, offset, length)
                     }
+                    override fun close() {
+                        try {
+                            super.close()
+                        } finally {
+                            resp.close()
+                        }
+                    }
                 }
-                WebResourceResponse(mime, null, response.code, if (response.code == 206) "Partial Content" else "OK",
+                response = null
+                WebResourceResponse(mime, null, resp.code, if (resp.code == 206) "Partial Content" else "OK",
                     headers, stream)
             }
-        } catch (_: Exception) { unavailable(502) }
+        } catch (_: Exception) {
+            runCatching { response?.close() }
+            unavailable(502)
+        }
     }
 
     private fun unavailable(code: Int) = WebResourceResponse("text/plain", "utf-8", code,

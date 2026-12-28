@@ -48,7 +48,7 @@ object Providers {
     fun notificationSubText(serverName: String, raw: String?): String {
         val label = displayName(raw)
         val trimmedServer = serverName.trim()
-        return if (trimmedServer.isEmpty()) label else "$trimmedServer · $label"
+        return if (trimmedServer.isEmpty()) label else "$trimmedServer, $label"
     }
 }
 

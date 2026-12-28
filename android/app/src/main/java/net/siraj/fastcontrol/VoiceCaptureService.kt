@@ -27,6 +27,7 @@ class VoiceCaptureService : Service() {
         private const val CHANNEL = "voice-recording"
         private const val NOTIFICATION = 3
         private const val RESULT = "result"
+        private const val WAKE_LOCK_TIMEOUT_MS = 15L * 60L * 1000L
         @Volatile private var instance: VoiceCaptureService? = null
         // Registration and delivery run on Android's main thread. Payloads are immutable strings.
         var observer: ((String) -> Unit)? = null
@@ -123,8 +124,44 @@ class VoiceCaptureService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun ensureForegroundStarted() {
+        val notice = notification()
+        if (Build.VERSION.SDK_INT >= 30) {
+            startForeground(NOTIFICATION, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(NOTIFICATION, notice)
+        }
+    }
+
+    private fun acquireBoundedWakeLock() {
+        releaseWakeLock()
+        wake = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fastcontrol:voice")
+            .apply {
+                setReferenceCounted(false)
+                acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+    }
+
+    private fun releaseWakeLock() {
+        val held = wake
+        wake = null
+        if (held != null && held.isHeld) {
+            runCatching { held.release() }
+        }
+    }
+
     private fun startCapture(intent: Intent) {
-        val requested = try { JSONObject(intent.getStringExtra("session") ?: "{}") } catch (_: Exception) { stopSelfResult(lastStartId); return }
+        // Call startForeground unconditionally on START FGS intents before any early return
+        // so Android 12+ never throws ForegroundServiceDidNotStartInTimeException.
+        runCatching { ensureForegroundStarted() }
+        val requested = try { JSONObject(intent.getStringExtra("session") ?: "{}") } catch (_: Exception) {
+            if (!recorder.isBusy) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(lastStartId)
+            }
+            return
+        }
         if (recorder.isBusy || (!terminal() && state.optString("id").isNotEmpty())) {
             if (terminal()) failStart(this, requested, "Finishing The Previous Recording. Try Again")
             else observer?.invoke(JSONObject().put("type", "captureState").toString())
@@ -135,12 +172,8 @@ class VoiceCaptureService : Service() {
         levels.clear(); lastNotificationSecond = -1
         publish()
         try {
-            val notice = notification()
-            if (Build.VERSION.SDK_INT >= 30) startForeground(NOTIFICATION, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            else startForeground(NOTIFICATION, notice)
-            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fastcontrol:voice").apply {
-                acquire()
-            }
+            ensureForegroundStarted()
+            acquireBoundedWakeLock()
             if (cancelledStarts.remove(state.getString("id"))) {
                 cancelCapture(); return
             }
@@ -153,21 +186,51 @@ class VoiceCaptureService : Service() {
     private fun terminal() = state.optString("phase") in setOf("transcript", "error", "cancelled")
 
     private fun retryCapture(intent: Intent) {
-        val requested = try {JSONObject(intent.getStringExtra("session") ?: "{}")}catch (_: Exception){stopSelfResult(lastStartId);return}
-        if(recorder.isBusy || requested.optString("phase")!="error" || !requested.optBoolean("retryable")) return
-        val server=Store.servers(this).find {it.id==requested.optString("server")}
-        val base=requested.optString("base")
-        state=requested
-        if(server==null || base !in server.urls.map{it.trimEnd('/')}) {failStart(this,state,"Reconnect To The Computer And Retry");stopSelfResult(lastStartId);return}
-        if(VoiceRecorder.savedFile(this,state.optString("audioPath"))==null) {state.put("retryable",false);failStart(this,state,"Saved Recording Is No Longer Available");stopSelfResult(lastStartId);return}
-        state.put("phase","transcribing").put("type","transcribing");publish()
+        runCatching { ensureForegroundStarted() }
+        val requested = try { JSONObject(intent.getStringExtra("session") ?: "{}") } catch (_: Exception) {
+            if (!recorder.isBusy) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(lastStartId)
+            }
+            return
+        }
+        if (recorder.isBusy || requested.optString("phase") != "error" || !requested.optBoolean("retryable")) {
+            if (!recorder.isBusy) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelfResult(lastStartId)
+            }
+            return
+        }
+        val server = Store.servers(this).find { it.id == requested.optString("server") }
+        val base = requested.optString("base")
+        state = requested
+        if (server == null || base !in server.urls.map { it.trimEnd('/') }) {
+            failStart(this, state, "Reconnect To The Computer And Retry")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(lastStartId)
+            return
+        }
+        if (VoiceRecorder.savedFile(this, state.optString("audioPath")) == null) {
+            state.put("retryable", false)
+            failStart(this, state, "Saved Recording Is No Longer Available")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(lastStartId)
+            return
+        }
+        state.put("phase", "transcribing").put("type", "transcribing")
+        publish()
         try {
-            if(Build.VERSION.SDK_INT>=30)startForeground(NOTIFICATION,notification(),ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            else startForeground(NOTIFICATION,notification())
-            wake=getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"fastcontrol:voice").apply{acquire()}
-            check(recorder.retry(state.getString("id"),state.getString("audioPath"),state.optBoolean("compressed"),server,base))
+            ensureForegroundStarted()
+            acquireBoundedWakeLock()
+            check(recorder.retry(state.getString("id"), state.getString("audioPath"), state.optBoolean("compressed"), server, base))
             observer?.invoke(snapshotJSON)
-        } catch (_: Exception) {state.put("phase","error").put("type","error").put("message","Could Not Retry. Your Recording Is Saved");publish();prefs(this).edit().putString(RESULT,snapshotJSON).apply();observer?.invoke(snapshotJSON);stopWhenIdle()}
+        } catch (_: Exception) {
+            state.put("phase", "error").put("type", "error").put("message", "Could Not Retry. Your Recording Is Saved")
+            publish()
+            prefs(this).edit().putString(RESULT, snapshotJSON).apply()
+            observer?.invoke(snapshotJSON)
+            stopWhenIdle()
+        }
     }
 
     private fun onVoiceEvent(event: JSONObject) {
@@ -218,7 +281,7 @@ class VoiceCaptureService : Service() {
 
     private fun stopWhenIdle() {
         if (!terminal() || recorder.isBusy) return
-        wake?.let { if (it.isHeld) it.release() }; wake = null
+        releaseWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelfResult(lastStartId)
     }
@@ -261,7 +324,8 @@ class VoiceCaptureService : Service() {
         }
         if (instance === this) instance = null
         recorder.cancel()
-        wake?.let { if (it.isHeld) it.release() }; wake = null
+        releaseWakeLock()
+        main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 }

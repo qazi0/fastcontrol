@@ -1,0 +1,1773 @@
+package net.siraj.fastcontrol.session
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.Log
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.Surface
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import net.siraj.fastcontrol.HttpClients
+import net.siraj.fastcontrol.NetworkEvent
+import net.siraj.fastcontrol.RelayDiscovery
+import net.siraj.fastcontrol.RelayTLS
+import net.siraj.fastcontrol.Server
+import net.siraj.fastcontrol.Store
+import net.siraj.fastcontrol.UiState
+import net.siraj.fastcontrol.bridge.MdConstants
+import net.siraj.fastcontrol.bridge.NativeAgentSession
+import net.siraj.fastcontrol.bridge.NativeSessionListener
+import net.siraj.fastcontrol.bridge.NativeTelemetry
+import net.siraj.fastcontrol.bridge.NativeWindowInfo
+import net.siraj.fastcontrol.bridge.ScreenNative
+import net.siraj.fastcontrol.input.LoupeIndicator
+import net.siraj.fastcontrol.input.MacKeyMap
+import net.siraj.fastcontrol.input.TouchInputCallbacks
+import net.siraj.fastcontrol.input.TrackpadTouchEngine
+import net.siraj.fastcontrol.input.ViewportTransform
+import net.siraj.fastcontrol.video.LowLatencyDecoder
+import net.siraj.fastcontrol.voice.MacDictationController
+import net.siraj.fastcontrol.voice.VoiceCallManager
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+
+/**
+ * Strictly on-demand Live Mac Screen + unified Voice Call / Mac Dictation / Clipboard controller.
+ *
+ * Lifecycle guarantees:
+ * - Zero MediaCodec, HandlerThread, ADPF session, CoroutineScope, or UDP sockets exist until openScreen().
+ * - Closing Live Screen or stopping the Activity tears down Surface, MediaCodec, ADPF, native transport,
+ *   and host ScreenCaptureKit (via DELETE /api/screen/session) deterministically.
+ * - Dormant actions (Share Sheet clipboard, Control Panel Voice Call, Mac Dictation, Host Settings)
+ *   operate over authenticated FastControl HTTP endpoints without ever waking ScreenCaptureKit.
+ */
+class ScreenSessionController(
+    context: Context,
+    private val identityStore: ScreenIdentityStore,
+    private val onEmitWebScreenState: (JSONObject) -> Unit,
+    private val onEmitWebVoiceState: (JSONObject) -> Unit,
+    private val onEmitWebPrefs: (JSONObject) -> Unit,
+    private val onKeepScreenOnChanged: (reason: String, keepOn: Boolean) -> Unit,
+    private val onDisplayRefreshRateChanged: (highRefresh: Boolean) -> Unit,
+    private val onRequestRotate: () -> Unit,
+    private val onRequestImagePicker: () -> Unit,
+    private val onRequestMicPermission: (onGranted: () -> Unit) -> Unit,
+    private val onHaptic: () -> Unit,
+) : ScreenOverlayCallbacks {
+
+    private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val attemptTracker = SessionAttemptTracker()
+    private val inputRelease = InputReleaseDispatcher()
+    private val stateRouter = SessionStateCallbackRouter()
+
+    private val initialPrefs = identityStore.loadClientPrefs()
+    private val _state = MutableStateFlow(
+        ScreenOverlayState(
+            mouseMode = initialPrefs.mouseMode,
+            cursorHighlight = initialPrefs.cursorHighlight,
+            dictationEngine = initialPrefs.dictationEngine,
+        ),
+    )
+    val state: StateFlow<ScreenOverlayState> = _state.asStateFlow()
+
+    @Volatile private var autoSyncClipboard: Boolean = initialPrefs.autoSyncClipboard
+    @Volatile private var nativeHandle: Long = 0L
+    @Volatile private var activeBaseUrl: String = ""
+    @Volatile private var activeServer: Server? = null
+    @Volatile private var activeHostMeta: ScreenHostMeta? = null
+    @Volatile private var voiceTargetServerId: String = ""
+    @Volatile private var attachedSurface: Surface? = null
+    @Volatile private var decoder: LowLatencyDecoder? = null
+    @Volatile private var sessionScope: CoroutineScope? = null
+    @Volatile private var nativeExecutor: ExecutorService? = null
+    @Volatile private var telemetryJob: Job? = null
+    @Volatile private var reconnectJob: Job? = null
+    @Volatile private var lastOpenParams: OpenParams? = null
+    @Volatile private var lastClipboardFromMac: String = ""
+    @Volatile private var lastWebStateEmitMs: Long = 0L
+
+    private val lifecycleLock = Any()
+
+    private data class OpenParams(
+        val serverId: String,
+        val preferredBaseUrl: String?,
+        val origin: ScreenOrigin,
+        val qualityPreset: Int,
+        val targetFps: Int,
+        val codec: String,
+    )
+
+    private val clearPosterRunnable = Runnable {
+        _state.update { if (!it.visible && it.posterBitmap != null) it.copy(posterBitmap = null) else it }
+    }
+
+    private val clearShareNoticeRunnable = Runnable {
+        _state.update { it.copy(shareNotice = null) }
+    }
+
+    private val touchEngine = TrackpadTouchEngine(
+        density = appContext.resources.displayMetrics.density,
+        callbacks = object : TouchInputCallbacks {
+            override fun onMouseEvent(
+                action: Int,
+                button: Int,
+                clickCount: Int,
+                modifiers: Int,
+                x: Int,
+                y: Int,
+            ) {
+                inputRelease.recordMouseEvent(action, button)
+                val h = nativeHandle
+                if (h == 0L) return
+                val isMove = action == MdConstants.MOUSE_MOVE_ABS || action == MdConstants.MOUSE_MOVE_REL
+                if (isMove) {
+                    ScreenNative.nativeClientSendMouseFast(h, action, button, clickCount, modifiers, x, y)
+                } else {
+                    submitNative {
+                        val cur = nativeHandle
+                        if (cur != 0L) {
+                            ScreenNative.nativeClientSendMouse(cur, action, button, clickCount, modifiers, x, y)
+                        }
+                    }
+                }
+            }
+
+            override fun onScrollEvent(dxPx: Int, dyPx: Int, modifiers: Int, phase: Int) {
+                submitNative {
+                    val cur = nativeHandle
+                    if (cur != 0L) {
+                        ScreenNative.nativeClientSendScroll(cur, dxPx, dyPx, modifiers, phase)
+                    }
+                }
+            }
+
+            override fun onMacro(macroKind: Int) {
+                submitNative {
+                    val cur = nativeHandle
+                    if (cur != 0L) {
+                        ScreenNative.nativeClientSendMacro(cur, macroKind)
+                    }
+                }
+            }
+
+            override fun onViewportTransformChanged(transform: ViewportTransform) {
+                _state.update {
+                    it.copy(
+                        zoomScale = transform.scale,
+                        zoomPanX = transform.panX,
+                        zoomPanY = transform.panY,
+                    )
+                }
+            }
+
+            override fun onDirectLoupeChanged(loupe: LoupeIndicator) = Unit
+
+            override fun onHapticFeedback() {
+                onHaptic()
+            }
+        },
+    ).apply {
+        mouseMode = initialPrefs.mouseMode
+    }
+
+    private val voiceCallManager = VoiceCallManager(
+        context = appContext,
+        onSendClause = { clause -> dispatchVoiceTask(clause) },
+        onStopAction = { dispatchVoiceStop() },
+    )
+
+    private val dictationController = MacDictationController(
+        context = appContext,
+        onSendText = { text -> onSendText(text) },
+        onSendUdpAudio = { payload ->
+            val h = nativeHandle
+            if (h != 0L) ScreenNative.nativeClientSendVoiceAudio(h, payload) else -1
+        },
+        onUploadHttpDictate = { wavFile, engine -> uploadHttpDictate(wavFile, engine) },
+        isUdpLive = {
+            nativeHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE
+        },
+        onStatusError = { msg -> showShareNotice(msg) },
+    )
+
+    private val voiceObserverScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    init {
+        voiceObserverScope.launch {
+            voiceCallManager.state.collect { vs ->
+                _state.update {
+                    it.copy(
+                        voiceCallActive = vs.isActive,
+                        voiceCallListening = vs.isListening,
+                        voiceCallText = vs.liveTranscript.ifBlank { vs.lastSentClause },
+                    )
+                }
+                onKeepScreenOnChanged("voice_call", vs.isActive)
+                emitVoiceStateToWeb()
+            }
+        }
+        voiceObserverScope.launch {
+            dictationController.state.collect { ds ->
+                _state.update {
+                    it.copy(
+                        dictating = ds.isRecording || ds.isTranscribing,
+                        dictationEngine = ds.engine,
+                    )
+                }
+                onKeepScreenOnChanged("mac_dictation", ds.isRecording)
+            }
+        }
+    }
+
+    private val nativeListener = object : NativeSessionListener {
+        override fun onVideoFrame(
+            frameData: ByteBuffer,
+            frameId: Int,
+            ptsUs: Long,
+            codec: Int,
+            width: Int,
+            height: Int,
+            flags: Int,
+        ) {
+            val dec = decoder ?: return
+            dec.submitFrame(frameData, ptsUs, codec, width, height, flags, frameId)
+        }
+
+        override fun onWindowList(
+            activeWindowId: Int,
+            displayWidth: Int,
+            displayHeight: Int,
+            items: Array<NativeWindowInfo>,
+        ) {
+            val mapped = items.map {
+                RemoteWindowUi(
+                    id = it.windowId.toLong() and 0xFFFFFFFFL,
+                    appName = it.appName,
+                    title = it.title,
+                    focused = it.isFocused,
+                )
+            }
+            _state.update {
+                it.copy(
+                    windows = mapped,
+                    activeWindowId = activeWindowId.toLong() and 0xFFFFFFFFL,
+                )
+            }
+        }
+
+        override fun onAgentList(sampledAtUnix: Long, items: Array<NativeAgentSession>) = Unit
+
+        override fun onClipboardText(utf8Bytes: ByteArray) {
+            if (!autoSyncClipboard || utf8Bytes.isEmpty()) return
+            val text = String(utf8Bytes, Charsets.UTF_8)
+            if (text.isEmpty() || text == lastClipboardFromMac) return
+            lastClipboardFromMac = text
+            mainHandler.post {
+                runCatching {
+                    val cm = appContext.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("fastcontrol", text))
+                }
+            }
+        }
+
+        override fun onClipboardImage(imageBytes: ByteArray) = Unit
+
+        override fun onFreefallEvent(utf8Bytes: ByteArray) {
+            val raw = runCatching { String(utf8Bytes, Charsets.UTF_8) }.getOrNull() ?: return
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+            val status = obj.optString("status").lowercase()
+            val running = status in setOf("running", "started", "thinking", "acting")
+            val text = obj.optString("text", obj.optString("summary", ""))
+            _state.update {
+                it.copy(
+                    voiceCallRunning = running,
+                    voiceCallText = text.ifBlank { it.voiceCallText },
+                )
+            }
+            emitVoiceStateToWeb()
+        }
+
+        override fun onSessionState(state: Int, telemetry: NativeTelemetry) {
+            val cur = _state.value
+            if (!cur.visible) return
+            val action = stateRouter.route(state, telemetry, cur.firstFrameRendered)
+            if (action.releaseHeldInputs) {
+                releaseHeldInputsOnNative()
+            }
+            if (action.resetDecoder) {
+                decoder?.resetForResume()
+            }
+            val fps = ((telemetry.fpsX10 + 5) / 10).coerceAtLeast(0)
+            val latencyMs = ((telemetry.rttUs + telemetry.captureEncodeUs + telemetry.decodeUs) / 1000)
+                .coerceAtLeast(0)
+            _state.update {
+                it.copy(
+                    phase = action.phase,
+                    fps = if (action.phase == ScreenPhase.LIVE) fps else 0,
+                    latencyMs = if (action.phase == ScreenPhase.LIVE) latencyMs else 0,
+                    videoWidth = if (telemetry.videoWidth > 0) telemetry.videoWidth else it.videoWidth,
+                    videoHeight = if (telemetry.videoHeight > 0) telemetry.videoHeight else it.videoHeight,
+                )
+            }
+            if (action.requestIdr) {
+                submitNative {
+                    val h = nativeHandle
+                    if (h != 0L) ScreenNative.nativeClientRequestIdr(h)
+                }
+            }
+            emitScreenStateToWeb(force = true)
+            if (state == MdConstants.STATE_DISCONNECTED && _state.value.visible) {
+                scheduleAutoReconnect()
+            }
+        }
+
+        override fun onDevicePaired(
+            x25519Pk: ByteArray,
+            ed25519Pk: ByteArray,
+            deviceName: String,
+            handshakeSeq: Long,
+        ) {
+            val sid = activeServer?.id ?: return
+            runCatching { identityStore.advanceHandshakeSeq(sid, handshakeSeq) }
+        }
+
+        override fun onCursorPos(normX: Int, normY: Int) {
+            val fx = (normX.coerceIn(0, 65535) / 65535f)
+            val fy = (normY.coerceIn(0, 65535) / 65535f)
+            _state.update {
+                it.copy(
+                    cursorNormX = fx,
+                    cursorNormY = fy,
+                    cursorVisible = true,
+                )
+            }
+            touchEngine.followCursorIfZoomed(fx, fy)
+        }
+    }
+
+    // ---- Public Control API (Bridge + MainActivity) ----
+
+    fun isScreenVisible(): Boolean = _state.value.visible
+
+    fun openScreen(
+        serverId: String?,
+        origin: ScreenOrigin = ScreenOrigin(),
+        preferredBaseUrl: String? = null,
+        qualityPreset: Int? = null,
+        targetFps: Int? = null,
+        codec: String? = null,
+    ) {
+        val server = resolveServer(serverId)
+        if (server == null) {
+            _state.update {
+                it.copy(
+                    visible = true,
+                    origin = origin,
+                    phase = ScreenPhase.FAILED,
+                    errorCode = "not_paired",
+                    errorMessage = "Pair A Computer First To Open Live Screen",
+                )
+            }
+            emitScreenStateToWeb(force = true)
+            return
+        }
+
+        val savedMeta = runCatching { identityStore.findHostMeta(server.id) }.getOrNull()
+        val chosenPreset = (qualityPreset ?: savedMeta?.preferredPreset ?: MdConstants.QUALITY_BALANCED).coerceIn(0, 2)
+        val chosenFps = (targetFps ?: savedMeta?.preferredFps ?: 60).coerceIn(15, 120)
+        val chosenCodec = (codec ?: savedMeta?.preferredCodec ?: "hevc").lowercase().ifBlank { "hevc" }
+        val normalizedBase = preferredBaseUrl?.trim()?.trimEnd('/')?.takeIf { base ->
+            base.isNotEmpty() && server.urls.any { it.trimEnd('/') == base }
+        }
+        val params = OpenParams(
+            serverId = server.id,
+            preferredBaseUrl = normalizedBase,
+            origin = origin,
+            qualityPreset = chosenPreset,
+            targetFps = chosenFps,
+            codec = chosenCodec,
+        )
+        lastOpenParams = params
+
+        // Cleanly release any prior active session before creating the fresh on-demand pipeline.
+        teardownActiveTransport(capturePoster = false, notifyHostStop = false)
+        mainHandler.removeCallbacks(clearPosterRunnable)
+        if (normalizedBase != null) {
+            activeBaseUrl = normalizedBase
+        }
+
+        val attemptId = attemptTracker.begin()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val exec = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "FastControl-ScreenNative").apply { isDaemon = true }
+        }
+        val dec = LowLatencyDecoder(
+            onDecodeLatencyUs = { decodeUs ->
+                val h = nativeHandle
+                if (h != 0L) ScreenNative.nativeClientUpdateDecodeUs(h, decodeUs)
+            },
+            onVideoDimensionsChanged = { w, h ->
+                touchEngine.updateVideoSize(w, h)
+                _state.update { it.copy(videoWidth = w, videoHeight = h) }
+            },
+            onRequestKeyframe = {
+                submitNative {
+                    val h = nativeHandle
+                    if (h != 0L) ScreenNative.nativeClientRequestIdr(h)
+                }
+            },
+            onFirstFrameRendered = {
+                if (!attemptTracker.isCurrent(attemptId)) return@LowLatencyDecoder
+                _state.update { cur ->
+                    if (!cur.visible) cur
+                    else cur.copy(
+                        firstFrameRendered = true,
+                        phase = ScreenPhase.LIVE,
+                        posterBitmap = null,
+                        errorCode = "",
+                        errorMessage = "",
+                    )
+                }
+                emitScreenStateToWeb(force = true)
+            },
+            context = appContext,
+        )
+
+        synchronized(lifecycleLock) {
+            activeServer = server
+            voiceTargetServerId = server.id
+            sessionScope = scope
+            nativeExecutor = exec
+            decoder = dec
+        }
+
+        val currentSurface = attachedSurface
+        if (currentSurface != null && currentSurface.isValid) {
+            dec.attachSurface(currentSurface)
+        }
+
+        _state.update {
+            it.copy(
+                visible = true,
+                serverId = server.id,
+                hostName = server.name,
+                origin = origin,
+                phase = ScreenPhase.OPENING,
+                firstFrameRendered = false,
+                posterBitmap = null,
+                fps = 0,
+                latencyMs = 0,
+                errorCode = "",
+                errorMessage = "",
+                cursorVisible = false,
+                zoomScale = 1f,
+                zoomPanX = 0f,
+                zoomPanY = 0f,
+                qualityPreset = chosenPreset,
+                targetFps = chosenFps,
+                codec = chosenCodec,
+            )
+        }
+        touchEngine.resetZoom()
+        onKeepScreenOnChanged("screen", true)
+        onDisplayRefreshRateChanged(true)
+        emitScreenStateToWeb(force = true)
+
+        scope.launch {
+            bootstrapAndConnect(attemptId, server, params)
+        }
+    }
+
+    fun closeScreen(capturePoster: Boolean = true) {
+        if (!_state.value.visible && nativeHandle == 0L && decoder == null) {
+            return
+        }
+        teardownActiveTransport(capturePoster = capturePoster, notifyHostStop = true)
+    }
+
+    fun onHostStopped() {
+        voiceCallManager.onHostPaused()
+        dictationController.onHostPaused()
+        if (_state.value.visible || nativeHandle != 0L || decoder != null) {
+            teardownActiveTransport(capturePoster = false, notifyHostStop = true)
+        }
+    }
+
+    fun onHostResumed() {
+        voiceCallManager.onHostResumed()
+    }
+
+    fun onFastNetworkChange(event: NetworkEvent) {
+        if (!_state.value.visible || !event.online) return
+        val h = nativeHandle
+        val server = activeServer ?: return
+        val meta = activeHostMeta ?: return
+        if (h == 0L) return
+
+        val endpoints = buildEndpointsForServer(server, emptyList(), meta.udpPort)
+        if (endpoints.isEmpty()) return
+        submitNative {
+            val cur = nativeHandle
+            if (cur == 0L) return@submitNative
+            ScreenNative.nativeClientSetPaths(
+                cur,
+                endpoints.map { it.host }.toTypedArray(),
+                endpoints.map { it.port }.toIntArray(),
+                endpoints.map { it.pathKind }.toIntArray(),
+            )
+            decoder?.resetForResume()
+            ScreenNative.nativeClientResume(cur, true)
+            ScreenNative.nativeClientRequestIdr(cur)
+        }
+    }
+
+    fun onHardwareKeyEvent(event: KeyEvent): Boolean {
+        if (!_state.value.visible || nativeHandle == 0L) return false
+        if (event.keyCode == KeyEvent.KEYCODE_BACK ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        ) {
+            return false
+        }
+        val macKey = MacKeyMap.androidKeyCodeToMac(event.keyCode) ?: return false
+        val mods = MacKeyMap.androidMetaToModifiers(event.metaState)
+        val isDown = event.action == KeyEvent.ACTION_DOWN
+        if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) {
+            return false
+        }
+        inputRelease.recordKeyEvent(macKey, isDown)
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) {
+                ScreenNative.nativeClientSendKey(cur, macKey, isDown, mods)
+            }
+        }
+        return true
+    }
+
+    fun getScreenStateJson(): String = buildScreenStateJson().toString()
+
+    fun getScreenPrefsJson(): String = ScreenClientPrefs(
+        mouseMode = _state.value.mouseMode,
+        cursorHighlight = _state.value.cursorHighlight,
+        dictationEngine = _state.value.dictationEngine,
+        autoSyncClipboard = autoSyncClipboard,
+    ).toJson().toString()
+
+    fun setScreenPrefsJson(json: String) {
+        val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
+        var nextMouse = _state.value.mouseMode
+        var nextCursor = _state.value.cursorHighlight
+        var nextEngine = _state.value.dictationEngine
+        var nextAutoClip = autoSyncClipboard
+
+        if (obj.has("mouseMode")) {
+            nextMouse = ScreenIdentityStore.parseMouseMode(obj.optString("mouseMode"))
+        }
+        if (obj.has("cursorHighlight")) {
+            nextCursor = obj.optBoolean("cursorHighlight", nextCursor)
+        } else if (obj.has("cursorHighlightGlow")) {
+            nextCursor = obj.optBoolean("cursorHighlightGlow", nextCursor)
+        }
+        if (obj.has("dictationEngine")) {
+            nextEngine = ScreenIdentityStore.parseDictationEngine(obj.optString("dictationEngine"))
+        } else if (obj.has("sttProvider")) {
+            nextEngine = ScreenIdentityStore.parseDictationEngine(obj.optString("sttProvider"))
+        }
+        if (obj.has("autoSyncClipboard")) {
+            nextAutoClip = obj.optBoolean("autoSyncClipboard", nextAutoClip)
+        }
+
+        val prefs = ScreenClientPrefs(
+            mouseMode = nextMouse,
+            cursorHighlight = nextCursor,
+            dictationEngine = nextEngine,
+            autoSyncClipboard = nextAutoClip,
+        )
+        applyClientPrefs(prefs, pushToHost = false, explicitServerId = obj.optString("server").ifBlank { null }, extraHostObj = obj)
+    }
+
+    fun startVoiceCallForServer(serverId: String?) {
+        val target = resolveServer(serverId)
+        if (target != null) {
+            voiceTargetServerId = target.id
+        }
+        onRequestMicPermission {
+            voiceCallManager.startCall()
+        }
+    }
+
+    fun endVoiceCall() {
+        voiceCallManager.stopCall()
+        dispatchVoiceStop()
+    }
+
+    fun startMacDictationForServer(serverId: String?) {
+        val target = resolveServer(serverId)
+        if (target != null) {
+            voiceTargetServerId = target.id
+        }
+        onRequestMicPermission {
+            dictationController.startDictation(_state.value.dictationEngine)
+        }
+    }
+
+    fun finishMacDictation() {
+        dictationController.finishDictation()
+    }
+
+    /** Dormant-safe clipboard text push (used by Android Share Sheet and Process Text). */
+    fun sendClipboardText(
+        serverId: String?,
+        text: String,
+        paste: Boolean = false,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        if (text.isEmpty()) {
+            onComplete(false, "Nothing To Send")
+            return
+        }
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        val server = resolveServer(serverId)
+        if (server == null) {
+            onComplete(false, "Pair A Computer First")
+            return
+        }
+        val liveHandle = nativeHandle
+        if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE &&
+            activeServer?.id == server.id
+        ) {
+            submitNative {
+                val cur = nativeHandle
+                val ok = cur != 0L && ScreenNative.nativeClientSendClipboardText(cur, bytes) == 0
+                if (ok && paste && cur != 0L) {
+                    ScreenNative.nativeClientSendMacro(cur, MdConstants.MACRO_PASTE)
+                }
+                mainHandler.post {
+                    onComplete(ok, if (ok) "Sent To ${server.name}" else "Could Not Send Clipboard")
+                }
+            }
+            return
+        }
+        Thread({
+            val ok = postDormantBytes(
+                server = server,
+                path = "/api/clipboard?paste=${if (paste) 1 else 0}",
+                contentType = "text/plain; charset=utf-8",
+                body = bytes,
+            )
+            mainHandler.post {
+                onComplete(ok, if (ok) "Sent To ${server.name}" else "Could Not Reach ${server.name}")
+            }
+        }, "FastControl-ShareText").start()
+    }
+
+    /** Dormant-safe clipboard image push (bounded downscaling + strict Bitmap recycling). */
+    fun sendClipboardImageUri(
+        serverId: String?,
+        uri: Uri,
+        paste: Boolean = true,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        val server = resolveServer(serverId)
+        if (server == null) {
+            onComplete(false, "Pair A Computer First")
+            return
+        }
+        Thread({
+            val jpegBytes = decodeBoundedJpeg(uri)
+            if (jpegBytes == null) {
+                mainHandler.post { onComplete(false, "Could Not Read Image") }
+                return@Thread
+            }
+            val liveHandle = nativeHandle
+            if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE &&
+                activeServer?.id == server.id
+            ) {
+                submitNative {
+                    val cur = nativeHandle
+                    val rc = if (cur == 0L) -1 else if (paste) {
+                        ScreenNative.nativeClientSendClipboardImageAndPaste(cur, jpegBytes)
+                    } else {
+                        ScreenNative.nativeClientSendClipboardImage(cur, jpegBytes)
+                    }
+                    val ok = rc == 0
+                    mainHandler.post {
+                        val msg = if (ok) {
+                            if (paste) "Pasted On ${server.name}" else "Sent Image To ${server.name}"
+                        } else {
+                            "Could Not Send Image"
+                        }
+                        showShareNotice(msg)
+                        onComplete(ok, msg)
+                    }
+                }
+                return@Thread
+            }
+            val ok = postDormantBytes(
+                server = server,
+                path = "/api/clipboard?paste=${if (paste) 1 else 0}",
+                contentType = "image/jpeg",
+                body = jpegBytes,
+            )
+            mainHandler.post {
+                val msg = if (ok) {
+                    if (paste) "Pasted On ${server.name}" else "Sent Image To ${server.name}"
+                } else {
+                    "Could Not Reach ${server.name}"
+                }
+                showShareNotice(msg)
+                onComplete(ok, msg)
+            }
+        }, "FastControl-ShareImage").start()
+    }
+
+    fun release() {
+        mainHandler.removeCallbacks(clearPosterRunnable)
+        mainHandler.removeCallbacks(clearShareNoticeRunnable)
+        voiceObserverScope.cancel()
+        voiceCallManager.stopCall()
+        dictationController.release()
+        teardownActiveTransport(capturePoster = false, notifyHostStop = true)
+    }
+
+    // ---- ScreenOverlayCallbacks (Consumed By Opus LiveScreenOverlay) ----
+
+    override fun onAttachSurface(surface: Surface) {
+        attachedSurface = surface
+        decoder?.attachSurface(surface)
+        if (nativeHandle != 0L) {
+            submitNative {
+                val cur = nativeHandle
+                if (cur != 0L) ScreenNative.nativeClientRequestIdr(cur)
+            }
+        }
+    }
+
+    override fun onDetachSurface() {
+        attachedSurface = null
+        decoder?.detachSurface()
+    }
+
+    override fun onBack() {
+        closeScreen(capturePoster = true)
+    }
+
+    override fun onRetry() {
+        val params = lastOpenParams ?: return
+        openScreen(
+            serverId = params.serverId,
+            origin = params.origin,
+            preferredBaseUrl = params.preferredBaseUrl,
+            qualityPreset = params.qualityPreset,
+            targetFps = params.targetFps,
+            codec = params.codec,
+        )
+    }
+
+    override fun onToggleRotate() {
+        onRequestRotate()
+    }
+
+    override fun onToggleVoiceCall() {
+        if (_state.value.voiceCallActive) {
+            endVoiceCall()
+        } else {
+            startVoiceCallForServer(activeServer?.id ?: _state.value.serverId)
+        }
+    }
+
+    override fun onToggleDictation() {
+        if (_state.value.dictating) {
+            finishMacDictation()
+        } else {
+            startMacDictationForServer(activeServer?.id ?: _state.value.serverId)
+        }
+    }
+
+    override fun onPasteImage() {
+        onRequestImagePicker()
+    }
+
+    override fun onSendKey(macKeyCode: Int, modifiers: Int) {
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) {
+                ScreenNative.nativeClientSendKey(cur, macKeyCode, true, modifiers)
+                ScreenNative.nativeClientSendKey(cur, macKeyCode, false, modifiers)
+            }
+        }
+    }
+
+    override fun onSendText(text: String) {
+        if (text.isEmpty()) return
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) {
+                ScreenNative.nativeClientSendText(cur, bytes)
+            }
+        }
+    }
+
+    override fun onTouchMotion(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean {
+        touchEngine.updateViewSize(viewWidth, viewHeight)
+        return touchEngine.onTouchEvent(event)
+    }
+
+    override fun onSetMouseMode(mode: MouseMode) {
+        val prefs = ScreenClientPrefs(
+            mouseMode = mode,
+            cursorHighlight = _state.value.cursorHighlight,
+            dictationEngine = _state.value.dictationEngine,
+            autoSyncClipboard = autoSyncClipboard,
+        )
+        applyClientPrefs(prefs, pushToHost = true)
+    }
+
+    override fun onSetCursorHighlight(enabled: Boolean) {
+        val prefs = ScreenClientPrefs(
+            mouseMode = _state.value.mouseMode,
+            cursorHighlight = enabled,
+            dictationEngine = _state.value.dictationEngine,
+            autoSyncClipboard = autoSyncClipboard,
+        )
+        applyClientPrefs(prefs, pushToHost = true)
+    }
+
+    override fun onSetQuality(preset: Int, targetFps: Int, codec: String) {
+        val safePreset = preset.coerceIn(0, 2)
+        val safeFps = targetFps.coerceIn(15, 120)
+        val safeCodec = codec.lowercase().ifBlank { "hevc" }
+        val codecId = if (safeCodec == "h264" || safeCodec == "avc") {
+            MdConstants.CODEC_H264
+        } else {
+            MdConstants.CODEC_HEVC
+        }
+        val (w, h, bitrate) = streamProfileFor(safePreset, safeFps)
+        _state.update {
+            it.copy(
+                qualityPreset = safePreset,
+                targetFps = safeFps,
+                codec = safeCodec,
+            )
+        }
+        activeServer?.let { srv ->
+            activeHostMeta?.let { meta ->
+                val updated = meta.copy(
+                    preferredPreset = safePreset,
+                    preferredFps = safeFps,
+                    preferredCodec = safeCodec,
+                )
+                activeHostMeta = updated
+                runCatching { identityStore.upsertHostMeta(updated) }
+            }
+            lastOpenParams = lastOpenParams?.copy(
+                qualityPreset = safePreset,
+                targetFps = safeFps,
+                codec = safeCodec,
+            ) ?: OpenParams(srv.id, activeBaseUrl.ifBlank { null }, _state.value.origin, safePreset, safeFps, safeCodec)
+        }
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) {
+                ScreenNative.nativeClientSetStreamConfig(
+                    cur,
+                    w,
+                    h,
+                    safeFps,
+                    bitrate,
+                    codecId,
+                    safePreset,
+                    _state.value.activeWindowId.toInt(),
+                    false,
+                    true,
+                )
+                ScreenNative.nativeClientRequestIdr(cur)
+            }
+        }
+    }
+
+    override fun onFocusWindow(windowId: Long, crop: Boolean) {
+        val wid = windowId.toInt()
+        _state.update { it.copy(activeWindowId = windowId) }
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) {
+                ScreenNative.nativeClientSendFocusWindow(cur, wid, crop, true)
+                ScreenNative.nativeClientRequestIdr(cur)
+            }
+        }
+    }
+
+    override fun onResetZoom() {
+        touchEngine.resetZoom()
+    }
+
+    // ---- Internal Bootstrap, Connect, Teardown, And HTTP Helpers ----
+
+    private suspend fun bootstrapAndConnect(
+        attemptId: Long,
+        server: Server,
+        params: OpenParams,
+    ) {
+        try {
+            ScreenNative.ensureLoaded()
+            val seeds = identityStore.loadOrCreateIdentitySeeds()
+            val pubKeys = ScreenNative.nativeIdentityPublicKeys(seeds)
+                ?: throw IllegalStateException("Could Not Derive Client Keys")
+            if (pubKeys.size < 64) {
+                throw IllegalStateException("Invalid Client Key Size")
+            }
+            val clientX25519B64 = ScreenIdentityStore.encodeKeyB64(pubKeys.copyOfRange(0, 32))
+            val clientEd25519B64 = ScreenIdentityStore.encodeKeyB64(pubKeys.copyOfRange(32, 64))
+
+            val bootstrap = callScreenBootstrap(server, clientX25519B64, clientEd25519B64)
+            if (!attemptTracker.isCurrent(attemptId)) return
+
+            if (!bootstrap.available) {
+                val msg = when {
+                    bootstrap.screenRecordingMissing ->
+                        "Enable Screen Recording For FastControl On ${server.name}"
+                    bootstrap.errorMessage.isNotBlank() -> bootstrap.errorMessage
+                    else -> "Live Screen Is Unavailable On ${server.name}"
+                }
+                failSession(attemptId, "unavailable", msg)
+                return
+            }
+
+            activeBaseUrl = bootstrap.baseUrl
+            val meta = identityStore.upsertHostMeta(
+                ScreenHostMeta(
+                    serverId = server.id,
+                    hostX25519PkB64 = bootstrap.hostX25519PkB64,
+                    hostEd25519PkB64 = bootstrap.hostEd25519PkB64,
+                    udpPort = bootstrap.udpPort,
+                    lastHandshakeSeq = bootstrap.handshakeSeqFloor,
+                    preferredCodec = params.codec,
+                    preferredPreset = params.qualityPreset,
+                    preferredFps = params.targetFps,
+                ),
+            )
+            activeHostMeta = meta
+
+            val nextSeq = identityStore.reserveNextHandshakeSeq(server.id, bootstrap.handshakeSeqFloor)
+            val endpoints = buildEndpointsForServer(server, bootstrap.endpoints, meta.udpPort)
+            if (endpoints.isEmpty()) {
+                failSession(attemptId, "no_endpoint", "No Network Address Available For ${server.name}")
+                return
+            }
+
+            val codecId = if (params.codec == "h264" || params.codec == "avc") {
+                MdConstants.CODEC_H264
+            } else {
+                MdConstants.CODEC_HEVC
+            }
+            val (targetW, targetH, maxBitrate) = streamProfileFor(params.qualityPreset, params.targetFps)
+            val deviceName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
+
+            if (!attemptTracker.isCurrent(attemptId)) return
+
+            val createLatch = CountDownLatch(1)
+            var connectRc = -1
+            submitNative {
+                try {
+                    if (!attemptTracker.isCurrent(attemptId)) return@submitNative
+                    val handle = ScreenNative.nativeClientCreate(
+                        seeds,
+                        meta.hostX25519PkBytes(),
+                        deviceName,
+                        endpoints.map { it.host }.toTypedArray(),
+                        endpoints.map { it.port }.toIntArray(),
+                        endpoints.map { it.pathKind }.toIntArray(),
+                        targetW,
+                        targetH,
+                        params.targetFps,
+                        maxBitrate,
+                        codecId,
+                        params.qualityPreset,
+                        0,
+                        false,
+                        true,
+                        (nextSeq - 1L).coerceAtLeast(0L),
+                        nativeListener,
+                    )
+                    if (handle == 0L) {
+                        connectRc = -1
+                        return@submitNative
+                    }
+                    synchronized(lifecycleLock) {
+                        if (!attemptTracker.isCurrent(attemptId)) {
+                            ScreenNative.nativeClientStop(handle)
+                            ScreenNative.nativeClientDestroy(handle)
+                            return@submitNative
+                        }
+                        nativeHandle = handle
+                    }
+                    connectRc = ScreenNative.nativeClientConnect(handle)
+                    if (connectRc == 0 && attemptTracker.isCurrent(attemptId)) {
+                        val advancedSeq = ScreenNative.nativeClientGetHandshakeSeq(handle)
+                        runCatching { identityStore.advanceHandshakeSeq(server.id, advancedSeq) }
+                        ScreenNative.nativeClientSendWakeDisplay(handle)
+                        ScreenNative.nativeClientRequestWindowList(handle)
+                        ScreenNative.nativeClientRequestIdr(handle)
+                    }
+                } finally {
+                    createLatch.countDown()
+                }
+            }
+
+            createLatch.await(10, TimeUnit.SECONDS)
+            if (!attemptTracker.isCurrent(attemptId)) return
+
+            if (connectRc != 0) {
+                failSession(
+                    attemptId,
+                    "connect_failed",
+                    "Could Not Connect To Live Screen On ${server.name}",
+                )
+                return
+            }
+
+            startTelemetryLoop(attemptId)
+        } catch (ex: Throwable) {
+            Log.w(TAG, "Live Screen open failed", ex)
+            if (attemptTracker.isCurrent(attemptId)) {
+                failSession(
+                    attemptId,
+                    "bootstrap_failed",
+                    ex.message?.take(120)?.ifBlank { null } ?: "Could Not Open Live Screen",
+                )
+            }
+        }
+    }
+
+    private fun startTelemetryLoop(attemptId: Long) {
+        val scope = sessionScope ?: return
+        telemetryJob?.cancel()
+        telemetryJob = scope.launch {
+            while (isActive && attemptTracker.isCurrent(attemptId)) {
+                delay(TELEMETRY_POLL_MS)
+                val h = nativeHandle
+                if (h == 0L) break
+                val t = ScreenNative.nativeClientGetTelemetry(h) ?: continue
+                val fps = ((t.fpsX10 + 5) / 10).coerceAtLeast(0)
+                val latencyMs = ((t.rttUs + t.captureEncodeUs + t.decodeUs) / 1000).coerceAtLeast(0)
+                _state.update { cur ->
+                    if (!cur.visible) cur
+                    else cur.copy(
+                        fps = if (cur.phase == ScreenPhase.LIVE) fps else 0,
+                        latencyMs = if (cur.phase == ScreenPhase.LIVE) latencyMs else 0,
+                        videoWidth = if (t.videoWidth > 0) t.videoWidth else cur.videoWidth,
+                        videoHeight = if (t.videoHeight > 0) t.videoHeight else cur.videoHeight,
+                    )
+                }
+                emitScreenStateToWeb(force = false)
+            }
+        }
+    }
+
+    private fun scheduleAutoReconnect() {
+        val scope = sessionScope ?: return
+        val attemptId = attemptTracker.current()
+        if (reconnectJob?.isActive == true) return
+        reconnectJob = scope.launch {
+            var backoffMs = 500L
+            for (i in 0 until 4) {
+                delay(backoffMs)
+                if (!attemptTracker.isCurrent(attemptId) || !_state.value.visible) return@launch
+                if (_state.value.phase == ScreenPhase.LIVE) return@launch
+                val h = nativeHandle
+                if (h == 0L) return@launch
+                val rcLatch = CountDownLatch(1)
+                var rc = -1
+                submitNative {
+                    try {
+                        val cur = nativeHandle
+                        if (cur != 0L) {
+                            decoder?.resetForResume()
+                            rc = ScreenNative.nativeClientResume(cur, true)
+                            if (rc == 0) {
+                                ScreenNative.nativeClientRequestIdr(cur)
+                            }
+                        }
+                    } finally {
+                        rcLatch.countDown()
+                    }
+                }
+                rcLatch.await(4, TimeUnit.SECONDS)
+                if (rc == 0) return@launch
+                backoffMs = (backoffMs * 2L).coerceAtMost(4_000L)
+            }
+            if (attemptTracker.isCurrent(attemptId) && _state.value.visible && _state.value.phase != ScreenPhase.LIVE) {
+                failSession(attemptId, "disconnected", "Live Screen Connection Lost")
+            }
+        }
+    }
+
+    private fun failSession(attemptId: Long, code: String, message: String) {
+        if (!attemptTracker.isCurrent(attemptId)) return
+        val handleToFree: Long
+        val execToClose: ExecutorService?
+        val decToRelease: LowLatencyDecoder?
+        val scopeToCancel: CoroutineScope?
+        synchronized(lifecycleLock) {
+            handleToFree = nativeHandle
+            nativeHandle = 0L
+            execToClose = nativeExecutor
+            nativeExecutor = null
+            decToRelease = decoder
+            decoder = null
+            scopeToCancel = sessionScope
+            sessionScope = null
+        }
+        telemetryJob?.cancel(); telemetryJob = null
+        reconnectJob?.cancel(); reconnectJob = null
+        scopeToCancel?.cancel()
+        if (handleToFree != 0L) {
+            ScreenNative.nativeClientStop(handleToFree)
+        }
+        decToRelease?.detachSurface()
+        decToRelease?.release()
+        if (handleToFree != 0L) {
+            runAsyncCleanup(execToClose, handleToFree)
+        } else {
+            execToClose?.shutdown()
+        }
+        _state.update {
+            it.copy(
+                phase = ScreenPhase.FAILED,
+                firstFrameRendered = false,
+                fps = 0,
+                latencyMs = 0,
+                errorCode = code,
+                errorMessage = message,
+            )
+        }
+        emitScreenStateToWeb(force = true)
+    }
+
+    private fun teardownActiveTransport(capturePoster: Boolean, notifyHostStop: Boolean) {
+        attemptTracker.invalidate()
+        touchEngine.cancelTimers()
+
+        val poster = if (capturePoster && _state.value.visible && _state.value.firstFrameRendered) {
+            capturePosterBitmap(attachedSurface, _state.value.videoWidth, _state.value.videoHeight)
+        } else {
+            null
+        }
+
+        val serverToNotify: Server?
+        val baseToNotify: String
+        val handleToClose: Long
+        val decToRelease: LowLatencyDecoder?
+        val execToClose: ExecutorService?
+        val scopeToCancel: CoroutineScope?
+
+        synchronized(lifecycleLock) {
+            serverToNotify = activeServer
+            baseToNotify = activeBaseUrl
+            activeBaseUrl = ""
+            handleToClose = nativeHandle
+            nativeHandle = 0L
+            decToRelease = decoder
+            decoder = null
+            execToClose = nativeExecutor
+            nativeExecutor = null
+            scopeToCancel = sessionScope
+            sessionScope = null
+        }
+
+        telemetryJob?.cancel(); telemetryJob = null
+        reconnectJob?.cancel(); reconnectJob = null
+        scopeToCancel?.cancel()
+
+        // Unblock any in-flight nativeClientConnect/Resume immediately before teardown.
+        if (handleToClose != 0L) {
+            ScreenNative.nativeClientStop(handleToClose)
+        }
+
+        // Synchronously detach surface and release MediaCodec + HandlerThread + ADPF.
+        decToRelease?.detachSurface()
+        decToRelease?.release()
+
+        if (handleToClose != 0L) {
+            runAsyncCleanup(execToClose, handleToClose)
+        } else {
+            execToClose?.shutdown()
+        }
+
+        if (notifyHostStop && serverToNotify != null && baseToNotify.isNotBlank()) {
+            fireHostSessionDelete(serverToNotify, baseToNotify)
+        }
+
+        onKeepScreenOnChanged("screen", false)
+        onDisplayRefreshRateChanged(false)
+
+        _state.update {
+            it.copy(
+                visible = false,
+                phase = ScreenPhase.IDLE,
+                firstFrameRendered = false,
+                posterBitmap = poster,
+                fps = 0,
+                latencyMs = 0,
+                cursorVisible = false,
+                errorCode = "",
+                errorMessage = "",
+            )
+        }
+        emitScreenStateToWeb(force = true)
+
+        if (poster != null) {
+            mainHandler.removeCallbacks(clearPosterRunnable)
+            mainHandler.postDelayed(clearPosterRunnable, POSTER_CLEAR_DELAY_MS)
+        }
+    }
+
+    private fun runAsyncCleanup(exec: ExecutorService?, handle: Long) {
+        val cleanup = Runnable {
+            try {
+                inputRelease.releaseAll(
+                    sendMouseUp = { btn ->
+                        ScreenNative.nativeClientSendMouse(
+                            handle,
+                            MdConstants.MOUSE_UP_AT_CURSOR,
+                            btn,
+                            1,
+                            0,
+                            0,
+                            0,
+                        )
+                    },
+                    sendKeyUp = { key ->
+                        ScreenNative.nativeClientSendKey(handle, key, false, 0)
+                    },
+                )
+                ScreenNative.nativeClientDisconnect(handle)
+                ScreenNative.nativeClientDestroy(handle)
+            } finally {
+                exec?.shutdown()
+            }
+        }
+        val submitted = exec?.let { runCatching { it.execute(cleanup); true }.getOrDefault(false) } ?: false
+        if (!submitted) {
+            Thread(cleanup, "FastControl-ScreenCleanup").start()
+        }
+    }
+
+    private fun releaseHeldInputsOnNative() {
+        if (!inputRelease.hasHeldInputs()) return
+        submitNative {
+            val cur = nativeHandle
+            if (cur == 0L) return@submitNative
+            inputRelease.releaseAll(
+                sendMouseUp = { btn ->
+                    ScreenNative.nativeClientSendMouse(cur, MdConstants.MOUSE_UP_AT_CURSOR, btn, 1, 0, 0, 0)
+                },
+                sendKeyUp = { key ->
+                    ScreenNative.nativeClientSendKey(cur, key, false, 0)
+                },
+            )
+        }
+    }
+
+    private fun capturePosterBitmap(surface: Surface?, videoW: Int, videoH: Int): Bitmap? {
+        if (surface == null || !surface.isValid) return null
+        val srcW = if (videoW > 0) videoW else 1280
+        val srcH = if (videoH > 0) videoH else 720
+        val scale = minOf(1f, 720f / maxOf(srcW, srcH).toFloat())
+        val dstW = (srcW * scale).roundToInt().coerceAtLeast(64)
+        val dstH = (srcH * scale).roundToInt().coerceAtLeast(64)
+
+        val bmp = runCatching { Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888) }.getOrNull()
+            ?: return null
+        val thread = HandlerThread("FastControl-PosterCopy").apply { start() }
+        val latch = CountDownLatch(1)
+        var copyResult = PixelCopy.ERROR_UNKNOWN
+        try {
+            PixelCopy.request(
+                surface,
+                bmp,
+                { res ->
+                    copyResult = res
+                    latch.countDown()
+                },
+                Handler(thread.looper),
+            )
+            val completed = latch.await(POSTER_COPY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            return if (completed && copyResult == PixelCopy.SUCCESS) {
+                bmp
+            } else {
+                bmp.recycle()
+                null
+            }
+        } catch (_: Throwable) {
+            bmp.recycle()
+            return null
+        } finally {
+            thread.quitSafely()
+        }
+    }
+
+    private data class BootstrapResponse(
+        val available: Boolean,
+        val baseUrl: String,
+        val udpPort: Int,
+        val hostX25519PkB64: String,
+        val hostEd25519PkB64: String,
+        val endpoints: List<ScreenEndpoint>,
+        val handshakeSeqFloor: Long,
+        val screenRecordingMissing: Boolean,
+        val errorMessage: String,
+    )
+
+    private fun callScreenBootstrap(
+        server: Server,
+        clientX25519B64: String,
+        clientEd25519B64: String,
+    ): BootstrapResponse {
+        val payload = JSONObject()
+            .put("clientX25519Pk", clientX25519B64)
+            .put("clientEd25519Pk", clientEd25519B64)
+            .put("deviceName", Build.MODEL?.ifBlank { "Android" } ?: "Android")
+            .toString()
+
+        val client = RelayTLS.client(server, HttpClients.shared)
+            .newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+
+        var lastError = "Could Not Reach ${server.name}"
+        for (base in orderedHttpUrls(server)) {
+            val req = Request.Builder()
+                .url("$base/api/screen/bootstrap")
+                .header("Authorization", "Bearer ${server.token}")
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    val json = runCatching { JSONObject(bodyStr) }.getOrNull() ?: JSONObject()
+                    if (!resp.isSuccessful) {
+                        lastError = json.optString("error").ifBlank { "HTTP ${resp.code}" }
+                        if (resp.code == 401 || resp.code == 403) {
+                            return BootstrapResponse(
+                                available = false,
+                                baseUrl = base,
+                                udpPort = MdConstants.DEFAULT_PORT,
+                                hostX25519PkB64 = "",
+                                hostEd25519PkB64 = "",
+                                endpoints = emptyList(),
+                                handshakeSeqFloor = 0L,
+                                screenRecordingMissing = false,
+                                errorMessage = "Reconnect To ${server.name} And Try Again",
+                            )
+                        }
+                        return@use
+                    }
+                    val perms = json.optJSONObject("permissions")
+                    val screenPerm = perms?.optBoolean("screenRecording", true) ?: true
+                    val available = json.optBoolean("available", false)
+                    val hostPk = json.optString("hostX25519Pk").trim()
+                    if (!available || hostPk.isEmpty()) {
+                        return BootstrapResponse(
+                            available = false,
+                            baseUrl = base,
+                            udpPort = json.optInt("udpPort", MdConstants.DEFAULT_PORT),
+                            hostX25519PkB64 = hostPk,
+                            hostEd25519PkB64 = json.optString("hostEd25519Pk"),
+                            endpoints = emptyList(),
+                            handshakeSeqFloor = json.optLong("handshakeSeqFloor", 0L),
+                            screenRecordingMissing = !screenPerm,
+                            errorMessage = json.optString("error"),
+                        )
+                    }
+                    val udpPort = json.optInt("udpPort", MdConstants.DEFAULT_PORT).coerceIn(1, 65535)
+                    val eps = ArrayList<ScreenEndpoint>()
+                    val arr = json.optJSONArray("endpoints")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            val host = item.optString("host").trim()
+                            if (host.isEmpty()) continue
+                            val port = item.optInt("port", udpPort).coerceIn(1, 65535)
+                            val kind = ScreenEndpointBuilder.parsePathKind(item.optString("kind"))
+                            eps.add(ScreenEndpoint(host, port, kind))
+                        }
+                    }
+                    return BootstrapResponse(
+                        available = true,
+                        baseUrl = base,
+                        udpPort = udpPort,
+                        hostX25519PkB64 = hostPk,
+                        hostEd25519PkB64 = json.optString("hostEd25519Pk"),
+                        endpoints = eps,
+                        handshakeSeqFloor = json.optLong("handshakeSeqFloor", 0L).coerceAtLeast(0L),
+                        screenRecordingMissing = false,
+                        errorMessage = "",
+                    )
+                }
+            } catch (ex: Exception) {
+                lastError = ex.message ?: lastError
+            }
+        }
+        throw IllegalStateException(lastError)
+    }
+
+    private fun fireHostSessionDelete(server: Server, baseUrl: String) {
+        Thread({
+            runCatching {
+                val client = RelayTLS.client(server, HttpClients.shared)
+                    .newBuilder()
+                    .connectTimeout(2, TimeUnit.SECONDS)
+                    .readTimeout(2, TimeUnit.SECONDS)
+                    .build()
+                val req = Request.Builder()
+                    .url("${baseUrl.trimEnd('/')}/api/screen/session")
+                    .header("Authorization", "Bearer ${server.token}")
+                    .delete()
+                    .build()
+                client.newCall(req).execute().close()
+            }
+        }, "FastControl-ScreenDelete").start()
+    }
+
+    private fun applyClientPrefs(
+        prefs: ScreenClientPrefs,
+        pushToHost: Boolean,
+        explicitServerId: String? = null,
+        extraHostObj: JSONObject? = null,
+    ) {
+        autoSyncClipboard = prefs.autoSyncClipboard
+        touchEngine.mouseMode = prefs.mouseMode
+        identityStore.saveClientPrefs(prefs)
+        _state.update {
+            it.copy(
+                mouseMode = prefs.mouseMode,
+                cursorHighlight = prefs.cursorHighlight,
+                dictationEngine = prefs.dictationEngine,
+            )
+        }
+        val prefsJson = prefs.toJson()
+        mainHandler.post { onEmitWebPrefs(prefsJson) }
+
+        if (pushToHost) {
+            val server = resolveServer(explicitServerId ?: activeServer?.id)
+            if (server != null) {
+                val body = JSONObject()
+                    .put("autoSyncClipboard", prefs.autoSyncClipboard)
+                    .put("cursorHighlightGlow", prefs.cursorHighlight)
+                    .put("mouseMode", if (prefs.mouseMode == MouseMode.DIRECT) "direct" else "trackpad")
+                    .put(
+                        "sttProvider",
+                        when (prefs.dictationEngine) {
+                            DictationEngine.PARAKEET -> "parakeet"
+                            DictationEngine.WHISPER -> "whisper"
+                            DictationEngine.ANDROID -> "android"
+                        },
+                    )
+                val freefallProvider = extraHostObj?.optString("freefallProvider").orEmpty().trim()
+                if (freefallProvider.isNotEmpty()) {
+                    body.put("freefallProvider", freefallProvider)
+                }
+                Thread({
+                    postDormantBytes(
+                        server = server,
+                        path = "/api/control-panel/settings",
+                        contentType = "application/json; charset=utf-8",
+                        body = body.toString().toByteArray(Charsets.UTF_8),
+                    )
+                }, "FastControl-SyncSettings").start()
+            }
+        }
+    }
+
+    private fun dispatchVoiceTask(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val liveHandle = nativeHandle
+        if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE) {
+            val payload = JSONObject().put("text", trimmed).toString().toByteArray(Charsets.UTF_8)
+            submitNative {
+                val cur = nativeHandle
+                if (cur != 0L) ScreenNative.nativeClientSendFreefallTask(cur, payload)
+            }
+            return
+        }
+        val server = resolveServer(voiceTargetServerId.ifBlank { activeServer?.id }) ?: return
+        val body = JSONObject().put("text", trimmed).toString().toByteArray(Charsets.UTF_8)
+        Thread({
+            postDormantBytes(server, "/api/voice/task", "application/json; charset=utf-8", body)
+        }, "FastControl-VoiceTask").start()
+    }
+
+    private fun dispatchVoiceStop() {
+        val liveHandle = nativeHandle
+        if (liveHandle != 0L && _state.value.visible) {
+            submitNative {
+                val cur = nativeHandle
+                if (cur != 0L) ScreenNative.nativeClientSendFreefallStop(cur)
+            }
+            return
+        }
+        val server = resolveServer(voiceTargetServerId.ifBlank { activeServer?.id }) ?: return
+        Thread({
+            postDormantBytes(server, "/api/voice/stop", "application/json; charset=utf-8", ByteArray(0))
+        }, "FastControl-VoiceStop").start()
+    }
+
+    private fun uploadHttpDictate(wavFile: File, engine: DictationEngine): Boolean {
+        val server = resolveServer(voiceTargetServerId.ifBlank { activeServer?.id }) ?: return false
+        val engineParam = if (engine == DictationEngine.WHISPER) "whisper" else "parakeet"
+        val client = RelayTLS.client(server, HttpClients.voice)
+        for (base in orderedHttpUrls(server)) {
+            val req = Request.Builder()
+                .url("$base/api/voice/dictate?engine=$engineParam")
+                .header("Authorization", "Bearer ${server.token}")
+                .post(wavFile.asRequestBody("audio/wav".toMediaType()))
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) return true
+                    if (resp.code == 401 || resp.code == 403) return false
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun postDormantBytes(
+        server: Server,
+        path: String,
+        contentType: String,
+        body: ByteArray,
+    ): Boolean {
+        val client = RelayTLS.client(server, HttpClients.shared)
+            .newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .build()
+        val mediaType = contentType.toMediaType()
+        for (base in orderedHttpUrls(server)) {
+            val req = Request.Builder()
+                .url("$base$path")
+                .header("Authorization", "Bearer ${server.token}")
+                .post(body.toRequestBody(mediaType))
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) return true
+                    if (resp.code == 401 || resp.code == 403) return false
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
+    }
+
+    private fun decodeBoundedJpeg(uri: Uri): ByteArray? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        appContext.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, bounds)
+        }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 2048) {
+            sample *= 2
+        }
+        val decoded = appContext.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        } ?: return null
+
+        var scaled: Bitmap? = null
+        try {
+            val maxDim = maxOf(decoded.width, decoded.height)
+            val target = if (maxDim > 2048) {
+                val ratio = 2048f / maxDim.toFloat()
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * ratio).roundToInt().coerceAtLeast(1),
+                    (decoded.height * ratio).roundToInt().coerceAtLeast(1),
+                    true,
+                ).also { scaled = it }
+            } else {
+                decoded
+            }
+            var quality = 86
+            while (quality >= 40) {
+                val baos = ByteArrayOutputStream()
+                if (!target.compress(Bitmap.CompressFormat.JPEG, quality, baos)) return null
+                val bytes = baos.toByteArray()
+                if (bytes.size <= MdConstants.MAX_CTRL_IMAGE_BYTES) return bytes
+                quality -= 12
+            }
+            return null
+        } finally {
+            if (scaled != null && scaled !== decoded) {
+                scaled?.recycle()
+            }
+            decoded.recycle()
+        }
+    }
+
+    private fun buildEndpointsForServer(
+        server: Server,
+        bootstrapEndpoints: List<ScreenEndpoint>,
+        udpPort: Int,
+    ): List<ScreenEndpoint> {
+        val discovered = RelayDiscovery.snapshotForSavedServers(appContext)
+            .firstOrNull { it.serverId == server.id }
+        val discoveredHost = discovered?.url?.toHttpUrlOrNull()?.host
+        val port = if (discovered != null && discovered.udpPort in 1..65535) {
+            discovered.udpPort
+        } else {
+            udpPort
+        }
+        return ScreenEndpointBuilder.build(
+            bootstrapEndpoints = bootstrapEndpoints,
+            serverUrls = server.urls,
+            discoveredLanHost = discoveredHost,
+            udpPort = port,
+        )
+    }
+
+    private fun orderedHttpUrls(server: Server): List<String> {
+        val out = LinkedHashSet<String>()
+        if (activeServer?.id == server.id && activeBaseUrl.isNotBlank()) {
+            out.add(activeBaseUrl.trimEnd('/'))
+        }
+        RelayDiscovery.snapshotForSavedServers(appContext)
+            .firstOrNull { it.serverId == server.id }
+            ?.let { out.add(it.url.trimEnd('/')) }
+        for (u in server.urls) {
+            out.add(u.trimEnd('/'))
+        }
+        return out.toList()
+    }
+
+    private fun resolveServer(serverId: String?): Server? {
+        val servers = Store.servers(appContext)
+        if (servers.isEmpty()) return null
+        val wanted = serverId?.trim().orEmpty()
+        if (wanted.isNotEmpty()) {
+            servers.firstOrNull { it.id == wanted }?.let { return it }
+        }
+        val active = UiState.activeServer
+        if (active.isNotEmpty()) {
+            servers.firstOrNull { it.id == active }?.let { return it }
+        }
+        return servers.first()
+    }
+
+    private fun submitNative(block: () -> Unit) {
+        val exec = nativeExecutor ?: return
+        runCatching { exec.execute(block) }
+    }
+
+    private fun showShareNotice(message: String) {
+        mainHandler.post {
+            _state.update { it.copy(shareNotice = message) }
+            mainHandler.removeCallbacks(clearShareNoticeRunnable)
+            mainHandler.postDelayed(clearShareNoticeRunnable, 2_400L)
+        }
+    }
+
+    private fun buildScreenStateJson(): JSONObject {
+        val s = _state.value
+        val phaseStr = when (s.phase) {
+            ScreenPhase.IDLE -> "idle"
+            ScreenPhase.OPENING -> "opening"
+            ScreenPhase.LIVE -> "live"
+            ScreenPhase.RECONNECTING -> "reconnecting"
+            ScreenPhase.CLOSING -> "closing"
+            ScreenPhase.FAILED -> "failed"
+        }
+        return JSONObject()
+            .put("v", 1)
+            .put("server", s.serverId)
+            .put("covered", s.visible)
+            .put("phase", phaseStr)
+            .put("fps", if (s.phase == ScreenPhase.LIVE) s.fps else 0)
+            .put("latencyMs", if (s.phase == ScreenPhase.LIVE) s.latencyMs else 0)
+            .put(
+                "error",
+                if (s.errorMessage.isNotBlank()) {
+                    JSONObject()
+                        .put("code", s.errorCode)
+                        .put("message", s.errorMessage)
+                } else {
+                    JSONObject.NULL
+                },
+            )
+    }
+
+    private fun emitScreenStateToWeb(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastWebStateEmitMs < 450L) return
+        lastWebStateEmitMs = now
+        val payload = buildScreenStateJson()
+        mainHandler.post { onEmitWebScreenState(payload) }
+    }
+
+    private fun emitVoiceStateToWeb() {
+        val s = _state.value
+        val payload = JSONObject()
+            .put("v", 1)
+            .put("server", voiceTargetServerId.ifBlank { s.serverId })
+            .put("active", s.voiceCallActive)
+            .put("listening", s.voiceCallListening)
+            .put("running", s.voiceCallRunning)
+            .put("text", s.voiceCallText)
+        mainHandler.post { onEmitWebVoiceState(payload) }
+    }
+
+    private fun streamProfileFor(preset: Int, targetFps: Int): Triple<Int, Int, Int> = when (preset) {
+        MdConstants.QUALITY_CRISP_TEXT -> Triple(2560, 1600, if (targetFps >= 90) 32_000 else 24_000)
+        MdConstants.QUALITY_LOW_BANDWIDTH -> Triple(1440, 900, 6_000)
+        else -> Triple(1920, 1200, if (targetFps >= 90) 20_000 else 14_000)
+    }
+
+    companion object {
+        private const val TAG = "FastControlScreen"
+        private const val TELEMETRY_POLL_MS = 500L
+        private const val POSTER_COPY_TIMEOUT_MS = 50L
+        private const val POSTER_CLEAR_DELAY_MS = 380L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
