@@ -830,7 +830,6 @@ window.onSwarmReconnect = (connection) => {
 function renderSwarmHeader() {
   const titleEl = $("swarm-title");
   const subEl = $("swarm-sub");
-  const liveEl = $("swarm-live-pill");
   const boardN = $("swarm-tab-board-n");
   const membersN = $("swarm-tab-members-n");
   if (!titleEl || !subEl) return;
@@ -843,8 +842,7 @@ function renderSwarmHeader() {
   titleEl.textContent = data?.title || fallbackTitle || "Swarm";
 
   if (!data) {
-    subEl.textContent = "";
-    if (liveEl) liveEl.classList.add("hidden");
+    subEl.innerHTML = "";
     if (boardN) boardN.textContent = "";
     if (membersN) membersN.textContent = "";
     return;
@@ -855,10 +853,9 @@ function renderSwarmHeader() {
   const aliveCount = members.filter((m) => !m.killed).length;
   const postTotal = data.headSeq || (data.board?.length || 0);
   const memberWord = members.length === 1 ? "Member" : "Members";
-  subEl.textContent = working > 0
-    ? `${working} Working, ${members.length} ${memberWord}`
-    : `${members.length} ${memberWord}`;
-  if (liveEl) liveEl.classList.toggle("hidden", working === 0);
+  subEl.innerHTML = working > 0
+    ? `<span class="swarm-sub-live"><span class="dot live-run" aria-hidden="true"></span>Live</span><span>${working} Working, ${members.length} ${memberWord}</span>`
+    : `<span>${members.length} ${memberWord}</span>`;
   if (boardN) boardN.textContent = postTotal > 0 ? String(postTotal) : "";
   if (membersN) membersN.textContent = aliveCount > 0 ? String(aliveCount) : (members.length ? String(members.length) : "");
 }
@@ -1297,18 +1294,20 @@ function renderMembersHTML(data, derived) {
 
 function computeGraphLayout(data, derived) {
   const members = data.members || [];
-  const W = 360;
-  const H = 300;
-  const cx = W / 2;
-  const cy = H / 2;
-
   const coord = members.find((m) => m.role === "coordinator" || m.name === "coordinator") || null;
   const others = members.filter((m) => m !== coord);
-  // Put active/team workers first and observers last so layout feels balanced
   const ordered = [
     ...others.filter((m) => !isMemberObserver(m)).sort((a, b) => a.name.localeCompare(b.name)),
     ...others.filter((m) => isMemberObserver(m)).sort((a, b) => a.name.localeCompare(b.name)),
   ];
+
+  const W = 360;
+  const n = ordered.length;
+  const useStaggeredHive = n > 6;
+  const rows = Math.ceil(n / 2);
+  const H = useStaggeredHive ? Math.max(360, 118 + rows * 68 + 46) : 300;
+  const cx = W / 2;
+  const cy = useStaggeredHive ? 46 : H / 2;
 
   const nodes = [];
   if (coord) {
@@ -1317,7 +1316,7 @@ function computeGraphLayout(data, derived) {
       name: coord.name,
       slot: memberColorSlot(coord.name, derived.colorMap),
       x: cx,
-      y: ordered.length ? cy : cy,
+      y: cy,
       r: 22,
       isCoord: true,
       working: isMemberWorking(coord),
@@ -1326,25 +1325,47 @@ function computeGraphLayout(data, derived) {
     });
   }
 
-  const n = ordered.length;
-  const rx = n <= 4 ? 114 : 124;
-  const ry = n <= 4 ? 92 : 102;
-  ordered.forEach((m, idx) => {
-    const angle = -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, n);
-    const task = derived.taskByName.get(m.name);
-    nodes.push({
-      member: m,
-      name: m.name,
-      slot: memberColorSlot(m.name, derived.colorMap),
-      x: Math.round((cx + rx * Math.cos(angle)) * 10) / 10,
-      y: Math.round((cy + ry * Math.sin(angle)) * 10) / 10,
-      r: 18,
-      isCoord: false,
-      working: isMemberWorking(m),
-      done: task?.status === "done" || m.killed,
-      err: isMemberError(m) || isMemberNeedsInput(m),
+  if (useStaggeredHive) {
+    // 2 clean staggered columns below Coordinator: zero label collision even for 12-20 workers at 360dp.
+    ordered.forEach((m, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const task = derived.taskByName.get(m.name);
+      const x = col === 0 ? 88 : 272;
+      const y = 120 + row * 68 + (col === 1 ? 22 : 0);
+      nodes.push({
+        member: m,
+        name: m.name,
+        slot: memberColorSlot(m.name, derived.colorMap),
+        x,
+        y,
+        r: 18,
+        isCoord: false,
+        working: isMemberWorking(m),
+        done: task?.status === "done" || m.killed,
+        err: isMemberError(m) || isMemberNeedsInput(m),
+      });
     });
-  });
+  } else {
+    const rx = n <= 4 ? 104 : 112;
+    const ry = n <= 4 ? 88 : 96;
+    ordered.forEach((m, idx) => {
+      const angle = -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, n);
+      const task = derived.taskByName.get(m.name);
+      nodes.push({
+        member: m,
+        name: m.name,
+        slot: memberColorSlot(m.name, derived.colorMap),
+        x: Math.round((cx + rx * Math.cos(angle)) * 10) / 10,
+        y: Math.round((cy + ry * Math.sin(angle)) * 10) / 10,
+        r: 18,
+        isCoord: false,
+        working: isMemberWorking(m),
+        done: task?.status === "done" || m.killed,
+        err: isMemberError(m) || isMemberNeedsInput(m),
+      });
+    });
+  }
 
   const byNode = new Map(nodes.map((nd) => [nd.name, nd]));
   const edges = [];
@@ -1501,7 +1522,7 @@ function renderGraphHTML(data, derived) {
 
   return `<div class="swarm-graph-wrap">
     <div class="swarm-graph-stage" id="swarm-graph-stage">
-      <div class="swarm-graph-canvas">
+      <div class="swarm-graph-canvas" style="aspect-ratio:${layout.W} / ${layout.H}">
         <svg class="swarm-graph-svg" viewBox="0 0 ${layout.W} ${layout.H}" preserveAspectRatio="none" aria-hidden="true">
           <g class="swarm-edges">${edgesSVG}</g>
           <g class="swarm-sparks">${sparksSVG}</g>
