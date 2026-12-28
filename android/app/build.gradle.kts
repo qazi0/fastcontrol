@@ -29,8 +29,8 @@ android {
         applicationId = "net.siraj.fastcontrol"
         minSdk = 26
         targetSdk = 36
-        versionCode = 146
-        versionName = "0.2.35"
+        versionCode = 147
+        versionName = "0.3.0"
     }
 
     signingConfigs {
