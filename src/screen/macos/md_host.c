@@ -46,10 +46,16 @@ struct ScreenHost {
     bool has_seen_session_meta;
 
     _Atomic uint32_t raised_window_id;
+    _Atomic uint64_t effective_focus_packed;
     _Atomic bool want_capture;
     _Atomic bool connected;
     _Atomic bool stop_bg;
     _Atomic bool auto_sync_clipboard;
+    _Atomic bool pending_idr;
+    _Atomic bool pending_reconfig;
+    _Atomic bool pending_focus;
+    _Atomic uint32_t pending_bitrate_kbps;
+    _Atomic uint32_t pending_bitrate_fps;
     _Atomic uint64_t last_video_frame_us;
     _Atomic uint64_t last_cursor_packed;
 
@@ -128,21 +134,23 @@ static void host_send_cursor_if_changed(ScreenHost *sh,
     }
 }
 
+static void host_publish_effective_focus(ScreenHost *sh, uint32_t cropped_wid, bool is_cropped) {
+    if (!sh) return;
+    uint64_t packed = (is_cropped && cropped_wid != 0u)
+                          ? ((1ULL << 32) | (uint64_t)cropped_wid)
+                          : 0ULL;
+    atomic_store_explicit(&sh->effective_focus_packed, packed, memory_order_release);
+}
+
 static void host_sync_effective_telemetry_meta(ScreenHost *sh,
                                                uint32_t *out_focused_wid,
                                                uint32_t *out_cropped_wid,
                                                bool *out_cropped) {
-    uint32_t cropped_wid = 0u;
-    bool is_cropped = false;
-    pthread_mutex_lock(&sh->lock);
-    if (sh->capture != NULL) {
-        md_capture_get_effective_focus(sh->capture, &cropped_wid, &is_cropped);
-    }
-    pthread_mutex_unlock(&sh->lock);
-
-    if (!is_cropped) {
-        cropped_wid = 0u;
-    }
+    /* Lock-free atomic read: VideoToolbox callback threads MUST NEVER acquire sh->lock
+     * or pipe->lock, preventing AB-BA-CA deadlock with md_io_thread_main and SCStream. */
+    uint64_t packed = atomic_load_explicit(&sh->effective_focus_packed, memory_order_acquire);
+    bool is_cropped = ((packed >> 32) != 0ULL);
+    uint32_t cropped_wid = is_cropped ? (uint32_t)(packed & 0xFFFFFFFFULL) : 0u;
     uint32_t raised_wid = atomic_load_explicit(&sh->raised_window_id, memory_order_acquire);
     uint32_t focused_wid = (cropped_wid != 0u) ? cropped_wid : raised_wid;
 
@@ -276,12 +284,8 @@ static void host_on_idr_requested(void *user_ctx) {
     }
     host_release_inputs_if_resumed(sh);
     md_macos_wake_display();
-    pthread_mutex_lock(&sh->lock);
-    MdCapturePipeline *cap = sh->capture;
-    if (cap) {
-        (void)md_capture_force_keyframe(cap);
-    }
-    pthread_mutex_unlock(&sh->lock);
+    atomic_store_explicit(&sh->pending_idr, true, memory_order_release);
+    sh_wake_bg(sh);
 }
 
 static void host_on_bitrate_target(void *user_ctx, uint32_t target_kbps, uint32_t target_fps) {
@@ -289,11 +293,9 @@ static void host_on_bitrate_target(void *user_ctx, uint32_t target_kbps, uint32_
     if (!sh) {
         return;
     }
-    pthread_mutex_lock(&sh->lock);
-    if (sh->capture) {
-        (void)md_capture_set_bitrate(sh->capture, target_kbps, target_fps);
-    }
-    pthread_mutex_unlock(&sh->lock);
+    atomic_store_explicit(&sh->pending_bitrate_kbps, target_kbps, memory_order_release);
+    atomic_store_explicit(&sh->pending_bitrate_fps, target_fps, memory_order_release);
+    sh_wake_bg(sh);
 }
 
 static void host_on_session_state(void *user_ctx,
@@ -442,11 +444,7 @@ static void host_handle_ctrl(void *user_ctx,
             if (md_input_decode_mouse(payload, payload_len, &ev) == MD_OK) {
                 uint32_t cropped_wid = 0u;
                 bool is_cropped = false;
-                pthread_mutex_lock(&sh->lock);
-                if (sh->capture) {
-                    md_capture_get_effective_focus(sh->capture, &cropped_wid, &is_cropped);
-                }
-                pthread_mutex_unlock(&sh->lock);
+                host_sync_effective_telemetry_meta(sh, NULL, &cropped_wid, &is_cropped);
                 (void)md_macos_inject_mouse(&ev, cropped_wid, is_cropped);
                 host_send_cursor_if_changed(sh, cropped_wid, is_cropped, false);
             }
@@ -511,32 +509,12 @@ static void host_handle_ctrl(void *user_ctx,
                                              : cur_codec;
                 sh->stream_cfg = cfg;
                 sh->stream_cfg.codec = req_codec;
-                if (sh->capture != NULL) {
-                    MdStatus reconf_st = md_capture_reconfigure(sh->capture,
-                                                                req_codec,
-                                                                cfg.target_width,
-                                                                cfg.target_height,
-                                                                cfg.target_fps,
-                                                                (uint32_t)cfg.max_bitrate_kbps);
-                    MdVideoCodec eff_codec = md_capture_get_effective_codec(sh->capture);
-                    if (reconf_st == MD_OK) {
-                        sh->stream_cfg.codec = eff_codec;
-                    }
-                    if (sh->transport) {
-                        md_transport_host_set_active_codec(sh->transport, eff_codec);
-                    }
-                    uint32_t cur_wid = 0u;
-                    bool cur_cropped = false;
-                    md_capture_get_effective_focus(sh->capture, &cur_wid, &cur_cropped);
-                    bool req_crop = (cfg.crop_to_window != 0u) && (cfg.focus_window_id != 0u);
-                    uint32_t req_wid = req_crop ? cfg.focus_window_id : 0u;
-                    if (req_wid != cur_wid || req_crop != cur_cropped) {
-                        (void)md_capture_set_focus_window(sh->capture, req_wid, req_crop);
-                    }
-                } else if (sh->transport) {
+                pthread_mutex_unlock(&sh->lock);
+                if (sh->transport) {
                     md_transport_host_set_active_codec(sh->transport, req_codec);
                 }
-                pthread_mutex_unlock(&sh->lock);
+                atomic_store_explicit(&sh->pending_reconfig, true, memory_order_release);
+                sh_wake_bg(sh);
             }
             break;
         }
@@ -677,6 +655,7 @@ static void host_destroy_capture_locked_release(ScreenHost *sh) {
     MdCapturePipeline *cap = sh->capture;
     sh->capture = NULL;
     pthread_mutex_unlock(&sh->lock);
+    host_publish_effective_focus(sh, 0u, false);
     if (cap != NULL) {
         md_capture_destroy(cap);
     }
@@ -696,19 +675,24 @@ static void *host_bg_thread_main(void *arg) {
         uint64_t now_us = md_now_us();
         bool want_cap = atomic_load_explicit(&sh->want_capture, memory_order_acquire);
         bool is_conn = atomic_load_explicit(&sh->connected, memory_order_acquire);
-        bool has_cap = false;
-        bool is_running = false;
 
         pthread_mutex_lock(&sh->lock);
-        has_cap = (sh->capture != NULL);
-        is_running = has_cap && md_capture_is_running(sh->capture);
+        MdCapturePipeline *cap = sh->capture;
         MdStreamConfig cfg_snap = sh->stream_cfg;
         pthread_mutex_unlock(&sh->lock);
 
-        /* 1. Strict lazy ScreenCaptureKit + VideoToolbox lifecycle: 0 retained GPU/VT objects when idle. */
+        bool has_cap = (cap != NULL);
+        bool is_running = has_cap && md_capture_is_running(cap);
+
+        /* 1. Strict lazy ScreenCaptureKit + VideoToolbox lifecycle: bg_thread is sole owner
+         * of md_capture_* calls (zero sh->lock held across md_capture_* -> zero deadlock). */
         if (want_cap && !is_running) {
             if (now_us >= next_retry_us) {
                 if (!has_cap) {
+                    /* Consume any pre-start config snapshot; new requests arriving during startup
+                     * will re-arm pending_reconfig and wake bg_thread on the next iteration. */
+                    atomic_store_explicit(&sh->pending_reconfig, false, memory_order_release);
+                    atomic_store_explicit(&sh->pending_idr, false, memory_order_release);
                     MdCapturePipeline *new_cap = NULL;
                     if (md_capture_create(cfg_snap.codec,
                                           cfg_snap.target_width,
@@ -720,24 +704,21 @@ static void *host_bg_thread_main(void *arg) {
                                           &new_cap) == MD_OK) {
                         pthread_mutex_lock(&sh->lock);
                         sh->capture = new_cap;
-                        has_cap = true;
                         pthread_mutex_unlock(&sh->lock);
+                        cap = new_cap;
+                        has_cap = true;
                     }
                 }
-                MdStatus start_st = MD_ERR_IO;
-                if (has_cap) {
-                    pthread_mutex_lock(&sh->lock);
-                    MdCapturePipeline *cap = sh->capture;
-                    pthread_mutex_unlock(&sh->lock);
-                    start_st = md_capture_start(cap);
-                }
+                MdStatus start_st = has_cap ? md_capture_start(cap) : MD_ERR_IO;
                 if (start_st == MD_OK) {
-                    pthread_mutex_lock(&sh->lock);
-                    MdCapturePipeline *cap = sh->capture;
-                    pthread_mutex_unlock(&sh->lock);
-                    if (cap) {
-                        (void)md_capture_force_keyframe(cap);
+                    uint32_t cur_wid = 0u;
+                    bool cur_cropped = false;
+                    md_capture_get_effective_focus(cap, &cur_wid, &cur_cropped);
+                    host_publish_effective_focus(sh, cur_wid, cur_cropped);
+                    if (sh->transport) {
+                        md_transport_host_set_active_codec(sh->transport, md_capture_get_effective_codec(cap));
                     }
+                    (void)md_capture_force_keyframe(cap);
                     retry_backoff_us = 250000u;
                     next_retry_us = 0u;
                     is_running = true;
@@ -748,11 +729,63 @@ static void *host_bg_thread_main(void *arg) {
                     }
                 }
             }
+        } else if (want_cap && is_running && cap != NULL) {
+            /* Drain pending reconfigure, focus, bitrate, and IDR requests without holding sh->lock. */
+            if (atomic_exchange_explicit(&sh->pending_reconfig, false, memory_order_acq_rel)) {
+                MdStatus reconf_st = md_capture_reconfigure(cap,
+                                                            cfg_snap.codec,
+                                                            cfg_snap.target_width,
+                                                            cfg_snap.target_height,
+                                                            cfg_snap.target_fps,
+                                                            (uint32_t)cfg_snap.max_bitrate_kbps);
+                MdVideoCodec eff_codec = md_capture_get_effective_codec(cap);
+                if (reconf_st == MD_OK) {
+                    pthread_mutex_lock(&sh->lock);
+                    sh->stream_cfg.codec = eff_codec;
+                    pthread_mutex_unlock(&sh->lock);
+                }
+                if (sh->transport) {
+                    md_transport_host_set_active_codec(sh->transport, eff_codec);
+                }
+                bool req_crop = (cfg_snap.crop_to_window != 0u) && (cfg_snap.focus_window_id != 0u);
+                uint32_t req_wid = req_crop ? cfg_snap.focus_window_id : 0u;
+                uint32_t cur_wid = 0u;
+                bool cur_cropped = false;
+                md_capture_get_effective_focus(cap, &cur_wid, &cur_cropped);
+                if (req_wid != cur_wid || req_crop != cur_cropped) {
+                    (void)md_capture_set_focus_window(cap, req_wid, req_crop);
+                    md_capture_get_effective_focus(cap, &cur_wid, &cur_cropped);
+                }
+                host_publish_effective_focus(sh, cur_wid, cur_cropped);
+            }
+            if (atomic_exchange_explicit(&sh->pending_focus, false, memory_order_acq_rel)) {
+                bool req_crop = (cfg_snap.crop_to_window != 0u) && (cfg_snap.focus_window_id != 0u);
+                uint32_t req_wid = req_crop ? cfg_snap.focus_window_id : 0u;
+                (void)md_capture_set_focus_window(cap, req_wid, req_crop);
+                uint32_t cur_wid = 0u;
+                bool cur_cropped = false;
+                md_capture_get_effective_focus(cap, &cur_wid, &cur_cropped);
+                host_publish_effective_focus(sh, cur_wid, cur_cropped);
+            }
+            uint32_t pend_kbps = atomic_exchange_explicit(&sh->pending_bitrate_kbps, 0u, memory_order_acq_rel);
+            uint32_t pend_fps = atomic_exchange_explicit(&sh->pending_bitrate_fps, 0u, memory_order_acq_rel);
+            if (pend_kbps > 0u || pend_fps > 0u) {
+                (void)md_capture_set_bitrate(cap, pend_kbps, pend_fps);
+            }
+            if (atomic_exchange_explicit(&sh->pending_idr, false, memory_order_acq_rel)) {
+                (void)md_capture_force_keyframe(cap);
+            }
         } else if (!want_cap && has_cap) {
             /* Always destroy capture when viewer leaves (even if didStopWithError set is_running=false). */
             host_destroy_capture_locked_release(sh);
+            cap = NULL;
             has_cap = false;
             is_running = false;
+            atomic_store_explicit(&sh->pending_idr, false, memory_order_release);
+            atomic_store_explicit(&sh->pending_reconfig, false, memory_order_release);
+            atomic_store_explicit(&sh->pending_focus, false, memory_order_release);
+            atomic_store_explicit(&sh->pending_bitrate_kbps, 0u, memory_order_release);
+            atomic_store_explicit(&sh->pending_bitrate_fps, 0u, memory_order_release);
             retry_backoff_us = 250000u;
             next_retry_us = 0u;
             clip_seeded = false;
@@ -902,10 +935,16 @@ ScreenHost *screen_host_create(
     sh->bg_wake_pipe[0] = -1;
     sh->bg_wake_pipe[1] = -1;
     atomic_init(&sh->raised_window_id, 0u);
+    atomic_init(&sh->effective_focus_packed, 0ULL);
     atomic_init(&sh->want_capture, false);
     atomic_init(&sh->connected, false);
     atomic_init(&sh->stop_bg, false);
     atomic_init(&sh->auto_sync_clipboard, true);
+    atomic_init(&sh->pending_idr, false);
+    atomic_init(&sh->pending_reconfig, false);
+    atomic_init(&sh->pending_focus, false);
+    atomic_init(&sh->pending_bitrate_kbps, 0u);
+    atomic_init(&sh->pending_bitrate_fps, 0u);
     atomic_init(&sh->last_video_frame_us, 0u);
     atomic_init(&sh->last_cursor_packed, UINT64_MAX);
 
@@ -1114,7 +1153,6 @@ void screen_host_disconnect_session(ScreenHost *sh) {
     atomic_store_explicit(&sh->want_capture, false, memory_order_release);
     atomic_store_explicit(&sh->connected, false, memory_order_release);
     md_transport_host_disconnect_peer(sh->transport);
-    host_destroy_capture_locked_release(sh);
     if (sh->hub) {
         speech_cancel_stream(hub_speech(sh->hub));
         control_panel_broadcast(sh->hub);
@@ -1237,11 +1275,9 @@ RelayStatus screen_host_focus_window(ScreenHost *sh, uint32_t window_id, bool cr
         pthread_mutex_lock(&sh->lock);
         sh->stream_cfg.focus_window_id = want_crop ? window_id : 0u;
         sh->stream_cfg.crop_to_window = want_crop ? 1u : 0u;
-        MdCapturePipeline *cap = sh->capture;
-        if (cap != NULL) {
-            (void)md_capture_set_focus_window(cap, want_crop ? window_id : 0u, want_crop);
-        }
         pthread_mutex_unlock(&sh->lock);
+        atomic_store_explicit(&sh->pending_focus, true, memory_order_release);
+        sh_wake_bg(sh);
     }
     return STATUS_OK;
 }
