@@ -4,8 +4,6 @@ import net.siraj.fastcontrol.Store
 import net.siraj.fastcontrol.bridge.MdConstants
 import net.siraj.fastcontrol.bridge.NativeTelemetry
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.net.Inet4Address
-import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
 
 /** Monotonic generation guard so stale async bootstrap/connect work cannot mutate a newer session. */
@@ -211,18 +209,40 @@ internal object ScreenEndpointBuilder {
         if (lower.endsWith(".ts.net")) return MdConstants.PATH_TAILSCALE
         if (lower.endsWith(".local")) return MdConstants.PATH_LAN
         if (Store.isStableFallbackHost("https://$lower")) return MdConstants.PATH_TAILSCALE
-        val addr = runCatching { InetAddress.getByName(lower) }.getOrNull()
-        if (addr is Inet4Address && addr.isSiteLocalAddress) return MdConstants.PATH_LAN
+        if (isRfc1918Ipv4(lower)) return MdConstants.PATH_LAN
         return MdConstants.PATH_DIRECT
     }
 
+    internal fun isNumericIpv4(host: String): Boolean = parseIpv4Octets(host) != null
+
+    private fun isRfc1918Ipv4(host: String): Boolean {
+        val oct = parseIpv4Octets(host) ?: return false
+        return oct[0] == 10 ||
+            (oct[0] == 172 && oct[1] in 16..31) ||
+            (oct[0] == 192 && oct[1] == 168)
+    }
+
+    private fun parseIpv4Octets(host: String): IntArray? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val out = IntArray(4)
+        for (i in 0 until 4) {
+            val v = parts[i].toIntOrNull() ?: return null
+            if (v !in 0..255) return null
+            out[i] = v
+        }
+        return out
+    }
+
     private fun priorityOf(ep: ScreenEndpoint): Int {
-        val lower = ep.host.lowercase()
+        val numeric = isNumericIpv4(ep.host)
         return when {
-            ep.pathKind == MdConstants.PATH_LAN && !lower.endsWith(".local") -> 0
-            ep.pathKind == MdConstants.PATH_LAN -> 1
-            ep.pathKind == MdConstants.PATH_TAILSCALE -> 2
-            else -> 3
+            ep.pathKind == MdConstants.PATH_LAN && numeric -> 0
+            ep.pathKind == MdConstants.PATH_TAILSCALE && numeric -> 1
+            ep.pathKind == MdConstants.PATH_DIRECT && numeric -> 2
+            ep.pathKind == MdConstants.PATH_LAN -> 3
+            ep.pathKind == MdConstants.PATH_TAILSCALE -> 4
+            else -> 5
         }
     }
 }

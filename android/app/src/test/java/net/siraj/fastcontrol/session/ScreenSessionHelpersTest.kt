@@ -93,8 +93,9 @@ class ScreenSessionHelpersTest {
         assertEquals(3, endpoints.size)
         assertEquals("192.168.1.101", endpoints[0].host)
         assertEquals(MdConstants.PATH_LAN, endpoints[0].pathKind)
-        assertEquals("m5-macbook-pro.local", endpoints[1].host)
-        assertEquals("100.67.66.88", endpoints[2].host)
-        assertEquals(MdConstants.PATH_TAILSCALE, endpoints[2].pathKind)
+        assertEquals("100.67.66.88", endpoints[1].host)
+        assertEquals(MdConstants.PATH_TAILSCALE, endpoints[1].pathKind)
+        assertEquals("m5-macbook-pro.local", endpoints[2].host)
+        assertEquals(MdConstants.PATH_LAN, endpoints[2].pathKind)
     }
 }

@@ -3010,11 +3010,30 @@ MdStatus md_transport_client_set_paths(MdTransport *tr,
     MdResolvedPath resolved[MD_MAX_PATHS];
     memset(resolved, 0, sizeof(resolved));
     size_t valid_count = 0u;
+    /* Pass 1: Resolve numeric IPv4 endpoints immediately via inet_pton (0 ms, no DNS). */
     for (size_t i = 0u; i < path_count; ++i) {
         resolved[i].ep = paths[i];
-        resolved[i].resolved = md_resolve_ipv4(&paths[i], &resolved[i].addr);
-        if (resolved[i].resolved) {
+        struct sockaddr_in num;
+        memset(&num, 0, sizeof(num));
+        num.sin_family = AF_INET;
+        num.sin_port = htons(paths[i].port);
+        if (paths[i].host[0] != '\0' && paths[i].port != 0u &&
+            inet_pton(AF_INET, paths[i].host, &num.sin_addr) == 1) {
+            resolved[i].addr = num;
+            resolved[i].resolved = true;
             ++valid_count;
+        }
+    }
+    /* Pass 2: Only invoke blocking getaddrinfo() when no numeric IPv4 endpoint exists.
+     * Avoids 5-10s Android Bionic DNS/mDNS timeouts on .local/.ts.net names when LAN/Tailscale IPv4 is ready. */
+    if (valid_count == 0u) {
+        for (size_t i = 0u; i < path_count; ++i) {
+            if (!resolved[i].resolved) {
+                resolved[i].resolved = md_resolve_ipv4(&paths[i], &resolved[i].addr);
+                if (resolved[i].resolved) {
+                    ++valid_count;
+                }
+            }
         }
     }
 

@@ -118,6 +118,7 @@ class ScreenSessionController(
     @Volatile private var lastOpenParams: OpenParams? = null
     @Volatile private var lastClipboardFromMac: String = ""
     @Volatile private var lastWebStateEmitMs: Long = 0L
+    @Volatile private var openStartedMs: Long = 0L
 
     private val lifecycleLock = Any()
 
@@ -430,6 +431,8 @@ class ScreenSessionController(
         }
 
         val attemptId = attemptTracker.begin()
+        openStartedMs = android.os.SystemClock.elapsedRealtime()
+        Log.i(TAG, "openScreen start server=${server.id} preset=$chosenPreset fps=$chosenFps codec=$chosenCodec")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val exec = Executors.newSingleThreadExecutor { r ->
             Thread(r, "FastControl-ScreenNative").apply { isDaemon = true }
@@ -451,6 +454,8 @@ class ScreenSessionController(
             },
             onFirstFrameRendered = {
                 if (!attemptTracker.isCurrent(attemptId)) return@LowLatencyDecoder
+                val firstMs = (android.os.SystemClock.elapsedRealtime() - openStartedMs).coerceAtLeast(0L)
+                Log.i(TAG, "First frame rendered in ${firstMs}ms")
                 _state.update { cur ->
                     if (!cur.visible) cur
                     else cur.copy(
@@ -954,6 +959,62 @@ class ScreenSessionController(
             }
             val clientX25519B64 = ScreenIdentityStore.encodeKeyB64(pubKeys.copyOfRange(0, 32))
             val clientEd25519B64 = ScreenIdentityStore.encodeKeyB64(pubKeys.copyOfRange(32, 64))
+            val codecId = if (params.codec == "h264" || params.codec == "avc") {
+                MdConstants.CODEC_H264
+            } else {
+                MdConstants.CODEC_HEVC
+            }
+            val (targetW, targetH, maxBitrate) = streamProfileFor(params.qualityPreset, params.targetFps)
+            val deviceName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
+
+            // Fast Path: dial UDP immediately at t=0ms using cached host public key and known numeric
+            // endpoints (zero HTTP bootstrap round-trip). Fall back to HTTP bootstrap only on first-ever
+            // connect or if the fast UDP dial fails (for example after host IP/key rotation).
+            val cachedMeta = runCatching { identityStore.findHostMeta(server.id) }.getOrNull()
+            if (cachedMeta != null &&
+                cachedMeta.hostX25519PkB64.isNotBlank() &&
+                cachedMeta.udpPort in 1..65535
+            ) {
+                val fastBootstrapHints = params.preferredBaseUrl
+                    ?.toHttpUrlOrNull()
+                    ?.host
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { listOf(ScreenEndpoint(it, cachedMeta.udpPort, ScreenEndpointBuilder.classifyHost(it))) }
+                    .orEmpty()
+                val fastEndpoints = buildEndpointsForServer(server, fastBootstrapHints, cachedMeta.udpPort)
+                if (fastEndpoints.isNotEmpty()) {
+                    activeHostMeta = cachedMeta
+                    val fastSeq = identityStore.reserveNextHandshakeSeq(server.id, cachedMeta.lastHandshakeSeq)
+                    val fastRc = dialNativeTransport(
+                        attemptId = attemptId,
+                        server = server,
+                        seeds = seeds,
+                        hostPk = cachedMeta.hostX25519PkBytes(),
+                        deviceName = deviceName,
+                        endpoints = fastEndpoints,
+                        targetW = targetW,
+                        targetH = targetH,
+                        targetFps = params.targetFps,
+                        maxBitrate = maxBitrate,
+                        codecId = codecId,
+                        qualityPreset = params.qualityPreset,
+                        seqFloor = (fastSeq - 1L).coerceAtLeast(0L),
+                        timeoutSec = 2L,
+                    )
+                    if (!attemptTracker.isCurrent(attemptId)) return
+                    if (fastRc == 0) {
+                        val dt = (android.os.SystemClock.elapsedRealtime() - openStartedMs).coerceAtLeast(0L)
+                        Log.i(TAG, "UDP connected (fastPath=true) in ${dt}ms via ${fastEndpoints.first().host}:${fastEndpoints.first().port}")
+                        if (activeBaseUrl.isBlank()) {
+                            activeBaseUrl = orderedHttpUrls(server).firstOrNull().orEmpty()
+                        }
+                        startTelemetryLoop(attemptId)
+                        return
+                    }
+                    Log.i(TAG, "Fast-path UDP dial failed (rc=$fastRc), falling back to HTTP bootstrap")
+                    discardFailedNativeHandle()
+                }
+            }
 
             val bootstrap = callScreenBootstrap(server, clientX25519B64, clientEd25519B64)
             if (!attemptTracker.isCurrent(attemptId)) return
@@ -991,66 +1052,24 @@ class ScreenSessionController(
                 return
             }
 
-            val codecId = if (params.codec == "h264" || params.codec == "avc") {
-                MdConstants.CODEC_H264
-            } else {
-                MdConstants.CODEC_HEVC
-            }
-            val (targetW, targetH, maxBitrate) = streamProfileFor(params.qualityPreset, params.targetFps)
-            val deviceName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
-
             if (!attemptTracker.isCurrent(attemptId)) return
 
-            val createLatch = CountDownLatch(1)
-            var connectRc = -1
-            submitNative {
-                try {
-                    if (!attemptTracker.isCurrent(attemptId)) return@submitNative
-                    val handle = ScreenNative.nativeClientCreate(
-                        seeds,
-                        meta.hostX25519PkBytes(),
-                        deviceName,
-                        endpoints.map { it.host }.toTypedArray(),
-                        endpoints.map { it.port }.toIntArray(),
-                        endpoints.map { it.pathKind }.toIntArray(),
-                        targetW,
-                        targetH,
-                        params.targetFps,
-                        maxBitrate,
-                        codecId,
-                        params.qualityPreset,
-                        0,
-                        false,
-                        true,
-                        (nextSeq - 1L).coerceAtLeast(0L),
-                        nativeListener,
-                    )
-                    if (handle == 0L) {
-                        connectRc = -1
-                        return@submitNative
-                    }
-                    synchronized(lifecycleLock) {
-                        if (!attemptTracker.isCurrent(attemptId)) {
-                            ScreenNative.nativeClientStop(handle)
-                            ScreenNative.nativeClientDestroy(handle)
-                            return@submitNative
-                        }
-                        nativeHandle = handle
-                    }
-                    connectRc = ScreenNative.nativeClientConnect(handle)
-                    if (connectRc == 0 && attemptTracker.isCurrent(attemptId)) {
-                        val advancedSeq = ScreenNative.nativeClientGetHandshakeSeq(handle)
-                        runCatching { identityStore.advanceHandshakeSeq(server.id, advancedSeq) }
-                        ScreenNative.nativeClientSendWakeDisplay(handle)
-                        ScreenNative.nativeClientRequestWindowList(handle)
-                        ScreenNative.nativeClientRequestIdr(handle)
-                    }
-                } finally {
-                    createLatch.countDown()
-                }
-            }
-
-            createLatch.await(10, TimeUnit.SECONDS)
+            val connectRc = dialNativeTransport(
+                attemptId = attemptId,
+                server = server,
+                seeds = seeds,
+                hostPk = meta.hostX25519PkBytes(),
+                deviceName = deviceName,
+                endpoints = endpoints,
+                targetW = targetW,
+                targetH = targetH,
+                targetFps = params.targetFps,
+                maxBitrate = maxBitrate,
+                codecId = codecId,
+                qualityPreset = params.qualityPreset,
+                seqFloor = (nextSeq - 1L).coerceAtLeast(0L),
+                timeoutSec = 6L,
+            )
             if (!attemptTracker.isCurrent(attemptId)) return
 
             if (connectRc != 0) {
@@ -1062,6 +1081,8 @@ class ScreenSessionController(
                 return
             }
 
+            val dt = (android.os.SystemClock.elapsedRealtime() - openStartedMs).coerceAtLeast(0L)
+            Log.i(TAG, "UDP connected (fastPath=false) in ${dt}ms via ${endpoints.first().host}:${endpoints.first().port}")
             startTelemetryLoop(attemptId)
         } catch (ex: Throwable) {
             Log.w(TAG, "Live Screen open failed", ex)
@@ -1071,6 +1092,93 @@ class ScreenSessionController(
                     "bootstrap_failed",
                     ex.message?.take(120)?.ifBlank { null } ?: "Could Not Open Live Screen",
                 )
+            }
+        }
+    }
+
+    private fun dialNativeTransport(
+        attemptId: Long,
+        server: Server,
+        seeds: ByteArray,
+        hostPk: ByteArray,
+        deviceName: String,
+        endpoints: List<ScreenEndpoint>,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int,
+        maxBitrate: Int,
+        codecId: Int,
+        qualityPreset: Int,
+        seqFloor: Long,
+        timeoutSec: Long,
+    ): Int {
+        val createLatch = CountDownLatch(1)
+        var connectRc = -1
+        submitNative {
+            try {
+                if (!attemptTracker.isCurrent(attemptId)) return@submitNative
+                val handle = ScreenNative.nativeClientCreate(
+                    seeds,
+                    hostPk,
+                    deviceName,
+                    endpoints.map { it.host }.toTypedArray(),
+                    endpoints.map { it.port }.toIntArray(),
+                    endpoints.map { it.pathKind }.toIntArray(),
+                    targetW,
+                    targetH,
+                    targetFps,
+                    maxBitrate,
+                    codecId,
+                    qualityPreset,
+                    0,
+                    false,
+                    true,
+                    seqFloor,
+                    nativeListener,
+                )
+                if (handle == 0L) {
+                    connectRc = -1
+                    return@submitNative
+                }
+                synchronized(lifecycleLock) {
+                    if (!attemptTracker.isCurrent(attemptId)) {
+                        ScreenNative.nativeClientStop(handle)
+                        ScreenNative.nativeClientDestroy(handle)
+                        return@submitNative
+                    }
+                    nativeHandle = handle
+                }
+                connectRc = ScreenNative.nativeClientConnect(handle)
+                if (connectRc == 0 && attemptTracker.isCurrent(attemptId)) {
+                    val advancedSeq = ScreenNative.nativeClientGetHandshakeSeq(handle)
+                    runCatching { identityStore.advanceHandshakeSeq(server.id, advancedSeq) }
+                    ScreenNative.nativeClientSendWakeDisplay(handle)
+                    ScreenNative.nativeClientRequestWindowList(handle)
+                    ScreenNative.nativeClientRequestIdr(handle)
+                }
+            } finally {
+                createLatch.countDown()
+            }
+        }
+        if (!createLatch.await(timeoutSec, TimeUnit.SECONDS)) {
+            val h = nativeHandle
+            if (h != 0L) ScreenNative.nativeClientStop(h)
+            return -1
+        }
+        return connectRc
+    }
+
+    private fun discardFailedNativeHandle() {
+        val h: Long
+        synchronized(lifecycleLock) {
+            h = nativeHandle
+            nativeHandle = 0L
+        }
+        if (h != 0L) {
+            ScreenNative.nativeClientStop(h)
+            submitNative {
+                ScreenNative.nativeClientDisconnect(h)
+                ScreenNative.nativeClientDestroy(h)
             }
         }
     }
@@ -1368,8 +1476,8 @@ class ScreenSessionController(
 
         val client = RelayTLS.client(server, HttpClients.shared)
             .newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(2500, TimeUnit.MILLISECONDS)
             .build()
 
         var lastError = "Could Not Reach ${server.name}"
@@ -1678,7 +1786,15 @@ class ScreenSessionController(
         for (u in server.urls) {
             out.add(u.trimEnd('/'))
         }
-        return out.toList()
+        return out.toList().sortedBy { url ->
+            val h = url.toHttpUrlOrNull()?.host.orEmpty()
+            when {
+                url == activeBaseUrl.trimEnd('/') && activeBaseUrl.isNotBlank() -> 0
+                ScreenEndpointBuilder.isNumericIpv4(h) && ScreenEndpointBuilder.classifyHost(h) == MdConstants.PATH_LAN -> 1
+                ScreenEndpointBuilder.isNumericIpv4(h) -> 2
+                else -> 3
+            }
+        }
     }
 
     private fun resolveServer(serverId: String?): Server? {
