@@ -1,4 +1,6 @@
 /fastcontrol
+/build/
+/build-*/
 relay.log
 dist/
 .remember/

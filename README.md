@@ -1,6 +1,6 @@
 # fastcontrol
 
-Instant access to your existing Codex and Claude Code sessions from Android. fastcontrol connects directly to your computer over Wi-Fi or Tailscale, so you can open a running chat, follow its live output and control it immediately.
+Instant access to your existing Codex, Claude Code, Antigravity, and Grok sessions from Android. fastcontrol connects directly to your computer over Wi-Fi or Tailscale, so you can open a running chat, inspect live Antigravity swarms, follow output, and control sessions immediately.
 
 ## Features
 
@@ -12,7 +12,7 @@ Instant access to your existing Codex and Claude Code sessions from Android. fas
 - Attach images, PDFs and other local files to a chat. View chat images full-screen, zoom and download them.
 - Play generated audio in chat and download linked files to Android.
 - Read Markdown files from the connected computer inside the app.
-- Follow Codex and Claude subagent transcripts, Claude workflow workers and background command output in a read-only view.
+- Follow Codex and Claude subagent transcripts, Claude workflow workers, background command output, and Antigravity swarms (`Overview`, `Roster`, `Board`, and `@member` steering).
 - Receive notifications when tasks finish or need your attention.
 
 ## Install on a Mac
@@ -132,7 +132,7 @@ Audio is sent to the computer selected for the chat, transcribed locally and ret
 
 ## Build From Source
 
-Requires Go 1.23 or newer:
+Requires a C17 compiler (Clang or GCC), CMake 3.20 or newer, OpenSSL 3, zlib, SQLite 3, Python 3, and Node.js (for web UI tests):
 
 ```sh
 git clone https://github.com/qazi0/fastcontrol.git

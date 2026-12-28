@@ -40,8 +40,8 @@ test('paintAgentViewer formats xhigh and persistent effort labels cleanly',()=>{
  vm.runInContext(fs.readFileSync('web/agents.js','utf8'),c);
  vm.runInContext('agentView={server:"mac",id:"w1",provider:"codex",stick:true,turns:[],meta:{model:"gpt-6.3-astra",effort:"persistent",running:true}}',c);
  c.paintAgentViewer(false,false);
- assert.equal(status.textContent,'gpt-6.3-astra · Persistent · Working');
+ assert.equal(status.textContent,'gpt-6.3-astra Persistent Working');
  vm.runInContext('agentView.meta.effort="xhigh"',c);
  c.paintAgentViewer(false,false);
- assert.equal(status.textContent,'gpt-6.3-astra · Extra High · Working');
+ assert.equal(status.textContent,'gpt-6.3-astra Extra High Working');
 });

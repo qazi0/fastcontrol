@@ -1,15 +1,14 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export GOPATH="${GOPATH:-$HOME/.cache/gopath}"
-export GOMODCACHE="${GOMODCACHE:-$GOPATH/pkg/mod}"
-export GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
 mkdir -p dist
 folder="$(mktemp -d)"
 trap 'rm -rf "$folder"' EXIT
 scripts/build-speech.sh arm64 "$folder/speech"
 cp scripts/setup-speech.sh "$folder/speech/setup.sh"
-GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$folder/fastcontrol" .
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target fastcontrol -j "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+install -m 755 build/fastcontrol "$folder/fastcontrol"
 cp contrib/com.fastcontrol.plist "$folder/"
 cp contrib/fastcontrol-repair.command "$folder/"
 cp -R licenses "$folder/"

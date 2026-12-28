@@ -12,11 +12,10 @@ jobs:
   test:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.0.0
-        with:
-          go-version-file: go.mod
-      - run: make test
-      - run: node --test tests/*.test.cjs
-      - run: make
-      - run: scripts/package-release.sh
+      - uses: actions/checkout@v4
+      - name: Install OpenSSL 3
+        run: brew install openssl@3
+      - name: Build And Run C17 And Web Tests
+        run: make test
+      - name: Package macOS Release
+        run: scripts/package-release.sh

@@ -1,19 +1,27 @@
-# The default Go caches on this Mac are root-owned, so builds use user-owned ones.
-export GOPATH ?= $(HOME)/.cache/gopath
-export GOMODCACHE ?= $(HOME)/.cache/gopath/pkg/mod
-export GOCACHE ?= $(HOME)/.cache/go-build
-export GOFLAGS ?= -modcacherw
+BUILD_DIR ?= build
+JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
-fastcontrol: $(wildcard *.go) $(wildcard web/*)
-	go build -trimpath -ldflags "-s -w" -o fastcontrol .
+.PHONY: all run test clean install uninstall android android-install android-release package
+
+all: fastcontrol
+
+fastcontrol: $(wildcard include/*.h) $(wildcard src/*.[ch]) $(wildcard web/*) CMakeLists.txt
+	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
+	cmake --build $(BUILD_DIR) --target fastcontrol -j $(JOBS)
+	cp $(BUILD_DIR)/fastcontrol fastcontrol
 
 run: fastcontrol
 	./fastcontrol
 
 test:
-	go vet ./... && go test ./...
+	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
+	cmake --build $(BUILD_DIR) --target fastcontrol test_core test_session_sync -j $(JOBS)
+	./$(BUILD_DIR)/test_core
+	./$(BUILD_DIR)/test_session_sync
+	node --test tests/*.test.cjs
 
-.PHONY: run test
+clean:
+	rm -rf $(BUILD_DIR) fastcontrol
 
 # Installs a per-user LaunchAgent so the relay starts at login and restarts on crash.
 install: fastcontrol
@@ -29,9 +37,7 @@ uninstall:
 	launchctl bootout gui/$$(id -u)/com.fastcontrol 2>/dev/null || true
 	rm -f $(HOME)/Library/LaunchAgents/com.fastcontrol.plist
 
-.PHONY: install uninstall
-
-# Android shell app (android/). Builds offline from the local Gradle cache and bundles web/.
+# Android shell app (android/). Builds from the local Gradle cache and bundles web/.
 ANDROID_APK := android/app/build/outputs/apk/debug/app-debug.apk
 ADB ?= $(HOME)/Library/Android/sdk/platform-tools/adb
 
@@ -42,12 +48,8 @@ android:
 android-install: android
 	$(ADB) $(if $(SERIAL),-s $(SERIAL)) install -r $(ANDROID_APK)
 
-.PHONY: android android-install
-
 android-release:
 	cd android && ANDROID_HOME=$(HOME)/Library/Android/sdk ./gradlew --offline assembleRelease
 
 package: fastcontrol
 	@if [ "$$(uname -s)" = Linux ]; then ./scripts/package-linux.sh; else ./scripts/package-release.sh; fi
-
-.PHONY: android-release package

@@ -417,7 +417,7 @@ class Conn {
     if (Native?.startVoice) { this.speech = null; this.speechAt = 0; }
     this.refreshProjects(true);
     if (S.view === "project") this.send({ op: "project", cwd: S.cwd });
-    if (S.view === "thread" && S.sid === this.s.id) this.send({ op: "open", id: S.id });
+    if ((S.view === "thread" || S.view === "swarm") && S.sid === this.s.id && S.id) this.send({ op: "open", id: S.id });
   }
   probeConnection() {
     if (this.dead || this.paused || !this.ws || this.ws.readyState !== 1 || !this.heartbeatSupported) return;
@@ -509,7 +509,7 @@ class Conn {
       }
       if (provider !== S.provider) return;
     }
-    const here = provider === S.provider && S.view === "thread" && S.sid === this.s.id && m.id === S.id;
+    const here = provider === S.provider && (S.view === "thread" || S.view === "swarm") && S.sid === this.s.id && m.id === S.id;
     if(here)window.cacheTranscriptMessage?.(this.s.id,provider,m,raw);
     if (window.onAgentMessage?.(this, m, provider)) return;
     switch (m.t) {
@@ -536,6 +536,7 @@ class Conn {
         else if (dirty) saveServers();
         this.setState(m.desktop ? "on" : "nodesk");
         window.reconnectAgentViewer?.(this);
+        window.onSwarmReconnect?.(this);
         break;
       }
       case "network":
@@ -575,7 +576,17 @@ class Conn {
         break;
       case "head":
         if (!here) break;
-        { const t = S.turns.find((t) => t.key === m.key); if (t) { t.status = m.status; t.durationMs = m.durationMs; t.error = m.error; dirtyTurn(t.key); } }
+        {
+          const t = S.turns.find((t) => t.key === m.key);
+          if (t) {
+            if (m.status !== undefined) t.status = m.status;
+            if (m.durationMs !== undefined) t.durationMs = m.durationMs;
+            if (m.error !== undefined || m.status !== undefined) t.error = m.error;
+            if (m.hasDiff != null) t.hasDiff = m.hasDiff;
+            dirtyTurn(t.key);
+            if (typeof renderChangesChip === "function") renderChangesChip();
+          }
+        }
         break;
       case "item":
         if (!here) break;
@@ -610,7 +621,7 @@ class Conn {
 }
 let appBackgrounded = false;
 function isServerActive(id) {
-  if (S.view === "thread" && S.sid) return id === S.sid;
+  if ((S.view === "thread" || S.view === "swarm") && S.sid) return id === S.sid;
   if (S.machine && S.machine !== "all" && conns.has(S.machine)) return id === S.machine;
   return true;
 }
@@ -873,12 +884,12 @@ function show(view) {
   pageAnimations = [];
   S.view = view;
   if (typeof syncActiveConns === "function" && previous !== view) syncActiveConns(false);
-  for (const v of ["providers", "home", "project", "thread"]) {
+  for (const v of ["providers", "home", "project", "thread", "swarm"]) {
     $(v).classList.toggle("hidden", v !== view);
     $(v).inert = v !== view;
   }
   if (!animate) return;
-  const direction = ["providers", "home", "project", "thread"].indexOf(view) > ["providers", "home", "project", "thread"].indexOf(previous) ? 1 : -1;
+  const direction = ["providers", "home", "project", "thread", "swarm"].indexOf(view) > ["providers", "home", "project", "thread", "swarm"].indexOf(previous) ? 1 : -1;
   from.classList.remove("hidden");
   const timing = { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" };
   const outgoing = from.animate([{ transform: "translateX(0)", opacity: 1 }, { transform: `translateX(${-direction * 24}px)`, opacity: 0 }], timing);
@@ -890,9 +901,18 @@ window.addEventListener("popstate", (e) => {
   const st = e.state || {};
   if (st.provider && st.provider !== S.provider) selectProvider(st.provider,false);
   if (S.sheet && !st.sheet) closeSheet(true);
-  if (st.view === "thread") { if (S.id !== st.id || S.view !== "thread") openThread(st.sid, st.id, false); }
-  else if (st.view === "project") { leaveThread(); if(st.group && window.openNativeGroup)openNativeGroup(st.group.server,st.group.id,false);else openProject(st.cwd, false); }
-  else if (!st.sheet) { navStack = []; leaveThread(); show("home"); renderHome(); }
+  if (st.view === "swarm" && typeof window.openSwarm === "function") {
+    window.openSwarm(st.sid, st.id, false, st.provider, st.tab);
+  } else if (st.view === "thread") {
+    const fromSwarm = S.view === "swarm" && S.sid === st.sid && S.id === st.id;
+    window.closeSwarmView?.();
+    if (fromSwarm) { show("thread"); renderThreadHeader(); window.refreshThreadSwarm?.(); }
+    else if (S.id !== st.id || S.view !== "thread") openThread(st.sid, st.id, false);
+  } else if (st.view === "project") {
+    window.closeSwarmView?.();
+    leaveThread();
+    if(st.group && window.openNativeGroup)openNativeGroup(st.group.server,st.group.id,false);else openProject(st.cwd, false);
+  } else if (!st.sheet) { navStack = []; window.closeSwarmView?.(); leaveThread(); show("home"); renderHome(); }
 });
 function selectProvider(provider, push = true) {
   if (provider !== "all" && !PROVIDERS.includes(provider)) return;
@@ -921,7 +941,7 @@ function selectProvider(provider, push = true) {
   }
   if (push) history.pushState({ view: "home", provider }, "");
   show("home"); renderHome();
-  if (S.query) triggerSearch(S.query);
+  if (S.query) triggerSearch(S.query, true);
 }
 $('provider-switch').onclick=()=>openSheet('providers');
 $('provider-macs').onclick=()=>openSheet('macs');
@@ -937,6 +957,7 @@ function scheduleRender() {
     if (S.view === "home") renderHome();
     else if (S.view === "project") renderProject();
     else if (S.view === "thread") renderThreadHeader();
+    else if (S.view === "swarm") window.renderSwarmHeader?.();
   });
 }
 
@@ -979,8 +1000,9 @@ function threadMatchesQuery(t, q) {
   const hay = `${t.displayTitle || ""} ${t.title || ""} ${t.preview || ""} ${cleanThreadText(t.displayTitle)} ${cleanThreadText(t.title)} ${cleanThreadText(t.preview)} ${t.cwd || ""} ${t.lastMsg || ""}`.toLowerCase();
   return hay.includes(q);
 }
-function triggerSearch(raw) {
+function triggerSearch(raw, force = false) {
   const q = String(raw || "").toLowerCase().trim();
+  if (!force && q === S.query && S.searchGen > 0) return;
   S.query = q;
   clearTimeout(searchTimer);
   const gen = ++S.searchGen;
@@ -1083,6 +1105,7 @@ function threadRow(t, { project = true, showOrigin = false, bodyMatch = false } 
   const prov = t.provider || (S.provider === "all" ? "codex" : S.provider);
   const bits = [statusBadge(t)];
   if (allAgents) bits.push(`<span class="badge agent">${providerLogoSVG(prov, "agent-ico xs")}${esc(providerShortName(prov))}</span>`);
+  if (t.hasSwarm) bits.push('<span class="thread-swarm-cue">Swarm</span>');
   if (project && t.cwd) bits.push(`<span>${esc(base(t.cwd))}</span>`);
   if (multi) bits.push(`<span class="badge mac">${esc(serverName(t.sid))}</span>`);
   if (showOrigin && t.origin === "cli") bits.push('<span class="badge cli">CLI</span>');
@@ -1421,12 +1444,25 @@ function openThread(sidv, id, push, threadProvider) {
   if (!previousVoiceDraft) {input.value=voiceDraft?.text || "";autosize();}
   conn().send({ op: "open", id });
   if (Native) try { Native.setActiveThread(sidv, id, S.provider); } catch {}
+  if (!restoringVoiceSession && voicePageReady && Native?.getVoiceSession) {
+    try {
+      const vs = JSON.parse(Native.getVoiceSession());
+      if (vs?.id && vs.thread === id && vs.server === sidv && vs.provider === S.provider) window.restoreVoiceSession();
+    } catch {}
+  }
 }
 function leaveThread() {
+  window.closeSwarmView?.();
   if (typeof closeSlashMenu === "function") closeSlashMenu();
   window.rememberChatTranscript?.();
   if(S.id){const key=voiceDraftKey(),previous=store.get(key,null);store.set(key,{id:previous?.id || '',text:input.value});}
-  if(voiceState.phase==='retry') {voiceState.phase='idle';voiceState.id='';voiceState.target='';renderVoice();}
+  if(voiceState.phase==='retry') {
+    if (voiceState.id) {
+      dismissedVoiceReturnId.add(voiceState.id);
+      while (dismissedVoiceReturnId.size > 32) dismissedVoiceReturnId.delete(dismissedVoiceReturnId.values().next().value);
+    }
+    voiceState.phase='idle';voiceState.id='';voiceState.target='';renderVoice();
+  }
   else cancelVoice();
   store.set('attachment-return',null);
   clearAudio();
@@ -1453,6 +1489,7 @@ function renderThreadHeader() {
     parts.push(`<span class="h-sub-host"><span class="dot ${computerDotClass(c)}"></span><span class="h-sub-host-name">${c.state === "wait" ? "Connecting" : "Offline"}</span></span>`);
   }
   $("t-sub").innerHTML = parts.join('<span class="h-sub-sep" aria-hidden="true">&middot;</span>');
+  if (typeof window !== "undefined") window.refreshThreadSwarm?.();
 }
 $("t-title").onclick = () => {
   const title=$("t-title"),expanded=title.getAttribute('aria-expanded')!=='true';
@@ -1871,8 +1908,8 @@ function stepHTML(s, t, key, active = false) {
     case "search": icon = I.globe; label = "Searched " + esc(s.title); break;
     case "agent": if (window.agentStepHTML) return window.agentStepHTML(s,t,key); icon = I.agent; label = "Subagent " + esc(s.title); break;
     case "error": return `<div class="step err"><div class="step-h">${I.warn}<span class="lbl">${esc(s.text)}</span></div></div>`;
-    case "info": return (s.text ? `<div class="step info"><div class="step-h"><span class="lbl">${esc(s.text)}</span></div></div>` : "") + audioHTMLs(s.audio);
-    default: return audioHTMLs(s.audio);
+    case "info": return (s.text ? `<div class="step info"><div class="step-h"><span class="lbl">${esc(s.text)}</span></div></div>` : "") + imagesHTML(s.images) + audioHTMLs(s.audio);
+    default: return imagesHTML(s.images) + audioHTMLs(s.audio);
   }
   const tog = body ? ` data-tog="${esc(key)}"` : "";
   return `<div class="step${open}"><button class="step-h"${tog}>${icon}<span class="lbl${running || active ? " step-progress" : ""}">${label}</span>${x}</button>${body ? `<div class="step-b">${open ? body : ""}</div>` : ""}${imagesHTML(s.images)}${audioHTMLs(s.audio)}</div>`;
@@ -1910,7 +1947,7 @@ function turnHTML(t, animate = false) {
   };
   items.forEach((it, i) => {
     if (it.k === "user") {
-      const rawUser = (it.text || "").replace(/\[Image\]/g, it.images?.length ? "" : "[Image]").trim();
+      const rawUser = (it.images?.length ? (it.text || "").replace(/\[Image(?:\s*#\d+)?\]/g, "") : (it.text || "")).trim();
       const cleanedUser = typeof MessageContent !== "undefined" && MessageContent.cleanUserMessage ? MessageContent.cleanUserMessage(rawUser) : rawUser;
       if (!cleanedUser && !it.images?.length && !it.audio?.length) return;
       flush();
@@ -2292,7 +2329,10 @@ let renderedMeta = "";
 function renderMeta() {
   const m = S.meta;
   if (!m) return;
-  window.refreshThreadAgents?.();
+  if (typeof window !== "undefined") {
+    window.refreshThreadAgents?.();
+    window.refreshThreadSwarm?.();
+  }
   renderStatus();renderCards();
   if (typeof renderSlashMenu === "function" && slashState?.open) renderSlashMenu();
   const key=JSON.stringify([S.sid,S.id,S.provider,m,conn()?.state,conn()?.capabilities?.[S.provider],serverName(S.sid)]);
@@ -2864,6 +2904,8 @@ $("t-ring").onclick = () => openSheet("context");
 const voiceState = { phase: "idle", id: "", target:"", server: null, base: "", native:false, error:"", levels: Array(24).fill(0.08) };
 let voicePageReady = false;
 const cancelledVoices = new Set();
+const dismissedVoiceReturnId = new Set();
+let restoringVoiceSession = false;
 function voiceDraftKey(server = S.sid, thread = S.id, provider = S.provider, target = "") { return "voice-draft:" + provider + ":" + server + ":" + thread + (target ? ":answer:" + target : ""); }
 function voiceInput() { return voiceState.target ? answerInput(voiceState.target) : input; }
 function currentVoiceDraftKey() { return voiceDraftKey(S.sid,S.id,S.provider,voiceState.target); }
@@ -2905,11 +2947,18 @@ window.restoreVoiceSession = () => {
     Native.cancelVoiceSession?.(state.id); Native.acknowledgeVoice(state.id);
     voiceState.phase="idle";voiceState.id="";voiceState.target="";renderVoice();return;
   }
-  if (state.thread && (S.view !== "thread" || S.sid !== state.server || S.id !== state.thread || S.provider !== state.provider)) {
+  const inVoiceThread = !state.thread || (S.view === "thread" && S.sid === state.server && S.id === state.thread && S.provider === state.provider);
+  if (!inVoiceThread && dismissedVoiceReturnId.has(state.id)) return;
+  if (!inVoiceThread) {
     voiceState.phase="idle";voiceState.id="";
-    if (S.provider !== state.provider) selectProvider(state.provider, false);
-    openThread(state.server, state.thread, false);
-    history.replaceState({view:"thread",sid:state.server,id:state.thread,provider:state.provider}, "");
+    restoringVoiceSession = true;
+    try {
+      if (S.provider !== state.provider) selectProvider(state.provider, false);
+      openThread(state.server, state.thread, false);
+      history.replaceState({view:"thread",sid:state.server,id:state.thread,provider:state.provider}, "");
+    } finally {
+      restoringVoiceSession = false;
+    }
   }
   const changed = voiceState.id !== state.id;
   voiceState.id=state.id;voiceState.target=store.get('voice-target:'+state.id,'');voiceState.server=server;voiceState.base=state.base;voiceState.native=true;
@@ -2962,6 +3011,7 @@ function cancelVoice() {
   if (voiceState.phase === "idle") return;
   const cancelledId = voiceState.id;
   cancelledVoices.add(cancelledId);
+  dismissedVoiceReturnId.delete(cancelledId);
   while (cancelledVoices.size > 32) cancelledVoices.delete(cancelledVoices.values().next().value);
   keepVoiceDraft();
   voiceState.phase = "idle"; voiceState.id = ""; voiceState.target="";
@@ -3017,6 +3067,7 @@ $('voice-retry').onclick=()=>{
   if(voiceState.phase!=='retry')return;
   const c=conns.get(voiceState.server?.id);
   if(!c?.ok){toast('Connect To This Computer To Retry');return;}
+  dismissedVoiceReturnId.delete(voiceState.id);
   voiceState.phase='transcribing';renderVoice();
   Native?.retryVoiceSession?.(voiceState.id,c.s.id,c.base);
 };
@@ -3405,6 +3456,7 @@ const NESTED_SHEETS = {
   menu: new Set(["rename", "diff"]),
 };
 function currentViewEntry() {
+  if (S.view === "swarm") return { view: "swarm", sid: S.sid, id: S.id, provider: S.provider, tab: S.swarmTab || "overview" };
   if (S.view === "thread") return { view: "thread", sid: S.sid, id: S.id, provider: S.provider };
   if (S.view === "project") {
     return S.group
@@ -3416,6 +3468,7 @@ function currentViewEntry() {
 }
 function sameNavEntry(a, b) {
   if (!a || !b || a.view !== b.view || a.provider !== b.provider) return false;
+  if (a.view === "swarm") return a.sid === b.sid && a.id === b.id;
   if (a.view === "thread") return a.sid === b.sid && a.id === b.id;
   if (a.view === "project") return (a.cwd || "") === (b.cwd || "") && (a.group?.server || "") === (b.group?.server || "") && (a.group?.id || "") === (b.group?.id || "");
   return true;
@@ -3645,7 +3698,9 @@ window.handleAndroidBack = () => {
     }
     const hadSheetHistory = sheetHistoryDepth > 0;
     closeSheet(true);
-    if (hadSheetHistory) history.replaceState(currentViewEntry(), "");
+    if (hadSheetHistory && history.state && history.state.sheet) {
+      history.replaceState(currentViewEntry(), "");
+    }
     return true;
   }
   if (S.view !== "home") {
@@ -3654,6 +3709,26 @@ window.handleAndroidBack = () => {
     while (navStack.length > 0) {
       const candidate = navStack.pop();
       if (!sameNavEntry(candidate, cur)) { prev = candidate; break; }
+    }
+    if (S.view === "swarm") {
+      window.closeSwarmView?.();
+      if (prev && prev.view === "thread" && prev.sid === S.sid && prev.id === S.id) {
+        show("thread");
+        renderThreadHeader();
+        window.refreshThreadSwarm?.();
+      } else if (prev && prev.view === "thread" && prev.sid && prev.id) {
+        openThread(prev.sid, prev.id, false);
+      } else if (S.sid && S.id) {
+        show("thread");
+        renderThreadHeader();
+        window.refreshThreadSwarm?.();
+      } else {
+        show("home");
+        renderHome();
+      }
+      try { history.replaceState(currentViewEntry(), "", location.pathname + location.search); }
+      catch { history.replaceState(currentViewEntry(), ""); }
+      return true;
     }
     if (S.view === "thread") leaveThread();
     if (prev && prev.view === "project") {
@@ -4212,7 +4287,7 @@ window.onAndroidIntent = function () {
     if (Native.getVoiceSession) {
       try {
         const capture=JSON.parse(Native.getVoiceSession());
-        if (capture.id && capture.thread===it.thread && capture.server===it.server && capture.provider===provider) { window.restoreVoiceSession();return; }
+        if (capture.id && capture.thread===it.thread && capture.server===it.server && capture.provider===provider) { dismissedVoiceReturnId.delete(capture.id);window.restoreVoiceSession();return; }
         if (capture.id && Native.cancelVoiceSession && !(capture.phase==='error' && capture.retryable)) {
           cancelledVoices.add(capture.id);
           while (cancelledVoices.size>32) cancelledVoices.delete(cancelledVoices.values().next().value);

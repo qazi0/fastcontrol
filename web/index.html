@@ -61,6 +61,7 @@
         <div id="t-sub" class="h-sub"></div>
       </div>
       <div id="t-status" class="status hidden"></div>
+      <button id="swarm-btn" class="icon-btn hidden" aria-label="Swarm"></button>
       <button id="agents-btn" class="icon-btn hidden" aria-label="Subagents"></button>
       <button id="t-ring" class="ring" aria-label="Context Usage"></button>
       <button id="menu-btn" class="icon-btn" aria-label="Thread Actions"><svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="5" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="19" r="1.4"/></svg></button>
@@ -94,6 +95,35 @@
       </div>
     </form>
   </section>
+
+  <!-- Swarm: plan overview, member roster, and shared board -->
+  <section id="swarm" class="view hidden" aria-label="Swarm">
+    <header class="bar swarm-bar">
+      <button class="icon-btn back" aria-label="Back"><svg class="ico" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
+      <div class="head-text">
+        <div id="swarm-title" class="h-title">Swarm</div>
+        <div id="swarm-sub" class="h-sub"></div>
+      </div>
+      <button id="swarm-refresh" type="button" class="icon-btn" aria-label="Refresh Swarm"><svg class="ico" viewBox="0 0 24 24"><path d="M20 8a8 8 0 10.2 7M20 3v5h-5"/></svg></button>
+    </header>
+    <nav id="swarm-tabs" class="swarm-tabs" role="tablist" aria-label="Swarm Views">
+      <button type="button" class="swarm-tab on" role="tab" data-swarm-tab="overview" aria-selected="true" aria-controls="swarm-body">Overview</button>
+      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="roster" aria-selected="false" aria-controls="swarm-body">Roster</button>
+      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="board" aria-selected="false" aria-controls="swarm-body">Board</button>
+    </nav>
+    <main id="swarm-body" class="scroll swarm-body" role="tabpanel"></main>
+    <form id="swarm-steer" class="swarm-steer">
+      <div id="swarm-target-picker" class="swarm-target-picker hidden" role="listbox" aria-label="Message Target"></div>
+      <div class="swarm-steer-box">
+        <button id="swarm-target-btn" type="button" class="swarm-target-btn" aria-expanded="false" aria-label="Message Target">
+          <span id="swarm-target-label">Coordinator</span>
+          <svg class="ico sm chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
+        </button>
+        <textarea id="swarm-input" rows="1" placeholder="Message Swarm" enterkeyhint="send" aria-label="Message Swarm"></textarea>
+        <button id="swarm-send" type="submit" class="swarm-send-btn" disabled>Send</button>
+      </div>
+    </form>
+  </section>
 </div>
 
 <div id="scrim" class="scrim hidden"></div>
@@ -106,6 +136,7 @@
 <script src="organization.js"></script>
 <script src="transcripts.js"></script>
 <script src="agents.js"></script>
+<script src="swarm.js"></script>
 <script src="usage.js"></script>
 <script src="documents.js"></script>
 </body>

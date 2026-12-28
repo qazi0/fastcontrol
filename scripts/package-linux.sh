@@ -3,9 +3,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "$(uname -s)" == Linux ]] || { echo "Build Linux Packages On Linux" >&2; exit 1; }
 case "$(uname -m)" in aarch64|arm64) arch=arm64;; x86_64) arch=amd64;; *) echo "Unsupported Linux Architecture" >&2; exit 1;; esac
-export GOPATH="${GOPATH:-$HOME/.cache/gopath}"
-export GOMODCACHE="${GOMODCACHE:-$GOPATH/pkg/mod}"
-export GOCACHE="${GOCACHE:-$HOME/.cache/go-build}"
 version=1.9.5
 checksum=ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720
 cache="${FASTCONTROL_BUILD_CACHE:-$HOME/.cache/fastcontrol-speech}"
@@ -35,7 +32,9 @@ gcc_major="$(gcc -dumpversion | cut -d. -f1)"
 cp "/usr/share/doc/gcc-$gcc_major-base/copyright" "$folder/speech/GCC-Runtime-LICENSE.txt"
 cp /usr/share/common-licenses/GPL-3 "$folder/speech/GPL-3.txt"
 cp scripts/setup-speech.sh "$folder/speech/setup.sh"
-CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags '-s -w' -o "$folder/fastcontrol" .
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux --target fastcontrol -j "$(nproc 2>/dev/null || echo 4)"
+install -m 755 build-linux/fastcontrol "$folder/fastcontrol"
 cp contrib/fastcontrol.service "$folder/"
 cp -R licenses "$folder/"
 # Inspect the packaged binaries, including speech dependencies, before archiving.
