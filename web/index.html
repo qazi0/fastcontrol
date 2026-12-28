@@ -96,7 +96,7 @@
     </form>
   </section>
 
-  <!-- Swarm: plan overview, member roster, and shared board -->
+  <!-- Swarm: plan overview, shared board, members, and live swarm graph -->
   <section id="swarm" class="view hidden" aria-label="Swarm">
     <header class="bar swarm-bar">
       <button class="icon-btn back" aria-label="Back"><svg class="ico" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
@@ -104,12 +104,14 @@
         <div id="swarm-title" class="h-title">Swarm</div>
         <div id="swarm-sub" class="h-sub"></div>
       </div>
+      <span id="swarm-live-pill" class="swarm-live-pill hidden"><span class="dot live-run" aria-hidden="true"></span>Live</span>
       <button id="swarm-refresh" type="button" class="icon-btn" aria-label="Refresh Swarm"><svg class="ico" viewBox="0 0 24 24"><path d="M20 8a8 8 0 10.2 7M20 3v5h-5"/></svg></button>
     </header>
     <nav id="swarm-tabs" class="swarm-tabs" role="tablist" aria-label="Swarm Views">
       <button type="button" class="swarm-tab on" role="tab" data-swarm-tab="overview" aria-selected="true" aria-controls="swarm-body">Overview</button>
-      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="roster" aria-selected="false" aria-controls="swarm-body">Roster</button>
-      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="board" aria-selected="false" aria-controls="swarm-body">Board</button>
+      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="board" aria-selected="false" aria-controls="swarm-body">Board<span class="swarm-tab-n" id="swarm-tab-board-n"></span></button>
+      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="members" aria-selected="false" aria-controls="swarm-body">Members<span class="swarm-tab-n" id="swarm-tab-members-n"></span></button>
+      <button type="button" class="swarm-tab" role="tab" data-swarm-tab="graph" aria-selected="false" aria-controls="swarm-body">Graph</button>
     </nav>
     <main id="swarm-body" class="scroll swarm-body" role="tabpanel"></main>
     <form id="swarm-steer" class="swarm-steer">
