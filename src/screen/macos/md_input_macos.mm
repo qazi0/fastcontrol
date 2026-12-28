@@ -261,10 +261,12 @@ MdStatus md_macos_inject_mouse(const MdMouseEvent *ev,
     return MD_OK;
 }
 
-bool md_macos_get_cursor_norm(uint32_t focus_window_id,
-                              bool cropped,
-                              uint16_t *out_nx,
-                              uint16_t *out_ny) {
+bool md_macos_get_cursor_norm_ex(uint32_t focus_window_id,
+                                 bool cropped,
+                                 uint16_t *out_nx,
+                                 uint16_t *out_ny,
+                                 uint16_t *out_disp_w,
+                                 uint16_t *out_disp_h) {
     if (!out_nx || !out_ny) {
         return false;
     }
@@ -295,7 +297,22 @@ bool md_macos_get_cursor_norm(uint32_t focus_window_id,
     ny = std::max(0.0, std::min(ny, 1.0));
     *out_nx = (uint16_t)(nx * 65535.0 + 0.5);
     *out_ny = (uint16_t)(ny * 65535.0 + 0.5);
+    if (out_disp_w) {
+        double w = std::max(1.0, std::min(target_rect.size.width, 65535.0));
+        *out_disp_w = (uint16_t)(w + 0.5);
+    }
+    if (out_disp_h) {
+        double h = std::max(1.0, std::min(target_rect.size.height, 65535.0));
+        *out_disp_h = (uint16_t)(h + 0.5);
+    }
     return true;
+}
+
+bool md_macos_get_cursor_norm(uint32_t focus_window_id,
+                              bool cropped,
+                              uint16_t *out_nx,
+                              uint16_t *out_ny) {
+    return md_macos_get_cursor_norm_ex(focus_window_id, cropped, out_nx, out_ny, NULL, NULL);
 }
 
 MdStatus md_macos_inject_scroll(const MdScrollEvent *ev) {

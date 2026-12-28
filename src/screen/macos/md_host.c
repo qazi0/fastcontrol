@@ -55,6 +55,7 @@ struct ScreenHost {
     _Atomic bool pending_idr;
     _Atomic bool pending_reconfig;
     _Atomic bool pending_focus;
+    _Atomic bool pending_window_list;
     _Atomic uint32_t pending_bitrate_kbps;
     _Atomic uint32_t pending_bitrate_fps;
     _Atomic uint32_t abr_active_kbps;
@@ -127,13 +128,15 @@ static void host_send_cursor_if_changed(ScreenHost *sh,
     }
     uint16_t cx = 0u;
     uint16_t cy = 0u;
-    if (!md_macos_get_cursor_norm(cropped_wid, is_cropped, &cx, &cy)) {
+    uint16_t dw = 0u;
+    uint16_t dh = 0u;
+    if (!md_macos_get_cursor_norm_ex(cropped_wid, is_cropped, &cx, &cy, &dw, &dh)) {
         return;
     }
     uint64_t packed = ((uint64_t)cx << 16) | (uint64_t)cy;
     uint64_t prev = atomic_exchange_explicit(&sh->last_cursor_packed, packed, memory_order_acq_rel);
     if (force || prev != packed) {
-        (void)md_transport_host_send_cursor_pos(sh->transport, cx, cy);
+        (void)md_transport_host_send_cursor_pos_ex(sh->transport, cx, cy, dw, dh);
     }
 }
 
@@ -511,6 +514,10 @@ static void host_handle_ctrl(void *user_ctx,
         }
         case MD_CTRL_REQUEST_IDR: {
             host_on_idr_requested(sh);
+            uint32_t cropped_wid = 0u;
+            bool is_cropped = false;
+            host_sync_effective_telemetry_meta(sh, NULL, &cropped_wid, &is_cropped);
+            host_send_cursor_if_changed(sh, cropped_wid, is_cropped, true);
             break;
         }
         case MD_CTRL_STREAM_CONFIG: {
@@ -533,21 +540,14 @@ static void host_handle_ctrl(void *user_ctx,
             break;
         }
         case MD_CTRL_WINDOW_LIST_REQ: {
-            MdWindowList *wlist = (MdWindowList *)calloc(1u, sizeof(MdWindowList));
-            uint8_t *buf = (uint8_t *)malloc(32768u);
-            if (wlist && buf && sh->transport) {
-                if (md_macos_list_windows(wlist) == MD_OK) {
-                    size_t encoded_len = 0u;
-                    if (md_agent_encode_window_list(wlist, buf, 32768u, &encoded_len) == MD_OK) {
-                        (void)md_transport_host_send_ctrl(sh->transport,
-                                                          MD_CTRL_WINDOW_LIST_RESP,
-                                                          buf,
-                                                          encoded_len);
-                    }
-                }
-            }
-            free(buf);
-            free(wlist);
+            /* Offload CGWindowList enumeration off md_io_thread_main so opening Controls never
+             * stalls incoming mouse moves, keepalives, or cursor echoes. */
+            atomic_store_explicit(&sh->pending_window_list, true, memory_order_release);
+            sh_wake_bg(sh);
+            uint32_t cropped_wid = 0u;
+            bool is_cropped = false;
+            host_sync_effective_telemetry_meta(sh, NULL, &cropped_wid, &is_cropped);
+            host_send_cursor_if_changed(sh, cropped_wid, is_cropped, true);
             break;
         }
         case MD_CTRL_FOCUS_WINDOW: {
@@ -577,6 +577,10 @@ static void host_handle_ctrl(void *user_ctx,
         case MD_CTRL_WAKE_DISPLAY: {
             md_macos_wake_display();
             host_on_idr_requested(sh);
+            uint32_t cropped_wid = 0u;
+            bool is_cropped = false;
+            host_sync_effective_telemetry_meta(sh, NULL, &cropped_wid, &is_cropped);
+            host_send_cursor_if_changed(sh, cropped_wid, is_cropped, true);
             break;
         }
         case MD_CTRL_FREEFALL_TASK: {
@@ -865,6 +869,7 @@ static void *host_bg_thread_main(void *arg) {
             atomic_store_explicit(&sh->pending_idr, false, memory_order_release);
             atomic_store_explicit(&sh->pending_reconfig, false, memory_order_release);
             atomic_store_explicit(&sh->pending_focus, false, memory_order_release);
+            atomic_store_explicit(&sh->pending_window_list, false, memory_order_release);
             atomic_store_explicit(&sh->pending_bitrate_kbps, 0u, memory_order_release);
             atomic_store_explicit(&sh->pending_bitrate_fps, 0u, memory_order_release);
             retry_backoff_us = 250000u;
@@ -877,9 +882,27 @@ static void *host_bg_thread_main(void *arg) {
             clip_seeded = false;
         }
 
-        /* 2. Report video_active strictly from recent frames and handle resume input release. */
+        /* 2. Report video_active strictly from recent frames, handle resume input release,
+         * and service offloaded window-list requests without stalling md_io_thread_main. */
         if (sh->transport != NULL) {
             if (is_conn) {
+                if (atomic_exchange_explicit(&sh->pending_window_list, false, memory_order_acq_rel)) {
+                    MdWindowList *wlist = (MdWindowList *)calloc(1u, sizeof(MdWindowList));
+                    uint8_t *wbuf = (uint8_t *)malloc(32768u);
+                    if (wlist && wbuf) {
+                        if (md_macos_list_windows(wlist) == MD_OK) {
+                            size_t encoded_len = 0u;
+                            if (md_agent_encode_window_list(wlist, wbuf, 32768u, &encoded_len) == MD_OK) {
+                                (void)md_transport_host_send_ctrl(sh->transport,
+                                                                  MD_CTRL_WINDOW_LIST_RESP,
+                                                                  wbuf,
+                                                                  encoded_len);
+                            }
+                        }
+                    }
+                    free(wbuf);
+                    free(wlist);
+                }
                 host_release_inputs_if_resumed(sh);
                 uint64_t last_frame = atomic_load_explicit(&sh->last_video_frame_us, memory_order_acquire);
                 bool recent_frame = (last_frame > 0u) && (now_us >= last_frame) &&

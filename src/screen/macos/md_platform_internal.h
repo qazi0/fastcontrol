@@ -97,6 +97,12 @@ bool md_macos_get_cursor_norm(uint32_t focus_window_id,
                               bool cropped,
                               uint16_t *out_nx,
                               uint16_t *out_ny);
+bool md_macos_get_cursor_norm_ex(uint32_t focus_window_id,
+                                 bool cropped,
+                                 uint16_t *out_nx,
+                                 uint16_t *out_ny,
+                                 uint16_t *out_disp_w,
+                                 uint16_t *out_disp_h);
 
 /* Dormant-safe clipboard paste preserving prior pasteboard contents. */
 MdStatus md_macos_paste_text_preserve_clipboard(const char *utf8_text, size_t len);

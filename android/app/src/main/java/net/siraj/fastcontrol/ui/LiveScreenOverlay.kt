@@ -239,7 +239,7 @@ private fun LiveScreenContent(
     ) {
         val width = constraints.maxWidth
         val height = constraints.maxHeight
-        val popoverHeight = maxHeight * 0.65f
+        val popoverHeight = (maxHeight - 172.dp - if (state.voiceCallActive) 56.dp else 0.dp).coerceAtLeast(240.dp)
         val short = maxHeight < 480.dp
         val video = remember(width, height, state.videoWidth, state.videoHeight) {
             val known = state.videoWidth > 0 && state.videoHeight > 0

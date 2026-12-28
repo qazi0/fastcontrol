@@ -43,6 +43,13 @@ internal enum class DrainResult {
 
 internal interface VideoDecoderBackend {
     val isConfigured: Boolean
+    val isAsync: Boolean get() = false
+    fun setAsyncHooks(
+        onInputAvailable: () -> Unit,
+        onOutputReady: (ptsUs: Long) -> Boolean,
+        onFormatSizeChanged: (Int, Int) -> Unit,
+        onError: () -> Unit,
+    ) {}
     fun configure(
         surface: Any,
         codecType: Int,
@@ -105,6 +112,31 @@ internal class VideoDecoderCore(
     private val submitTimesNs = HashMap<Long, Long>(32)
     var inFlightFrames: Int = 0
         private set
+
+    init {
+        if (backend.isAsync) {
+            backend.setAsyncHooks(
+                onInputAvailable = { processQueueOnOwner() },
+                onOutputReady = { ptsUs ->
+                    inFlightFrames = (inFlightFrames - 1).coerceAtLeast(0)
+                    val submitNs = submitTimesNs.remove(ptsUs)
+                    if (submitNs != null) {
+                        val decodeUs = ((nanoTimeProvider() - submitNs) / 1_000L).toInt()
+                        if (decodeUs in 0..500_000) {
+                            onDecodeLatencyUs(decodeUs)
+                        }
+                    }
+                    activeSurface != null && activeSurfaceGen == surfaceGeneration.get()
+                },
+                onFormatSizeChanged = { w, h ->
+                    if (w > 0 && h > 0) {
+                        onVideoDimensionsChanged(w, h)
+                    }
+                },
+                onError = { recoverDecoderOnOwner() },
+            )
+        }
+    }
 
     fun enqueueFrame(
         data: ByteArray,
@@ -356,9 +388,23 @@ internal class VideoDecoderCore(
                 if (isKeyframe) {
                     waitingForKeyframe = false
                 }
-                return drainOutputsOnOwner(waitForFirstUs = 1500L)
+                return if (backend.isAsync) true else drainOutputsOnOwner(waitForFirstUs = 1500L)
             }
             QueueInputResult.TRY_LATER -> {
+                if (backend.isAsync) {
+                    // Put frame back at the head until onInputBufferAvailable fires (~0.5 ms later).
+                    val requeued = synchronized(queueLock) {
+                        if (frameQueue.size < MAX_PENDING_FRAMES) {
+                            frameQueue.addFirst(frame)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (requeued) {
+                        return false
+                    }
+                }
                 waitingForKeyframe = true
                 requestKeyframeRateLimitedOnOwner(force = true)
                 return false
@@ -467,7 +513,26 @@ private class AndroidMediaCodecBackend(
 ) : VideoDecoderBackend {
     private var codec: MediaCodec? = null
     private var notifiedFirstFrame: Boolean = false
+    private val availableInputIndices = ArrayDeque<Int>()
+    private var asyncInputCb: (() -> Unit)? = null
+    private var asyncOutputCb: ((Long) -> Boolean)? = null
+    private var asyncFormatCb: ((Int, Int) -> Unit)? = null
+    private var asyncErrorCb: (() -> Unit)? = null
+
     override val isConfigured: Boolean get() = codec != null
+    override val isAsync: Boolean get() = true
+
+    override fun setAsyncHooks(
+        onInputAvailable: () -> Unit,
+        onOutputReady: (ptsUs: Long) -> Boolean,
+        onFormatSizeChanged: (Int, Int) -> Unit,
+        onError: () -> Unit,
+    ) {
+        asyncInputCb = onInputAvailable
+        asyncOutputCb = onOutputReady
+        asyncFormatCb = onFormatSizeChanged
+        asyncErrorCb = onError
+    }
 
     private fun createDecoder(mime: String, codecName: String?): MediaCodec {
         return if (codecName != null) {
@@ -506,6 +571,7 @@ private class AndroidMediaCodecBackend(
             var created: MediaCodec? = null
             try {
                 created = createDecoder(mime, attempt.name)
+                val activeCodec = created
                 val format = buildLowLatencyFormat(
                     mime = mime,
                     width = width,
@@ -515,8 +581,43 @@ private class AndroidMediaCodecBackend(
                     includeVendorKeys = attempt.includeVendorKeys,
                     includeLowLatencyKeys = attempt.includeLowLatencyKeys,
                 )
-                created.configure(format, targetSurface, null, 0)
-                val activeCodec = created
+                activeCodec.setCallback(
+                    object : MediaCodec.Callback() {
+                        override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                            if (codec !== mc || index < 0) return
+                            availableInputIndices.addLast(index)
+                            asyncInputCb?.invoke()
+                        }
+
+                        override fun onOutputBufferAvailable(
+                            mc: MediaCodec,
+                            index: Int,
+                            info: MediaCodec.BufferInfo,
+                        ) {
+                            if (codec !== mc || index < 0) return
+                            val allowRender = asyncOutputCb?.invoke(info.presentationTimeUs) ?: false
+                            runCatching { mc.releaseOutputBuffer(index, allowRender) }
+                        }
+
+                        override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                            if (codec !== mc) return
+                            Log.w(TAG, "Async MediaCodec error", e)
+                            asyncErrorCb?.invoke()
+                        }
+
+                        override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) {
+                            if (codec !== mc) return
+                            runCatching {
+                                asyncFormatCb?.invoke(
+                                    fmt.getInteger(MediaFormat.KEY_WIDTH),
+                                    fmt.getInteger(MediaFormat.KEY_HEIGHT),
+                                )
+                            }
+                        }
+                    },
+                    ownerHandler,
+                )
+                activeCodec.configure(format, targetSurface, null, 0)
                 runCatching {
                     activeCodec.setOnFrameRenderedListener(
                         { _, _, _ ->
@@ -528,11 +629,12 @@ private class AndroidMediaCodecBackend(
                         ownerHandler,
                     )
                 }
-                activeCodec.start()
+                availableInputIndices.clear()
                 codec = activeCodec
+                activeCodec.start()
                 Log.i(
                     TAG,
-                    "Hardware decoder ready: ${activeCodec.name} ${width}x${height} ($mime, attempt=${idx + 1})",
+                    "Hardware decoder ready (async): ${activeCodec.name} ${width}x${height} ($mime, attempt=${idx + 1})",
                 )
                 return true
             } catch (ex: Exception) {
@@ -541,6 +643,8 @@ private class AndroidMediaCodecBackend(
                     "Decoder start attempt ${idx + 1}/${attempts.size} failed for $mime ${width}x${height} (codec=${attempt.name ?: "default"})",
                     ex,
                 )
+                codec = null
+                availableInputIndices.clear()
                 runCatching { created?.setOnFrameRenderedListener(null, null) }
                 runCatching { created?.release() }
             }
@@ -552,22 +656,22 @@ private class AndroidMediaCodecBackend(
 
     override fun flush(): Boolean {
         val active = codec ?: return false
+        availableInputIndices.clear()
         return runCatching {
             active.flush()
+            active.start()
             true
         }.getOrDefault(false)
     }
 
     override fun queueInput(bytes: ByteArray, ptsUs: Long, codecFlags: Int): QueueInputResult {
         val active = codec ?: return QueueInputResult.FATAL_ERROR
+        val inIdx = availableInputIndices.pollFirst() ?: return QueueInputResult.TRY_LATER
         return try {
-            val inIdx = active.dequeueInputBuffer(0L)
-            if (inIdx < 0) {
-                return QueueInputResult.TRY_LATER
-            }
             val inputBuf = active.getInputBuffer(inIdx)
             if (inputBuf == null || inputBuf.capacity() < bytes.size) {
                 Log.w(TAG, "Input buffer missing or undersized (${inputBuf?.capacity()} < ${bytes.size})")
+                availableInputIndices.addFirst(inIdx)
                 return QueueInputResult.FATAL_ERROR
             }
             inputBuf.clear()
@@ -586,52 +690,14 @@ private class AndroidMediaCodecBackend(
         onFormatSizeChanged: (Int, Int) -> Unit,
         firstDequeueTimeoutUs: Long,
     ): DrainResult {
-        val active = codec ?: return DrainResult.FATAL_ERROR
-        val info = MediaCodec.BufferInfo()
-        return try {
-            val readyIndices = IntArray(16)
-            val readyPts = LongArray(16)
-            var readyCount = 0
-            var timeoutUs = firstDequeueTimeoutUs
-            while (true) {
-                val idx = active.dequeueOutputBuffer(info, timeoutUs)
-                timeoutUs = 0L
-                if (idx >= 0) {
-                    if (readyCount == readyIndices.size) {
-                        active.releaseOutputBuffer(readyIndices[0], false)
-                        onRenderedPts(readyPts[0])
-                        System.arraycopy(readyIndices, 1, readyIndices, 0, readyCount - 1)
-                        System.arraycopy(readyPts, 1, readyPts, 0, readyCount - 1)
-                        readyCount--
-                    }
-                    readyIndices[readyCount] = idx
-                    readyPts[readyCount] = info.presentationTimeUs
-                    readyCount++
-                } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    val fmt = active.outputFormat
-                    onFormatSizeChanged(fmt.getInteger(MediaFormat.KEY_WIDTH), fmt.getInteger(MediaFormat.KEY_HEIGHT))
-                } else {
-                    break
-                }
-            }
-            if (readyCount == 0) {
-                return DrainResult.OK
-            }
-            val renderIdx = VideoDecoderCore.selectRenderIndexForLatestDrain(readyCount, allowRender())
-            for (i in 0 until readyCount) {
-                active.releaseOutputBuffer(readyIndices[i], i == renderIdx)
-                onRenderedPts(readyPts[i])
-            }
-            DrainResult.OK
-        } catch (ex: Exception) {
-            Log.w(TAG, "drainLatest failed", ex)
-            DrainResult.FATAL_ERROR
-        }
+        // Async MediaCodec.Callback pushes decoded outputs directly on ownerHandler with 0 ms poll lag.
+        return if (codec != null) DrainResult.OK else DrainResult.FATAL_ERROR
     }
 
     override fun release() {
         val old = codec
         codec = null
+        availableInputIndices.clear()
         notifiedFirstFrame = false
         if (old != null) {
             runCatching { old.setOnFrameRenderedListener(null, null) }
@@ -652,10 +718,10 @@ private class AndroidMediaCodecBackend(
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             // Never set KEY_FRAME_RATE=120 here: Qualcomm c2.qti.hevc.decoder.low_latency rejects
-            // 2048x1328@120fps on MediaCodec.start() with err 0xfffffff4/NO_MEMORY. KEY_OPERATING_RATE
-            // clocks the hardware decoder to max speed without tripping session-budget limits.
+            // 2048x1328@120fps on MediaCodec.start() with err 0xfffffff4/NO_MEMORY. Use a concrete
+            // high KEY_OPERATING_RATE (240) so Qualcomm CCodec accepts and keeps Venus clocks high.
             if (includeLowLatencyKeys) {
-                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                setInteger(MediaFormat.KEY_OPERATING_RATE, 240)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height * 3 / 2, 2 * 1024 * 1024))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
@@ -767,9 +833,6 @@ class LowLatencyDecoder(
         val startNs = System.nanoTime()
         core.processQueueOnOwner()
         reportAdpfWorkOnOwner(System.nanoTime() - startNs)
-        if (core.inFlightFrames > 0 && !released.get()) {
-            scheduleDrainOnOwner()
-        }
     }
 
     private val drainRunnable = Runnable {

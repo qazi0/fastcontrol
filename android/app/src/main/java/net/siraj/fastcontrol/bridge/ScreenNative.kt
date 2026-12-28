@@ -226,7 +226,7 @@ interface NativeSessionListener {
         handshakeSeq: Long,
     )
 
-    fun onCursorPos(normX: Int, normY: Int)
+    fun onCursorPos(normX: Int, normY: Int, dispW: Int, dispH: Int)
 }
 
 object ScreenNative {

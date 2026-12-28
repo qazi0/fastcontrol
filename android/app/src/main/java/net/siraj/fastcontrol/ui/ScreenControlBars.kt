@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,10 +39,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import net.siraj.fastcontrol.session.MouseMode
 import net.siraj.fastcontrol.session.ScreenOverlayCallbacks
 import net.siraj.fastcontrol.session.ScreenOverlayState
@@ -220,49 +224,74 @@ internal fun ControlsPopover(
 ) {
     var showAll by remember { mutableStateOf(false) }
     val quality = state.qualityPreset.coerceIn(0, 2)
+    val scrollState = rememberScrollState()
+    val scrollScope = rememberCoroutineScope()
     Column(
         modifier = modifier
             .widthIn(max = 344.dp)
             .fillMaxWidth()
             .heightIn(max = maxHeight)
-            .fcFloating(FcRadius.Lg)
-            .verticalScroll(rememberScrollState())
-            .padding(FcSpace.S3),
-        verticalArrangement = Arrangement.spacedBy(FcSpace.S3),
+            .fcFloating(FcRadius.Lg),
     ) {
-        if (state.phase == ScreenPhase.LIVE && state.firstFrameRendered) {
-            TelemetryCard(state)
-        }
-        SleekSegments("Input Mode", listOf("Trackpad", "Direct Touch"), if (state.mouseMode == MouseMode.DIRECT) 1 else 0) {
-            callbacks.onSetMouseMode(if (it == 1) MouseMode.DIRECT else MouseMode.TRACKPAD)
-        }
-        SleekSegments("Quality", QualityLabels, quality) { callbacks.onSetQuality(it, state.targetFps, state.codec) }
-        SleekSegments("Frame Rate", FrameRates.map { "$it FPS" }, FrameRates.indexOf(state.targetFps)) {
-            callbacks.onSetQuality(quality, FrameRates[it], state.codec)
-        }
-        SleekSegments("Video Codec", Codecs.map { it.second }, Codecs.indexOfFirst { it.first == state.codec }) {
-            callbacks.onSetQuality(quality, state.targetFps, Codecs[it].first)
-        }
-        SwitchRow("Cursor Highlight", state.cursorHighlight, callbacks::onSetCursorHighlight)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(scrollState)
+                .padding(FcSpace.S3),
+            verticalArrangement = Arrangement.spacedBy(FcSpace.S3),
         ) {
-            CompactAction("Wake", FcIcons.Sun, callbacks::onWakeDisplay, Modifier.weight(1f))
-            CompactAction("Refresh", FcIcons.Refresh, callbacks::onRequestKeyframe, Modifier.weight(1f))
-            CompactAction("Clipboard", FcIcons.Paste, callbacks::onSyncClipboard, Modifier.weight(1f))
+            if (state.phase == ScreenPhase.LIVE && state.firstFrameRendered) {
+                TelemetryCard(state)
+            }
+            SleekSegments("Input Mode", listOf("Trackpad", "Direct Touch"), if (state.mouseMode == MouseMode.DIRECT) 1 else 0) {
+                callbacks.onSetMouseMode(if (it == 1) MouseMode.DIRECT else MouseMode.TRACKPAD)
+            }
+            SleekSegments("Quality", QualityLabels, quality) { callbacks.onSetQuality(it, state.targetFps, state.codec) }
+            SleekSegments("Frame Rate", FrameRates.map { "$it FPS" }, FrameRates.indexOf(state.targetFps)) {
+                callbacks.onSetQuality(quality, FrameRates[it], state.codec)
+            }
+            SleekSegments("Video Codec", Codecs.map { it.second }, Codecs.indexOfFirst { it.first == state.codec }) {
+                callbacks.onSetQuality(quality, state.targetFps, Codecs[it].first)
+            }
+            SwitchRow("Cursor Highlight", state.cursorHighlight, callbacks::onSetCursorHighlight)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
+            ) {
+                CompactAction("Wake", FcIcons.Sun, callbacks::onWakeDisplay, Modifier.weight(1f))
+                CompactAction("Refresh", FcIcons.Refresh, callbacks::onRequestKeyframe, Modifier.weight(1f))
+                CompactAction("Clipboard", FcIcons.Paste, callbacks::onSyncClipboard, Modifier.weight(1f))
+            }
+            if (state.windows.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S1)) {
+                    FcText("Focus Window", Fc.type.meta, color = Fc.colors.muted)
+                    WindowRow("Full Desktop", "", croppedWindowId == 0L) { onCrop(0L) }
+                    val shown = if (showAll) state.windows else state.windows.take(WINDOW_LIMIT)
+                    shown.forEach { window ->
+                        WindowRow(window.appName.ifBlank { "Window" }, window.title, croppedWindowId == window.id) { onCrop(window.id) }
+                    }
+                    if (state.windows.size > WINDOW_LIMIT) {
+                        TextAction(if (showAll) "Show Fewer" else "Show All ${state.windows.size}") { showAll = !showAll }
+                    }
+                }
+            }
         }
-        if (state.windows.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S1)) {
-                FcText("Focus Window", Fc.type.meta, color = Fc.colors.muted)
-                WindowRow("Full Desktop", "", croppedWindowId == 0L) { onCrop(0L) }
-                val shown = if (showAll) state.windows else state.windows.take(WINDOW_LIMIT)
-                shown.forEach { window ->
-                    WindowRow(window.appName.ifBlank { "Window" }, window.title, croppedWindowId == window.id) { onCrop(window.id) }
-                }
-                if (state.windows.size > WINDOW_LIMIT) {
-                    TextAction(if (showAll) "Show Fewer" else "Show All ${state.windows.size}") { showAll = !showAll }
-                }
+        if (scrollState.canScrollForward) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .background(Fc.colors.raised)
+                    .clickable(role = Role.Button) {
+                        scrollScope.launch {
+                            scrollState.animateScrollTo((scrollState.value + 320).coerceAtMost(scrollState.maxValue))
+                        }
+                    }
+                    .semantics { contentDescription = "Scroll Down For More Controls" },
+                contentAlignment = Alignment.Center,
+            ) {
+                FcIcon(FcIcons.Down, tint = Fc.colors.muted, size = 16.dp)
             }
         }
     }

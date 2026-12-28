@@ -919,7 +919,7 @@ static void test_fec_rtt_aware_nack_parity_and_idr_cooldown(void) {
     md_video_reasm_destroy(&reasm);
 }
 
-/* 7. Host UDP Socket SO_SNDBUF Bounded (<= 1 MB, Not 4 MB) And SO_RCVBUF Preserved */
+/* 7. Host UDP Socket SO_SNDBUF Bounded (<= 512 KB, Not 4 MB) And SO_RCVBUF Preserved */
 static void test_host_udp_sndbuf_bounded(void) {
     int fd_before = count_open_fds();
     char tmp_dir[] = "/tmp/fc-sndbuf-leak-XXXXXX";
@@ -984,7 +984,7 @@ static void test_host_udp_sndbuf_bounded(void) {
 
     CHECK(found_fd >= 0, "could not locate bound host UDP socket FD");
     printf("  [OK] Host UDP Socket Buffers: SO_SNDBUF=%d B, SO_RCVBUF=%d B\n", sndbuf, rcvbuf);
-    CHECK(sndbuf > 0 && sndbuf <= 1048576, "host SO_SNDBUF must be bounded <= 1 MB (not 4 MB)");
+    CHECK(sndbuf > 0 && sndbuf <= 524288, "host SO_SNDBUF must be bounded <= 512 KB (not 4 MB)");
     CHECK(rcvbuf >= 1048576, "host SO_RCVBUF must remain >= 1 MB for RX burst absorption");
     CHECK(count_open_fds() == fd_before, "FD leak after SO_SNDBUF check");
 }

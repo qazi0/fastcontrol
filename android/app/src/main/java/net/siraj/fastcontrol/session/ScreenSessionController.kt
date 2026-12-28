@@ -127,6 +127,10 @@ class ScreenSessionController(
     @Volatile private var telemetryJob: Job? = null
     @Volatile private var reconnectJob: Job? = null
     @Volatile private var dialInProgress: Boolean = false
+    @Volatile private var cursorPredX: Float = -1f
+    @Volatile private var cursorPredY: Float = -1f
+    @Volatile private var cursorDispW: Float = 0f
+    @Volatile private var cursorDispH: Float = 0f
     @Volatile private var lastOpenParams: OpenParams? = null
     @Volatile private var lastClipboardFromMac: String = ""
     @Volatile private var lastWebStateEmitMs: Long = 0L
@@ -171,6 +175,26 @@ class ScreenSessionController(
                 if (h == 0L) return
                 val isMove = action == MdConstants.MOUSE_MOVE_ABS || action == MdConstants.MOUSE_MOVE_REL
                 if (isMove) {
+                    // Instant 0 ms local cursor highlight prediction matching macOS md_input_macos.mm
+                    // exactly; md_transport.c suppresses stale pre-move host echoes via ack_mouse_seq.
+                    if (action == MdConstants.MOUSE_MOVE_ABS) {
+                        val cx = x.coerceIn(0, 65535)
+                        val cy = y.coerceIn(0, 65535)
+                        cursorPredX = cx / 65535f
+                        cursorPredY = cy / 65535f
+                        _cursorPacked.value = (cx.toLong() shl 16) or cy.toLong()
+                    } else if (cursorPredX >= 0f && cursorPredY >= 0f) {
+                        val curState = _state.value
+                        val dw = if (cursorDispW > 1f) cursorDispW else (curState.videoWidth.coerceAtLeast(1024) / 1.35f)
+                        val dh = if (cursorDispH > 1f) cursorDispH else (curState.videoHeight.coerceAtLeast(640) / 1.35f)
+                        val nx = (cursorPredX + (x / 16f) / (dw - 1f)).coerceIn(0f, 1f)
+                        val ny = (cursorPredY + (y / 16f) / (dh - 1f)).coerceIn(0f, 1f)
+                        cursorPredX = nx
+                        cursorPredY = ny
+                        val cx = (nx * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+                        val cy = (ny * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+                        _cursorPacked.value = (cx.toLong() shl 16) or cy.toLong()
+                    }
                     ScreenNative.nativeClientSendMouseFast(h, action, button, clickCount, modifiers, x, y)
                 } else {
                     submitNative {
@@ -416,9 +440,13 @@ class ScreenSessionController(
             runCatching { identityStore.advanceHandshakeSeq(sid, handshakeSeq) }
         }
 
-        override fun onCursorPos(normX: Int, normY: Int) {
+        override fun onCursorPos(normX: Int, normY: Int, dispW: Int, dispH: Int) {
             val cx = normX.coerceIn(0, 65535)
             val cy = normY.coerceIn(0, 65535)
+            if (dispW > 1) cursorDispW = dispW.toFloat()
+            if (dispH > 1) cursorDispH = dispH.toFloat()
+            cursorPredX = cx / 65535f
+            cursorPredY = cy / 65535f
             _cursorPacked.value = (cx.toLong() shl 16) or cy.toLong()
             if (_viewportTransform.value.isZoomed) {
                 mainHandler.post {
@@ -535,6 +563,10 @@ class ScreenSessionController(
             dec.attachSurface(currentSurface)
         }
 
+        cursorPredX = -1f
+        cursorPredY = -1f
+        cursorDispW = 0f
+        cursorDispH = 0f
         _cursorPacked.value = -1L
         _viewportTransform.value = ViewportTransform()
         _state.update {
@@ -1462,8 +1494,10 @@ class ScreenSessionController(
         reconnectJob?.cancel(); reconnectJob = null
         scopeToCancel?.cancel()
 
-        // Unblock any in-flight nativeClientConnect/Resume immediately before teardown.
-        if (handleToClose != 0L) {
+        // Only stop immediately if a blocking connect/resume dial is in flight; otherwise let
+        // runAsyncCleanup transmit priority UDP MD_CTRL_DISCONNECT before destroying the socket
+        // so the Mac stops ScreenCaptureKit in < 15 ms instead of waiting on HTTP DELETE.
+        if (handleToClose != 0L && dialInProgress) {
             ScreenNative.nativeClientStop(handleToClose)
         }
 
@@ -1485,6 +1519,10 @@ class ScreenSessionController(
         onKeepScreenOnChanged("screen", false)
         onDisplayRefreshRateChanged(false)
 
+        cursorPredX = -1f
+        cursorPredY = -1f
+        cursorDispW = 0f
+        cursorDispH = 0f
         _cursorPacked.value = -1L
         _viewportTransform.value = ViewportTransform()
         _state.update {

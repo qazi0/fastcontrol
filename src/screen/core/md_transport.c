@@ -135,6 +135,7 @@ struct MdTransport {
     bool has_telemetry_rx_counter;
     uint64_t last_resume_probe_nonce;
     uint32_t fast_mouse_tx_seq;
+    uint64_t last_fast_mouse_tx_us;
     uint32_t fast_mouse_rx_seq;
     bool fast_mouse_rx_seen;
     uint64_t rtt_epoch_us;
@@ -281,9 +282,10 @@ static MdStatus md_open_udp_socket(uint16_t bind_port, int *out_fd, uint16_t *ou
     (void)setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svc_type, (socklen_t)sizeof(svc_type));
 #endif
 #if defined(IP_TOS)
-    /* DSCP AF41 (0x88) places MachDesk UDP into Wi-Fi WMM Interactive Video priority queue. */
-    int dscp_vi = 0x88;
-    (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &dscp_vi, (socklen_t)sizeof(dscp_vi));
+    /* DSCP EF (0xB8) on ephemeral client sockets prioritizes uplink mouse/keepalives (WMM AC_VO),
+     * while DSCP AF41 (0x88) on host sockets maps downlink video into WMM Interactive Video (AC_VI). */
+    int dscp = (bind_port == 0u) ? 0xB8 : 0x88;
+    (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &dscp, (socklen_t)sizeof(dscp));
 #endif
 
     int buf_sz = 4 * 1024 * 1024;
@@ -291,11 +293,11 @@ static MdStatus md_open_udp_socket(uint16_t bind_port, int *out_fd, uint16_t *ou
         buf_sz = 1024 * 1024;
         (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     }
-    /* Bound SO_SNDBUF to 1 MB (512 KB fallback) so kernel TX queues stay 4x smaller than 4 MB
-     * while holding multiple keyframes cleanly without ENOBUFS mid-keyframe aborts on Wi-Fi. */
-    buf_sz = 1024 * 1024;
+    /* Bound SO_SNDBUF to 512 KB (256 KB fallback) so kernel TX bufferbloat stays 8x smaller
+     * than 4 MB while holding 4-6 full keyframes cleanly without ENOBUFS keyframe aborts. */
+    buf_sz = 512 * 1024;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz)) != 0) {
-        buf_sz = 512 * 1024;
+        buf_sz = 256 * 1024;
         (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
     }
 
@@ -1628,6 +1630,7 @@ static void md_client_handle_hs_resp(MdTransport *tr,
             tr->last_telemetry_rx_counter = 0u;
             tr->has_telemetry_rx_counter = false;
             tr->fast_mouse_tx_seq = 0u;
+            tr->last_fast_mouse_tx_us = 0u;
             tr->fast_mouse_rx_seq = 0u;
             tr->fast_mouse_rx_seen = false;
             tr->rtt_epoch_us = now_us;
@@ -2077,11 +2080,30 @@ static void md_handle_data_pkt(MdTransport *tr,
             break;
         }
         case MD_MSG_CURSOR_POS: {
-            if (!tr->is_host && msg_len == 4u && tr->cb.on_cursor_pos &&
+            if (!tr->is_host && (msg_len == 4u || msg_len == 8u || msg_len == 12u) &&
+                tr->cb.on_cursor_pos &&
                 atomic_load_explicit(&tr->session_gen, memory_order_acquire) == pkt_session_gen) {
                 uint16_t nx = md_get_u16_le(msg_body + 0u);
                 uint16_t ny = md_get_u16_le(msg_body + 2u);
-                tr->cb.on_cursor_pos(tr->cb.user_ctx, nx, ny);
+                uint32_t ack_seq = (msg_len >= 8u) ? md_get_u32_le(msg_body + 4u) : 0u;
+                uint16_t disp_w = (msg_len >= 12u) ? md_get_u16_le(msg_body + 8u) : 0u;
+                uint16_t disp_h = (msg_len >= 12u) ? md_get_u16_le(msg_body + 10u) : 0u;
+
+                bool suppress_stale = false;
+                if (msg_len >= 8u) {
+                    pthread_mutex_lock(&tr->sess_mu);
+                    uint32_t local_seq = tr->fast_mouse_tx_seq;
+                    uint64_t last_tx = tr->last_fast_mouse_tx_us;
+                    pthread_mutex_unlock(&tr->sess_mu);
+                    if (local_seq != 0u &&
+                        (int32_t)(ack_seq - local_seq) < 0 &&
+                        now_us < last_tx + 200000ULL) {
+                        suppress_stale = true;
+                    }
+                }
+                if (!suppress_stale) {
+                    tr->cb.on_cursor_pos(tr->cb.user_ctx, nx, ny, disp_w, disp_h);
+                }
             }
             break;
         }
@@ -2821,9 +2843,11 @@ MdStatus md_transport_host_send_ctrl(MdTransport *tr,
     return st;
 }
 
-MdStatus md_transport_host_send_cursor_pos(MdTransport *tr,
-                                           uint16_t norm_x,
-                                           uint16_t norm_y) {
+MdStatus md_transport_host_send_cursor_pos_ex(MdTransport *tr,
+                                              uint16_t norm_x,
+                                              uint16_t norm_y,
+                                              uint16_t disp_w,
+                                              uint16_t disp_h) {
     if (!tr || !tr->is_host || !tr->locks_init) {
         return MD_ERR_INVALID_ARG;
     }
@@ -2831,11 +2855,25 @@ MdStatus md_transport_host_send_cursor_pos(MdTransport *tr,
         (uint32_t)MD_STATE_CONNECTED) {
         return MD_ERR_NOT_PAIRED;
     }
-    uint8_t pt[5];
+    uint32_t ack_seq = 0u;
+    pthread_mutex_lock(&tr->sess_mu);
+    ack_seq = tr->fast_mouse_rx_seq;
+    pthread_mutex_unlock(&tr->sess_mu);
+
+    uint8_t pt[13];
     pt[0] = (uint8_t)MD_MSG_CURSOR_POS;
     md_put_u16_le(pt + 1u, norm_x);
     md_put_u16_le(pt + 3u, norm_y);
+    md_put_u32_le(pt + 5u, ack_seq);
+    md_put_u16_le(pt + 9u, disp_w);
+    md_put_u16_le(pt + 11u, disp_h);
     return md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, sizeof(pt), NULL);
+}
+
+MdStatus md_transport_host_send_cursor_pos(MdTransport *tr,
+                                           uint16_t norm_x,
+                                           uint16_t norm_y) {
+    return md_transport_host_send_cursor_pos_ex(tr, norm_x, norm_y, 0u, 0u);
 }
 
 void md_transport_host_disconnect_peer(MdTransport *tr) {
@@ -3317,6 +3355,7 @@ MdStatus md_transport_client_send_mouse_fast(MdTransport *tr,
     pthread_mutex_lock(&tr->sess_mu);
     bool valid = tr->sess.valid && tr->has_peer_addr;
     uint32_t seq = ++tr->fast_mouse_tx_seq;
+    tr->last_fast_mouse_tx_us = md_now_us();
     pthread_mutex_unlock(&tr->sess_mu);
     pthread_mutex_unlock(&tr->mu);
     if (!valid) {

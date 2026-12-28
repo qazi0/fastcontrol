@@ -42,7 +42,9 @@ typedef void (*MdOnDevicePairedFn)(void *user_ctx,
 
 typedef void (*MdOnCursorPosFn)(void *user_ctx,
                                 uint16_t norm_x,
-                                uint16_t norm_y);
+                                uint16_t norm_y,
+                                uint16_t disp_w,
+                                uint16_t disp_h);
 
 typedef struct MdTransportCallbacks {
     void *user_ctx;
@@ -96,6 +98,11 @@ MdStatus md_transport_host_send_ctrl(MdTransport *tr,
 MdStatus md_transport_host_send_cursor_pos(MdTransport *tr,
                                            uint16_t norm_x,
                                            uint16_t norm_y);
+MdStatus md_transport_host_send_cursor_pos_ex(MdTransport *tr,
+                                              uint16_t norm_x,
+                                              uint16_t norm_y,
+                                              uint16_t disp_w,
+                                              uint16_t disp_h);
 void md_transport_host_disconnect_peer(MdTransport *tr);
 MdStatus md_transport_host_register_device(MdTransport *tr,
                                            const uint8_t x25519_pk[MD_KEY_LEN],

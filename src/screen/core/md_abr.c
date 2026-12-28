@@ -125,21 +125,27 @@ bool md_abr_on_feedback(MdAbrController *abr,
     }
     abr->loss_permille = loss_permille;
 
-    /* Normal home Wi-Fi fluctuates 5-60 ms; treat sustained AP bufferbloat (RTT >= 160 ms on LAN
-     * or > 3x baseline + 70 ms) or packet loss >= 4% as congestion with calm damped backoff. */
+    /* Normal home Wi-Fi fluctuates 5-60 ms; treat sustained AP bufferbloat (RTT >= 140 ms on LAN
+     * or > 3x baseline + 50 ms) or packet loss >= 4% as congestion for bitrate adaptation.
+     * Keep target_fps locked at base_fps (120 FPS) across RTT jitter (matching LightDesk),
+     * stepping FPS down only under sustained severe packet loss (>= 15%). */
     uint32_t abs_bloat_us = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
-                                ? 240000u
-                                : 160000u;
+                                ? 220000u
+                                : 140000u;
     bool rtt_spike = (rtt_us >= abs_bloat_us) ||
-                     (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 3u + 70000u);
-    bool severe_bloat = (rtt_us >= 300000u) || (loss_permille >= 150u);
+                     (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 3u + 50000u);
+    bool severe_bloat = (rtt_us >= 260000u) || (loss_permille >= 150u);
     bool congested = (loss_permille >= 40u) || rtt_spike;
 
     if (congested) {
         abr->clean_streak = 0u;
         if (now_us >= abr->last_congestion_us + 500000u) {
-            if (abr->congested_streak < 255u) {
-                abr->congested_streak++;
+            if (loss_permille >= 150u) {
+                if (abr->congested_streak < 255u) {
+                    abr->congested_streak++;
+                }
+            } else {
+                abr->congested_streak = 0u;
             }
             uint32_t drop_pct = severe_bloat ? 30u : 20u;
             uint32_t reduced = abr->target_kbps - (abr->target_kbps * drop_pct) / 100u;
@@ -147,41 +153,32 @@ bool md_abr_on_feedback(MdAbrController *abr,
                 reduced = abr->min_kbps;
             }
             abr->target_kbps = reduced;
-            /* Require sustained congestion (>= 3 intervals = 1.5s) before stepping capture FPS
-             * so SCStream updateConfiguration never flaps on momentary Wi-Fi jitter. */
-            if (abr->congested_streak >= 3u) {
-                if ((loss_permille >= 150u || rtt_us >= 350000u) && abr->base_fps >= 60u) {
-                    abr->target_fps = 30u;
-                } else if ((loss_permille >= 80u || rtt_us >= 200000u) && abr->base_fps > 60u &&
-                           abr->target_fps > 60u) {
-                    abr->target_fps = 60u;
-                }
+            /* Step capture FPS only under sustained severe RF loss (>= 15% for >= 2s),
+             * never on Wi-Fi RTT jitter alone so 120 FPS stays fluid. */
+            if (loss_permille >= 150u && abr->congested_streak >= 4u && abr->base_fps >= 60u) {
+                abr->target_fps = (abr->base_fps > 60u && abr->target_fps > 60u) ? 60u : 30u;
             }
             abr->last_congestion_us = now_us;
         }
-    } else if (loss_permille < 15u && rtt_us < 100000u &&
-               now_us >= abr->last_congestion_us + 800000u &&
-               now_us >= abr->last_update_us + 400000u) {
+    } else if (loss_permille < 20u && rtt_us < 110000u &&
+               now_us >= abr->last_congestion_us + 650000u &&
+               now_us >= abr->last_update_us + 350000u) {
         abr->congested_streak = 0u;
         if (abr->clean_streak < 255u) {
             abr->clean_streak++;
         }
         uint32_t step = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
                           ? 600u
-                          : 1800u;
+                          : 2000u;
         uint32_t grown = abr->target_kbps + step;
         if (grown > abr->max_kbps) {
             grown = abr->max_kbps;
         }
         abr->target_kbps = grown;
-        /* Hysteresis (>= 6 clean intervals ~2.4s) before stepping capture FPS back up. */
-        if (abr->target_fps < abr->base_fps && abr->clean_streak >= 6u) {
+        /* Restore user-selected capture FPS quickly (~0.7s of clean link) once loss clears. */
+        if (abr->target_fps < abr->base_fps && abr->clean_streak >= 2u) {
             abr->clean_streak = 0u;
-            if (abr->target_fps < 60u && abr->base_fps >= 60u) {
-                abr->target_fps = 60u;
-            } else {
-                abr->target_fps = abr->base_fps;
-            }
+            abr->target_fps = abr->base_fps;
         }
         abr->last_update_us = now_us;
     }

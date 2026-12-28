@@ -540,7 +540,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         env,
         g_jni.cls_listener,
         "onCursorPos",
-        "(II)V");
+        "(IIII)V");
 
     if (g_jni.mid_string_ctor == NULL ||
         g_jni.str_utf8 == NULL ||
@@ -849,7 +849,11 @@ static void md_cb_on_ctrl_msg(void *user_ctx,
     md_jni_release_env(detach_now);
 }
 
-static void md_cb_on_cursor_pos(void *user_ctx, uint16_t norm_x, uint16_t norm_y) {
+static void md_cb_on_cursor_pos(void *user_ctx,
+                                uint16_t norm_x,
+                                uint16_t norm_y,
+                                uint16_t disp_w,
+                                uint16_t disp_h) {
     MdJniClientCtx *ctx = (MdJniClientCtx *)user_ctx;
     if (ctx == NULL || ctx->listener_ref == NULL) {
         return;
@@ -861,7 +865,13 @@ static void md_cb_on_cursor_pos(void *user_ctx, uint16_t norm_x, uint16_t norm_y
     }
     md_jni_set_in_callback(true);
     (*env)->CallVoidMethod(
-        env, ctx->listener_ref, g_jni.mid_on_cursor_pos, (jint)norm_x, (jint)norm_y);
+        env,
+        ctx->listener_ref,
+        g_jni.mid_on_cursor_pos,
+        (jint)norm_x,
+        (jint)norm_y,
+        (jint)disp_w,
+        (jint)disp_h);
     md_jni_clear_exception(env, "onCursorPos");
     md_jni_set_in_callback(false);
     md_jni_release_env(detach_now);
