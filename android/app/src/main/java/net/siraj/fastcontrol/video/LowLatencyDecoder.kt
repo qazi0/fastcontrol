@@ -607,19 +607,14 @@ private class AndroidMediaCodecBackend(
                 onRenderedPts(readyPts[0])
                 return DrainResult.OK
             }
-            val keepStart = (readyCount - 3).coerceAtLeast(0)
-            for (i in 0 until keepStart) {
+            // Drop any queued stale frames immediately and render only the latest frame for zero visual lag.
+            val lastIdx = readyCount - 1
+            for (i in 0 until lastIdx) {
                 active.releaseOutputBuffer(readyIndices[i], false)
                 onRenderedPts(readyPts[i])
             }
-            val baseNs = System.nanoTime()
-            var slot = 0
-            for (i in keepStart until readyCount) {
-                val targetNs = baseNs + slot.toLong() * 16_666_667L
-                active.releaseOutputBuffer(readyIndices[i], targetNs)
-                onRenderedPts(readyPts[i])
-                slot++
-            }
+            active.releaseOutputBuffer(readyIndices[lastIdx], true)
+            onRenderedPts(readyPts[lastIdx])
             DrainResult.OK
         } catch (ex: Exception) {
             Log.w(TAG, "drainLatest failed", ex)
@@ -648,6 +643,7 @@ private class AndroidMediaCodecBackend(
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 120)
             setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height * 3 / 2, 2 * 1024 * 1024))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

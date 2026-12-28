@@ -309,8 +309,8 @@ static void apply_rate_properties(VTCompressionSessionRef session,
         CFRelease(avg_bps_num);
     }
 
-    int32_t peak_bytes_per_sec = (int32_t)((bitrate_kbps * 1000u / 8u) * 2u);
-    double window_sec = 1.0;
+    int32_t peak_bytes_per_sec = (int32_t)(((uint64_t)bitrate_kbps * 1000u / 8u) * 135u / 100u);
+    double window_sec = 0.5;
     CFNumberRef peak_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &peak_bytes_per_sec);
     CFNumberRef win_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &window_sec);
     if (peak_num && win_num) {

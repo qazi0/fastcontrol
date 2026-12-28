@@ -423,12 +423,23 @@ static void md_host_request_idr(MdTransport *tr,
         return;
     }
     bool fire = false;
+    uint32_t cur_rtt = atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
+    uint64_t cooldown_us = MD_IDR_COALESCE_US;
+    if (!bypass_coalesce && cur_rtt > 120000u) {
+        uint64_t scaled = (uint64_t)cur_rtt * 2u;
+        if (scaled > 1200000u) {
+            scaled = 1200000u;
+        }
+        if (scaled > cooldown_us) {
+            cooldown_us = scaled;
+        }
+    }
     pthread_mutex_lock(&tr->mu);
     bool gen_ok = (atomic_load_explicit(&tr->session_gen, memory_order_acquire) == expected_gen);
     if (gen_ok &&
         (bypass_coalesce ||
          tr->last_idr_cb_us == 0u ||
-         now_us >= tr->last_idr_cb_us + MD_IDR_COALESCE_US)) {
+         now_us >= tr->last_idr_cb_us + cooldown_us)) {
         tr->last_idr_cb_us = now_us;
         fire = true;
     }
@@ -1793,10 +1804,10 @@ static void md_handle_keepalive(MdTransport *tr,
         rtt_epoch = tr->rtt_epoch_us;
         pthread_mutex_unlock(&tr->sess_mu);
         uint64_t rtt64 = now_us - ts_us;
-        if (ts_us >= rtt_epoch && rtt64 <= 3000000ULL) {
+        if (ts_us >= rtt_epoch && rtt64 <= 5000000ULL) {
             uint32_t sample = (uint32_t)rtt64;
             uint32_t prev = atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
-            uint32_t smoothed = (prev == 0u || prev > 3000000u || sample * 2u < prev)
+            uint32_t smoothed = (prev == 0u || prev > 5000000u || sample * 2u < prev)
                                   ? sample
                                   : ((prev * 3u + sample) / 4u);
             atomic_store_explicit(&tr->t_rtt_us, smoothed, memory_order_relaxed);

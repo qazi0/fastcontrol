@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -129,6 +130,7 @@ class ScreenSessionController(
     @Volatile private var lastClipboardFromMac: String = ""
     @Volatile private var lastWebStateEmitMs: Long = 0L
     @Volatile private var openStartedMs: Long = 0L
+    @Volatile private var wifiLock: WifiManager.WifiLock? = null
 
     private val lifecycleLock = Any()
 
@@ -492,8 +494,10 @@ class ScreenSessionController(
             },
             onFirstFrameRendered = {
                 if (!attemptTracker.isCurrent(attemptId)) return@LowLatencyDecoder
-                val firstMs = (android.os.SystemClock.elapsedRealtime() - openStartedMs).coerceAtLeast(0L)
-                Log.i(TAG, "First frame rendered in ${firstMs}ms")
+                if (!_state.value.firstFrameRendered) {
+                    val firstMs = (android.os.SystemClock.elapsedRealtime() - openStartedMs).coerceAtLeast(0L)
+                    Log.i(TAG, "First frame rendered in ${firstMs}ms")
+                }
                 _state.update { cur ->
                     if (!cur.visible) cur
                     else cur.copy(
@@ -550,6 +554,7 @@ class ScreenSessionController(
             )
         }
         touchEngine.resetZoom()
+        acquireLowLatencyWifiLock()
         onKeepScreenOnChanged("screen", true)
         onDisplayRefreshRateChanged(true)
         emitScreenStateToWeb(force = true)
@@ -1436,6 +1441,7 @@ class ScreenSessionController(
             fireHostSessionDelete(serverToNotify, baseToNotify)
         }
 
+        releaseLowLatencyWifiLock()
         onKeepScreenOnChanged("screen", false)
         onDisplayRefreshRateChanged(false)
 
@@ -1950,6 +1956,7 @@ class ScreenSessionController(
     }
 
     private fun emitScreenStateToWeb(force: Boolean) {
+        if (!force && _state.value.visible) return
         val now = System.currentTimeMillis()
         if (!force && now - lastWebStateEmitMs < 450L) return
         lastWebStateEmitMs = now
@@ -1969,10 +1976,40 @@ class ScreenSessionController(
         mainHandler.post { onEmitWebVoiceState(payload) }
     }
 
-    private fun streamProfileFor(preset: Int, targetFps: Int): Triple<Int, Int, Int> = when (preset) {
-        MdConstants.QUALITY_CRISP_TEXT -> Triple(2560, 1600, if (targetFps >= 90) 32_000 else 24_000)
-        MdConstants.QUALITY_LOW_BANDWIDTH -> Triple(1440, 900, 6_000)
-        else -> Triple(1920, 1200, if (targetFps >= 90) 20_000 else 14_000)
+    private fun acquireLowLatencyWifiLock() {
+        synchronized(lifecycleLock) {
+            if (wifiLock?.isHeld == true) return
+            runCatching {
+                val wm = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                val lock = wm.createWifiLock(mode, "FastControl:LiveScreen")
+                lock.setReferenceCounted(false)
+                lock.acquire()
+                wifiLock = lock
+            }
+        }
+    }
+
+    private fun releaseLowLatencyWifiLock() {
+        synchronized(lifecycleLock) {
+            val lock = wifiLock
+            wifiLock = null
+            if (lock != null) {
+                runCatching { if (lock.isHeld) lock.release() }
+            }
+        }
+    }
+
+    private fun streamProfileFor(preset: Int, @Suppress("UNUSED_PARAMETER") targetFps: Int): Triple<Int, Int, Int> = when (preset) {
+        // Exact 16-aligned LightDesk profiles proven for sustained 60-120 FPS on Apple Silicon + Snapdragon.
+        MdConstants.QUALITY_CRISP_TEXT -> Triple(2048, 1328, 25_000)
+        MdConstants.QUALITY_LOW_BANDWIDTH -> Triple(1280, 800, 6_000)
+        else -> Triple(1664, 1072, 14_000)
     }
 
     companion object {

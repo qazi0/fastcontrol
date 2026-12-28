@@ -56,6 +56,8 @@ struct ScreenHost {
     _Atomic bool pending_focus;
     _Atomic uint32_t pending_bitrate_kbps;
     _Atomic uint32_t pending_bitrate_fps;
+    _Atomic uint32_t abr_active_kbps;
+    _Atomic uint32_t abr_active_fps;
     _Atomic uint64_t last_video_frame_us;
     _Atomic uint64_t last_cursor_packed;
 
@@ -293,6 +295,12 @@ static void host_on_bitrate_target(void *user_ctx, uint32_t target_kbps, uint32_
     if (!sh) {
         return;
     }
+    if (target_kbps > 0u) {
+        atomic_store_explicit(&sh->abr_active_kbps, target_kbps, memory_order_release);
+    }
+    if (target_fps > 0u) {
+        atomic_store_explicit(&sh->abr_active_fps, target_fps, memory_order_release);
+    }
     atomic_store_explicit(&sh->pending_bitrate_kbps, target_kbps, memory_order_release);
     atomic_store_explicit(&sh->pending_bitrate_fps, target_fps, memory_order_release);
     sh_wake_bg(sh);
@@ -326,6 +334,11 @@ static void host_on_session_state(void *user_ctx,
 
         md_macos_release_held_inputs();
         md_macos_wake_display();
+        uint32_t init_abr_kbps = (telemetry != NULL && telemetry->bitrate_kbps >= 500u)
+                                     ? telemetry->bitrate_kbps
+                                     : 10000u;
+        atomic_store_explicit(&sh->abr_active_kbps, init_abr_kbps, memory_order_release);
+        atomic_store_explicit(&sh->abr_active_fps, 0u, memory_order_release);
         atomic_store_explicit(&sh->last_cursor_packed, UINT64_MAX, memory_order_release);
         atomic_store_explicit(&sh->want_capture, true, memory_order_release);
         sh_wake_bg(sh);
@@ -706,12 +719,17 @@ static void *host_bg_thread_main(void *arg) {
                      * will re-arm pending_reconfig and wake bg_thread on the next iteration. */
                     atomic_store_explicit(&sh->pending_reconfig, false, memory_order_release);
                     atomic_store_explicit(&sh->pending_idr, false, memory_order_release);
+                    uint32_t init_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                    uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
+                    if (abr_kbps >= 500u && (init_kbps == 0u || abr_kbps < init_kbps)) {
+                        init_kbps = abr_kbps;
+                    }
                     MdCapturePipeline *new_cap = NULL;
                     if (md_capture_create(cfg_snap.codec,
                                           cfg_snap.target_width,
                                           cfg_snap.target_height,
                                           cfg_snap.target_fps,
-                                          (uint32_t)cfg_snap.max_bitrate_kbps,
+                                          init_kbps,
                                           host_on_encoded_frame,
                                           sh,
                                           &new_cap) == MD_OK) {
@@ -745,12 +763,22 @@ static void *host_bg_thread_main(void *arg) {
         } else if (want_cap && is_running && cap != NULL) {
             /* Drain pending reconfigure, focus, bitrate, and IDR requests without holding sh->lock. */
             if (atomic_exchange_explicit(&sh->pending_reconfig, false, memory_order_acq_rel)) {
+                uint32_t eff_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
+                if (abr_kbps >= 500u && (eff_kbps == 0u || abr_kbps < eff_kbps)) {
+                    eff_kbps = abr_kbps;
+                }
+                uint16_t eff_fps = cfg_snap.target_fps;
+                uint32_t abr_fps = atomic_load_explicit(&sh->abr_active_fps, memory_order_acquire);
+                if (abr_fps >= 15u && abr_fps < eff_fps) {
+                    eff_fps = (uint16_t)abr_fps;
+                }
                 MdStatus reconf_st = md_capture_reconfigure(cap,
                                                             cfg_snap.codec,
                                                             cfg_snap.target_width,
                                                             cfg_snap.target_height,
-                                                            cfg_snap.target_fps,
-                                                            (uint32_t)cfg_snap.max_bitrate_kbps);
+                                                            eff_fps,
+                                                            eff_kbps);
                 MdVideoCodec eff_codec = md_capture_get_effective_codec(cap);
                 if (reconf_st == MD_OK) {
                     pthread_mutex_lock(&sh->lock);
@@ -958,6 +986,8 @@ ScreenHost *screen_host_create(
     atomic_init(&sh->pending_focus, false);
     atomic_init(&sh->pending_bitrate_kbps, 0u);
     atomic_init(&sh->pending_bitrate_fps, 0u);
+    atomic_init(&sh->abr_active_kbps, 10000u);
+    atomic_init(&sh->abr_active_fps, 0u);
     atomic_init(&sh->last_video_frame_us, 0u);
     atomic_init(&sh->last_cursor_packed, UINT64_MAX);
 

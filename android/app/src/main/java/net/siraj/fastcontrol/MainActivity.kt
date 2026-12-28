@@ -724,7 +724,12 @@ class MainActivity : ComponentActivity() {
 
     private fun applyWebViewTransition(alpha: Float, translationXPx: Float) {
         if (isDestroyed || rendererDead || !::webView.isInitialized) return
-        webView.alpha = alpha.coerceIn(0.0f, 1.0f)
+        val clamped = alpha.coerceIn(0.0f, 1.0f)
+        val wantVis = if (clamped <= 0.01f) View.INVISIBLE else View.VISIBLE
+        if (webView.visibility != wantVis) {
+            webView.visibility = wantVis
+        }
+        webView.alpha = clamped
         webView.translationX = translationXPx
     }
 
