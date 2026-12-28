@@ -256,6 +256,8 @@ internal object FcIcons {
     val Crop by lazy { icon("Crop", "M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4") }
     val Paste by lazy { icon("Paste", "M9 4H6a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1h-3M9 3h6v3H9z") }
     val Space by lazy { icon("Space", "M5 10v5h14v-5") }
+    val Sun by lazy { icon("Sun", "M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10zM12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41") }
+    val Refresh by lazy { icon("Refresh", "M20 8a8 8 0 1 0 .2 7M20 3v5h-5") }
 }
 
 @Composable
@@ -279,7 +281,7 @@ internal fun FcText(
     BasicText(text = text, modifier = modifier, style = style.copy(color = color), maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }
 
-/** One 48dp icon target. [active] fills with ink, the same treatment as a latched key. */
+/** One 48dp icon target. [active] fills subtly or with ink when [activeContainer] is specified. */
 @Composable
 internal fun FcIconButton(
     icon: ImageVector,
@@ -289,11 +291,13 @@ internal fun FcIconButton(
     active: Boolean = false,
     enabled: Boolean = true,
     tint: Color = Fc.colors.ink,
+    activeContainer: Color = Fc.colors.ink,
+    activeTint: Color = Fc.colors.onInk,
 ) {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
     val fill = when {
-        active -> Fc.colors.ink
+        active -> activeContainer
         pressed -> Fc.colors.high
         else -> Color.Transparent
     }
@@ -306,7 +310,7 @@ internal fun FcIconButton(
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(40.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
-            FcIcon(icon, tint = if (active) Fc.colors.onInk else if (enabled) tint else Fc.colors.faint)
+            FcIcon(icon, tint = if (active) activeTint else if (enabled) tint else Fc.colors.faint)
         }
     }
 }

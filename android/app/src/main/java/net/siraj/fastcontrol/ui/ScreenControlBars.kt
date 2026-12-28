@@ -7,20 +7,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -32,6 +33,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
@@ -43,6 +46,7 @@ import net.siraj.fastcontrol.session.MouseMode
 import net.siraj.fastcontrol.session.ScreenOverlayCallbacks
 import net.siraj.fastcontrol.session.ScreenOverlayState
 import net.siraj.fastcontrol.session.ScreenPhase
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val WINDOW_LIMIT = 6
@@ -75,7 +79,7 @@ internal fun Modifier.movable(position: BarPosition): Modifier = this
         detectDragGestures { change, amount -> change.consume(); position.drag(amount) }
     }
 
-/** 344dp: Back, frame rate over latency, Rotate, Voice Call, Controls, Hide. */
+/** 344dp: Back, frame rate over latency, Rotate, Voice Call (turns into red End Call when active), Controls, Hide. */
 @Composable
 internal fun TopControlBar(
     state: ScreenOverlayState,
@@ -106,8 +110,17 @@ internal fun TopControlBar(
             label = if (state.voiceCallActive) "End Voice Call" else "Start Voice Call",
             onClick = callbacks::onToggleVoiceCall,
             active = state.voiceCallActive,
+            activeContainer = Color(0xFF33181B),
+            activeTint = Fc.colors.error,
         )
-        FcIconButton(FcIcons.Controls, "Controls", onToggleControls, active = controlsOpen)
+        FcIconButton(
+            icon = FcIcons.Controls,
+            label = "Controls",
+            onClick = onToggleControls,
+            active = controlsOpen,
+            activeContainer = Fc.colors.high,
+            activeTint = Fc.colors.ink,
+        )
         FcIconButton(FcIcons.Up, "Hide Controls", { onExpand(false) }, tint = Fc.colors.muted)
     }
 }
@@ -144,7 +157,16 @@ internal fun BottomControlBar(
     modifier: Modifier = Modifier,
 ) {
     if (!expanded) {
-        Box(modifier.fcFloating()) { FcIconButton(FcIcons.Command, "Show Keys", { onExpand(true) }, active = latched) }
+        Box(modifier.fcFloating()) {
+            FcIconButton(
+                icon = FcIcons.Command,
+                label = "Show Keys",
+                onClick = { onExpand(true) },
+                active = latched,
+                activeContainer = Fc.colors.high,
+                activeTint = Fc.colors.ink,
+            )
+        }
         return
     }
     Row(
@@ -152,16 +174,41 @@ internal fun BottomControlBar(
         horizontalArrangement = Arrangement.spacedBy(FcSpace.S1),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        FcIconButton(FcIcons.Command, if (keysOpen) "Hide Mac Keys" else "Show Mac Keys", onToggleKeys, active = keysOpen || latched)
-        FcIconButton(FcIcons.Keyboard, if (keyboardOpen) "Hide Keyboard" else "Show Keyboard", onToggleKeyboard, active = keyboardOpen)
-        FcIconButton(if (dictating) FcIcons.Stop else FcIcons.Mic, if (dictating) "Finish Dictation" else "Dictate", callbacks::onToggleDictation, active = dictating)
+        FcIconButton(
+            icon = FcIcons.Command,
+            label = if (keysOpen) "Hide Mac Keys" else "Show Mac Keys",
+            onClick = onToggleKeys,
+            active = keysOpen || latched,
+            activeContainer = Fc.colors.high,
+            activeTint = Fc.colors.ink,
+        )
+        FcIconButton(
+            icon = FcIcons.Keyboard,
+            label = if (keyboardOpen) "Hide Keyboard" else "Show Keyboard",
+            onClick = onToggleKeyboard,
+            active = keyboardOpen,
+            activeContainer = Fc.colors.high,
+            activeTint = Fc.colors.ink,
+        )
+        FcIconButton(
+            icon = if (dictating) FcIcons.Stop else FcIcons.Mic,
+            label = if (dictating) "Finish Dictation" else "Dictate",
+            onClick = callbacks::onToggleDictation,
+            active = dictating,
+            activeContainer = Color(0xFF33181B),
+            activeTint = Fc.colors.error,
+        )
         FcIconButton(FcIcons.Photo, "Paste Image", callbacks::onPasteImage)
         FcIconButton(FcIcons.Return, "Return", onReturn)
         FcIconButton(FcIcons.Down, "Hide Keys", { onExpand(false) }, tint = Fc.colors.muted)
     }
 }
 
-/** Inline popover under the top bar. It is never a dialog, so nothing can stack on it. */
+/**
+ * Compact LightDesk-style inline stream controls popover: dark recessed segmented bars with
+ * subtle elevated selection pills (zero blinding white blocks), native switches, compact telemetry,
+ * and quick actions.
+ */
 @Composable
 internal fun ControlsPopover(
     state: ScreenOverlayState,
@@ -180,23 +227,34 @@ internal fun ControlsPopover(
             .heightIn(max = maxHeight)
             .fcFloating(FcRadius.Lg)
             .verticalScroll(rememberScrollState())
-            .padding(FcSpace.S4),
-        verticalArrangement = Arrangement.spacedBy(FcSpace.S4),
+            .padding(FcSpace.S3),
+        verticalArrangement = Arrangement.spacedBy(FcSpace.S3),
     ) {
-        Segments("Mouse Mode", listOf("Trackpad", "Direct Touch"), if (state.mouseMode == MouseMode.DIRECT) 1 else 0) {
+        if (state.phase == ScreenPhase.LIVE && state.firstFrameRendered) {
+            TelemetryCard(state)
+        }
+        SleekSegments("Input Mode", listOf("Trackpad", "Direct Touch"), if (state.mouseMode == MouseMode.DIRECT) 1 else 0) {
             callbacks.onSetMouseMode(if (it == 1) MouseMode.DIRECT else MouseMode.TRACKPAD)
         }
-        SwitchRow("Cursor Highlight", state.cursorHighlight, callbacks::onSetCursorHighlight)
-        Segments("Quality", QualityLabels, quality) { callbacks.onSetQuality(it, state.targetFps, state.codec) }
-        Segments("Frame Rate", FrameRates.map { "$it FPS" }, FrameRates.indexOf(state.targetFps)) {
+        SleekSegments("Quality", QualityLabels, quality) { callbacks.onSetQuality(it, state.targetFps, state.codec) }
+        SleekSegments("Frame Rate", FrameRates.map { "$it FPS" }, FrameRates.indexOf(state.targetFps)) {
             callbacks.onSetQuality(quality, FrameRates[it], state.codec)
         }
-        Segments("Video Codec", Codecs.map { it.second }, Codecs.indexOfFirst { it.first == state.codec }) {
+        SleekSegments("Video Codec", Codecs.map { it.second }, Codecs.indexOfFirst { it.first == state.codec }) {
             callbacks.onSetQuality(quality, state.targetFps, Codecs[it].first)
+        }
+        SwitchRow("Cursor Highlight", state.cursorHighlight, callbacks::onSetCursorHighlight)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
+        ) {
+            CompactAction("Wake", FcIcons.Sun, callbacks::onWakeDisplay, Modifier.weight(1f))
+            CompactAction("Refresh", FcIcons.Refresh, callbacks::onRequestKeyframe, Modifier.weight(1f))
+            CompactAction("Clipboard", FcIcons.Paste, callbacks::onSyncClipboard, Modifier.weight(1f))
         }
         if (state.windows.isNotEmpty()) {
             Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S1)) {
-                FcText("Show", Fc.type.bodyMedium)
+                FcText("Focus Window", Fc.type.meta, color = Fc.colors.muted)
                 WindowRow("Full Desktop", "", croppedWindowId == 0L) { onCrop(0L) }
                 val shown = if (showAll) state.windows else state.windows.take(WINDOW_LIMIT)
                 shown.forEach { window ->
@@ -211,25 +269,96 @@ internal fun ControlsPopover(
 }
 
 @Composable
-private fun Segments(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S2)) {
-        FcText(label, Fc.type.bodyMedium)
+private fun TelemetryCard(state: ScreenOverlayState) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(FcRadius.Md)
+            .background(Fc.colors.raised)
+            .padding(horizontal = FcSpace.S3, vertical = FcSpace.S2),
+        verticalArrangement = Arrangement.spacedBy(FcSpace.S1),
+    ) {
+        MetricPair(
+            "Path" to state.pathKind.ifBlank { "LAN" },
+            "RTT" to "${state.rttMs} ms",
+            firstMono = false,
+        )
+        MetricPair(
+            "Encode" to "${state.encodeMs} ms",
+            "Decode" to "${state.decodeMs} ms",
+        )
+        MetricPair(
+            "Bitrate" to String.format(Locale.US, "%.1f Mbps", state.bitrateKbps / 1000f),
+            "Size" to "${state.videoWidth}x${state.videoHeight}",
+        )
+    }
+}
+
+@Composable
+private fun MetricPair(
+    first: Pair<String, String>,
+    second: Pair<String, String>,
+    firstMono: Boolean = true,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(FcSpace.S4),
+    ) {
+        MetricItem(first.first, first.second, Modifier.weight(1f), firstMono)
+        MetricItem(second.first, second.second, Modifier.weight(1f), true)
+    }
+}
+
+@Composable
+private fun MetricItem(label: String, value: String, modifier: Modifier, mono: Boolean) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FcText(label, Fc.type.meta, color = Fc.colors.muted, maxLines = 1)
+        FcText(
+            text = value,
+            style = (if (mono) Fc.type.metaMono else Fc.type.meta).copy(textAlign = TextAlign.End),
+            color = Fc.colors.ink,
+            maxLines = 1,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** Exact LightDesk sleek dark recessed segmented control. */
+@Composable
+private fun SleekSegments(label: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S1)) {
+        FcText(label, Fc.type.meta, color = Fc.colors.muted)
         Row(
-            modifier = Modifier.fillMaxWidth().clip(FcRadius.Md).background(Fc.colors.raised).padding(FcSpace.S1).selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(FcSpace.S1),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(FcRadius.Md)
+                .background(Fc.colors.bg)
+                .selectableGroup(),
         ) {
             options.forEachIndexed { index, option ->
                 val on = index == selected
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .heightIn(min = 48.dp)
+                        .fillMaxSize()
+                        .clip(FcRadius.Md)
+                        .selectable(selected = on, role = Role.RadioButton, onClick = { onSelect(index) })
+                        .padding(FcSpace.S1)
                         .clip(FcRadius.Sm)
-                        .background(if (on) Fc.colors.ink else Fc.colors.raised)
-                        .selectable(selected = on, role = Role.RadioButton, onClick = { onSelect(index) }),
+                        .background(if (on) Fc.colors.high else Color.Transparent),
                     contentAlignment = Alignment.Center,
                 ) {
-                    FcText(option, Fc.type.bodyMedium.copy(textAlign = TextAlign.Center), color = if (on) Fc.colors.onInk else Fc.colors.muted, maxLines = 2)
+                    FcText(
+                        text = option,
+                        style = Fc.type.meta.copy(textAlign = TextAlign.Center),
+                        color = if (on) Fc.colors.ink else Fc.colors.muted,
+                        maxLines = 1,
+                    )
                 }
             }
         }
@@ -239,17 +368,42 @@ private fun Segments(label: String, options: List<String>, selected: Int, onSele
 @Composable
 private fun SwitchRow(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(value = on, role = Role.Switch, onValueChange = onChange),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .toggleable(value = on, role = Role.Switch, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(FcSpace.S4),
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        FcText(label, Fc.type.bodyMedium, modifier = Modifier.weight(1f))
-        Box(
-            modifier = Modifier.width(52.dp).height(32.dp).background(if (on) Fc.colors.ink else Fc.colors.high, FcRadius.Full).padding(if (on) FcSpace.S1 else FcSpace.S2),
-            contentAlignment = if (on) Alignment.CenterEnd else Alignment.CenterStart,
-        ) {
-            Box(Modifier.size(if (on) 24.dp else 16.dp).background(if (on) Fc.colors.onInk else Fc.colors.faint, CircleShape))
-        }
+        FcText(label, Fc.type.bodyMedium)
+        Switch(
+            checked = on,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Fc.colors.ink,
+                checkedTrackColor = Color(0xFF0284C7),
+                uncheckedThumbColor = Fc.colors.muted,
+                uncheckedTrackColor = Fc.colors.raised,
+                uncheckedBorderColor = Fc.colors.high,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun CompactAction(label: String, icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .height(44.dp)
+            .clip(FcRadius.Md)
+            .background(Fc.colors.raised)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = FcSpace.S2),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(FcSpace.S1, Alignment.CenterHorizontally),
+    ) {
+        FcIcon(icon, tint = Fc.colors.muted, size = 16.dp)
+        FcText(label, Fc.type.meta, color = Fc.colors.ink, maxLines = 1)
     }
 }
 
@@ -258,9 +412,9 @@ private fun WindowRow(name: String, title: String, on: Boolean, onClick: () -> U
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 56.dp)
+            .heightIn(min = 48.dp)
             .clip(FcRadius.Sm)
-            .background(if (on) Fc.colors.raised else Fc.colors.surface)
+            .background(if (on) Fc.colors.raised else Color.Transparent)
             .selectable(selected = on, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = FcSpace.S2, vertical = FcSpace.S1),
         verticalAlignment = Alignment.CenterVertically,

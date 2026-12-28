@@ -46,16 +46,17 @@ data class ScreenOverlayState(
     val posterBitmap: Bitmap? = null,
     val fps: Int = 0,
     val latencyMs: Int = 0,
+    val pathKind: String = "",
+    val rttMs: Int = 0,
+    val encodeMs: Int = 0,
+    val decodeMs: Int = 0,
+    val bitrateKbps: Int = 0,
+    val packetLossPct: Float = 0f,
     val errorCode: String = "",
     val errorMessage: String = "",
     val mouseMode: MouseMode = MouseMode.TRACKPAD,
     val cursorHighlight: Boolean = true,
-    val cursorNormX: Float = 0.5f,
-    val cursorNormY: Float = 0.5f,
-    val cursorVisible: Boolean = false,
-    val zoomScale: Float = 1f,
-    val zoomPanX: Float = 0f,
-    val zoomPanY: Float = 0f,
+    val isZoomed: Boolean = false,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val qualityPreset: Int = 1,
@@ -79,6 +80,7 @@ interface ScreenOverlayCallbacks {
     fun onRetry()
     fun onToggleRotate()
     fun onToggleVoiceCall()
+    fun onStopFreefall()
     fun onToggleDictation()
     fun onPasteImage()
     fun onSendKey(macKeyCode: Int, modifiers: Int)
@@ -88,5 +90,8 @@ interface ScreenOverlayCallbacks {
     fun onSetCursorHighlight(enabled: Boolean)
     fun onSetQuality(preset: Int, targetFps: Int, codec: String)
     fun onFocusWindow(windowId: Long, crop: Boolean)
+    fun onWakeDisplay()
+    fun onRequestKeyframe()
+    fun onSyncClipboard()
     fun onResetZoom()
 }

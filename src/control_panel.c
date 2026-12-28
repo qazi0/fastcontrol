@@ -22,14 +22,12 @@ typedef struct FreefallProviderSpec {
 } FreefallProviderSpec;
 
 static const FreefallProviderSpec kFreefallProviders[] = {
-    {"chatgpt:", "ChatGPT"},
-    {"codex:", "Codex"},
-    {"agy:gemini-3-flash", "Antigravity Flash"},
-    {"agy:claude-opus-4-6-thinking", "Antigravity Opus"},
-    {"google:gemini-2.5-flash", "Gemini 2.5 Flash"},
-    {"google:gemini-2.5-pro", "Gemini 2.5 Pro"},
-    {"claude-code:", "Claude Code"},
-    {"openai-compatible:qwen3.5", "Local Qwen 3.5"}
+    {"chatgpt:", "Codex"},
+    {"gemini:gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"},
+    {"agy:gemini-4-hydrogen-low", "Antigravity Hydrogen"},
+    {"agy:gemini-helium-low", "Antigravity Helium"},
+    {"openai-compatible:default", "Splash Local"},
+    {"mlx-fast:Qwen3-VL-4B-Instruct-4bit", "Local MLX"}
 };
 
 static bool is_allowed_freefall_provider(const char *s) {
@@ -327,6 +325,10 @@ char *control_panel_build_json(Hub *hub, size_t *out_len) {
     if (ff_avail) {
         host_freefall_status(ff_prov, sizeof(ff_prov), &ff_running,
                              ff_state, sizeof(ff_state), ff_detail, sizeof(ff_detail));
+        if (ff_prov[0] != '\0') {
+            yyjson_mut_obj_replace(set, yyjson_mut_str(doc, "freefallProvider"),
+                                   yyjson_mut_strcpy(doc, ff_prov));
+        }
     }
     yyjson_mut_obj_add_bool(doc, ff, "available", ff_avail);
     yyjson_mut_obj_add_strcpy(doc, ff, "provider", ff_prov);

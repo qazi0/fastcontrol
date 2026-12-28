@@ -370,7 +370,7 @@ class Conn {
   // connect staggers candidate addresses by 300 ms (trying lastWorkingUrl/base first)
   // and keeps whichever socket opens first.
   dropSockets() {
-    clearTimeout(this.timer);this.timer=0;clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.staggerTimer=0;clearTimeout(this.probeTimer);clearInterval(this.heartbeatTimer);this.heartbeatTimer=0;
+    clearTimeout(this.timer);this.timer=0;clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.staggerTimer=0;clearTimeout(this.probeTimer);clearTimeout(this.homeSyncTimer);this.homeSyncTimer=0;this.pendingHomeSync?.clear?.();clearInterval(this.heartbeatTimer);this.heartbeatTimer=0;
     for (const socket of new Set([this.ws,...this.candidates])) if(socket) {socket.onclose=null;socket.onopen=null;socket.onmessage=null;try{socket.close();}catch{}}
     this.candidates=[];this.ws=null;this.ok=false;this.helloReceived=false;
   }
@@ -496,13 +496,27 @@ class Conn {
       }
     }
   }
-  refreshAllProviders() {
+  refreshAllProviders(skipInitial = null) {
     if (typeof PROVIDERS === "undefined") return;
-    for (const p of PROVIDERS) {
-      if (p === "codex" ? this.capabilities?.codex !== false : !!this.capabilities?.[p]) {
-        this.send({ op: "threads", provider: p });
-        this.send({ op: "projects", provider: p });
+    const enabled = PROVIDERS.filter((p) => (p === "codex" ? this.capabilities?.codex !== false : !!this.capabilities?.[p]));
+    if (typeof S !== "undefined" && S.view === "home" && enabled.length > 1) {
+      this.pendingHomeSync = new Set(enabled);
+      clearTimeout(this.homeSyncTimer);
+      this.homeSyncTimer = setTimeout(() => {
+        this.homeSyncTimer = 0;
+        if (this.pendingHomeSync?.size) {
+          this.pendingHomeSync.clear();
+          scheduleRender();
+        }
+      }, 160);
+    }
+    for (const p of enabled) {
+      if (skipInitial && p === skipInitial && !this.byProvider?.[p]?.threads) {
+        // attach() already requested this provider's initial threads + projects.
+        continue;
       }
+      this.send({ op: "threads", provider: p });
+      this.send({ op: "projects", provider: p });
     }
   }
   pause() {this.paused=true;this.attempt=(this.attempt || 0)+1;this.rememberSeen();this.dropSockets();}
@@ -527,6 +541,10 @@ class Conn {
         cached.threads = m.threads || [];
         const persist = [...cached.threads.filter((t) => !t.subagent && t.origin !== "cli"), ...cached.threads.filter((t) => !t.subagent && t.origin === "cli")].slice(0, 200);
         store.set("threads:" + this.s.id + ":" + provider, persist);
+        if (this.pendingHomeSync?.size) {
+          this.pendingHomeSync.delete(provider);
+          if (!this.pendingHomeSync.size) { clearTimeout(this.homeSyncTimer); this.homeSyncTimer = 0; }
+        }
       }
       if (m.t === "projects") { cached.projects = m.projects || []; cached.home = m.home; }
       if (m.t === "models") {
@@ -534,13 +552,19 @@ class Conn {
         if (hasModels) cached.models = m;
         else if (!cached.models?.models?.length) delete cached.models;
       }
+      const coalescingHome = S.view === "home" && this.pendingHomeSync?.size > 0;
       if (S.provider === "all") {
-        if (m.t === "threads" || m.t === "projects") scheduleRender();
+        if ((m.t === "threads" || m.t === "projects") && !coalescingHome) scheduleRender();
         return;
       }
       if (provider !== S.provider) {
         // Home and Control Panel list every agent, not only the active chat provider.
-        if ((S.view === "panel" || S.view === "home") && (m.t === "threads" || m.t === "projects")) scheduleRender();
+        if ((S.view === "panel" || (S.view === "home" && !coalescingHome)) && (m.t === "threads" || m.t === "projects")) scheduleRender();
+        return;
+      }
+      if (coalescingHome && (m.t === "threads" || m.t === "projects")) {
+        if (m.t === "threads") { this.threads = cached.threads; this.groups = cached.groups; }
+        if (m.t === "projects") { this.projects = cached.projects; this.home = cached.home; }
         return;
       }
     }
@@ -557,7 +581,7 @@ class Conn {
         this.desktop = m.desktop;
         const caps = m.providers && typeof m.providers === "object" ? m.providers : { codex: true, claude: false, antigravity: false, grok: false };
         this.capabilities = { codex: caps.codex !== false, claude: !!caps.claude, antigravity: !!caps.antigravity, grok: !!caps.grok };
-        this.refreshAllProviders();
+        this.refreshAllProviders(S.provider !== "all" ? S.provider : null);
         if (typeof syncProviderButtons === "function") syncProviderButtons();
         if (S.sheet === "providers") S.redraw?.();
         if (S.view === "thread" && S.sid === this.s.id && S.meta && typeof renderMeta === "function") renderMeta();
@@ -1260,15 +1284,33 @@ function projectCardHTML(p) {
 function recentFilterHTML() {
   const filter = S.agentFilter || "all";
   const label = filter === "all" ? "All Agents" : providerName(filter);
-  const opts = ["all", ...PROVIDERS.filter((p) => p === filter || providerSupported(p))];
-  return `<label class="sec-filter"><span>${esc(label)}</span>${I.down}<select data-home-filter aria-label="Filter Recent By Agent">${opts.map((p) => `<option value="${esc(p)}"${p === filter ? " selected" : ""}>${esc(p === "all" ? "All Agents" : providerName(p))}</option>`).join("")}</select></label>`;
+  return `<button type="button" class="sec-filter" data-open-agent-filter aria-haspopup="dialog" aria-label="Filter Recent By Agent">${providerLogoSVG(filter, "agent-ico xs")}<span>${esc(label)}</span>${I.down}</button>`;
+}
+
+let lastHomeListEl = null, lastHomeListHtml = "";
+function hasPendingHomeSync() {
+  for (const [id, c] of conns) {
+    if (S.machine !== "all" && S.machine !== id) continue;
+    if (c.pendingHomeSync?.size > 0) return true;
+  }
+  return false;
+}
+function paintHomeList(list, html) {
+  if (lastHomeListEl === list && lastHomeListHtml === html) return;
+  lastHomeListEl = list;
+  lastHomeListHtml = html;
+  list.innerHTML = html;
 }
 
 function renderHome() {
   renderMachines();
   const list = $("home-list");
   if (!S.servers.length) {
-    list.innerHTML = `<div class="empty"><b>Pair A Computer</b>Run fastcontrol on your computer, then ${Native?.scanPairingQr ? "scan its pairing QR code" : "add it in Settings"}.${Native?.scanPairingQr ? `<div class="empty-actions"><button type="button" class="btn primary scan-qr-btn" data-scan-qr>${I.qr}<span>Scan QR Code</span></button></div>` : ""}</div>`;
+    paintHomeList(list, `<div class="empty"><b>Pair A Computer</b>Run fastcontrol on your computer, then ${Native?.scanPairingQr ? "scan its pairing QR code" : "add it in Settings"}.${Native?.scanPairingQr ? `<div class="empty-actions"><button type="button" class="btn primary scan-qr-btn" data-scan-qr>${I.qr}<span>Scan QR Code</span></button></div>` : ""}</div>`);
+    return;
+  }
+  // Hold steady while the initial multi-provider threads burst arrives (max 160ms) so Recent never bounces.
+  if (lastHomeListEl === list && lastHomeListHtml && !S.query && hasPendingHomeSync()) {
     return;
   }
   const filter = S.agentFilter || "all";
@@ -1290,11 +1332,11 @@ function renderHome() {
     }
     const hits = [...byKey.values()].sort((a, b) => (Number(b.titleHit) - Number(a.titleHit)) || ((b.t.recency || 0) - (a.t.recency || 0))).slice(0, 80);
     if (hits.length) {
-      list.innerHTML = `<div class="sec">Results${S.searchPending ? '<span class="n">Searching</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit, chevron: true })).join("")}</div>`;
+      paintHomeList(list, `<div class="sec">Results${S.searchPending ? '<span class="n">Searching</span>' : ""}</div><div class="group">${hits.map(({ t, titleHit }) => threadRow(t, { showOrigin: true, bodyMatch: !titleHit, chevron: true })).join("")}</div>`);
     } else if (S.searchPending) {
-      list.innerHTML = `<div class="group-loading">${loadingHTML("Searching Sessions")}</div>`;
+      paintHomeList(list, `<div class="group-loading">${loadingHTML("Searching Sessions")}</div>`);
     } else {
-      list.innerHTML = `<div class="empty"><b>No Matches</b>Nothing in titles, projects or messages matches.</div>`;
+      paintHomeList(list, `<div class="empty"><b>No Matches</b>Nothing in titles, projects or messages matches.</div>`);
     }
     return;
   }
@@ -1400,13 +1442,13 @@ function renderHome() {
     const c = [...conns.values()].find((c) => S.machine === "all" || c.s.id === S.machine);
     h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : "Make sure fastcontrol is running and this phone can reach it."}</div>`;
   }
-  list.innerHTML = h;
+  paintHomeList(list, h);
 }
-$("home-list").addEventListener("change", (e) => {
-  const sel = e.target.closest?.("[data-home-filter]");
-  if (sel && sel.value) setAgentFilter(sel.value);
-});
 $("home-list").addEventListener("click", (e) => {
+  if (e.target.closest("[data-open-agent-filter]")) {
+    openSheet("providers", { forFilter: true });
+    return;
+  }
   if (e.target.closest("[data-scan-qr]")) {
     try { Native?.scanPairingQr?.(); } catch {}
     return;
@@ -3966,12 +4008,14 @@ const SHEETS = {
  providers(sh) {
   const opts = arguments[1] || {};
   const forNew = !!opts?.forNew;
+  const forFilter = !!opts?.forFilter;
   const draw = () => {
     const list = availableProviders();
-    const allRow = forNew ? "" : mi("all", providerLogoSVG("all"), "All Agents", "Show All Agents Across Computers", S.provider === "all" ? I.check : "");
+    const active = forFilter ? (S.agentFilter || "all") : S.provider;
+    const allRow = forNew ? "" : mi("all", providerLogoSVG("all"), "All Agents", "Show All Agents Across Computers", active === "all" ? I.check : "");
     sh.innerHTML = `<div class="grip"></div><h2>${forNew ? "Start Chat With" : "Choose Agent"}</h2>` +
       allRow +
-      list.map((provider) => mi(provider, providerLogoSVG(provider), providerName(provider), providerSupported(provider) ? "" : "Unavailable On Connected Computers", !forNew && S.provider === provider ? I.check : "")).join("");
+      list.map((provider) => mi(provider, providerLogoSVG(provider), providerName(provider), providerSupported(provider) ? "" : "Unavailable On Connected Computers", !forNew && active === provider ? I.check : "")).join("");
   };
   S.redraw = draw;
   draw();
@@ -3983,6 +4027,10 @@ const SHEETS = {
     if (forNew) {
       activateConcreteProvider(chosen);
       openSheet("new", { cwd: opts.cwd, sid: opts.sid });
+      return;
+    }
+    if (forFilter) {
+      setAgentFilter(chosen);
       return;
     }
     selectProvider(chosen, false);

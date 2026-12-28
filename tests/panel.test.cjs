@@ -182,23 +182,24 @@ test("shell wiring, service worker and design tokens follow DESIGN.md", () => {
   for (const [name, text] of [["panel.js", panelSource], ["DESIGN.md", read("DESIGN.md")], ["panel.test.cjs", read("tests/panel.test.cjs")]]) assert.ok(!/[\u2013\u2014]/.test(text), `${name} must not contain em or en dashes`);
 });
 
-test("Refined Option A Home Screen button states, All Computers fallback, and single primary invariant", async () => {
-  // 1. Android ready: top Screen button is the single filled primary; all 4 dock keys are neutral.
+test("Refined Option A Home Screen icon button states, All Computers fallback, and dock layout", async () => {
+  // 1. Android ready: top Screen icon button is ready (inline with Search/Settings); all 4 dock keys are balanced neutral.
   const h = harness();
   h.c.renderHomeChrome();
   await h.settle();
   const screenBtn = h.get("home-screen-btn");
   const askBtn = h.get("ask");
   assert.equal(screenBtn.classList.contains("hidden"), false);
-  assert.equal(screenBtn.classList.contains("primary"), true);
+  assert.equal(screenBtn.classList.contains("ready"), true);
   assert.equal(screenBtn.dataset.homeScreenAct, "screen");
+  assert.doesNotMatch(screenBtn.innerHTML, />Screen</, "icon-only inline with Search and Settings");
   assert.equal(askBtn.classList.contains("primary"), false);
   assert.equal(h.get("dock-call").classList.contains("hidden"), false);
   assert.equal(h.get("dock-dictate").classList.contains("hidden"), false);
   assert.equal(h.get("dock-controls").classList.contains("hidden"), false);
   assert.equal(h.get("home-dock").classList.contains("compact-pair"), false);
 
-  // Clicking top Screen button opens Live Screen directly.
+  // Clicking top Screen icon opens Live Screen directly.
   screenBtn.listeners.click();
   assert.deepEqual(h.bridge.at(-1), ["openScreen", { server: "m1", base: "http://192.168.1.101:8787", origin: { view: "home", label: "Back To Home" } }]);
 
@@ -211,23 +212,22 @@ test("Refined Option A Home Screen button states, All Computers fallback, and si
   assert.match(screenBtn.attrs["aria-label"], /Work Mac/);
   assert.match(h.get("computer-switch").innerHTML, /All Computers/);
 
-  // 3. Permission missing shifts Screen button to amber dot neutral and makes New Chat the single primary.
+  // 3. Permission missing shifts Screen icon to amber dot and opens Control Panel on click.
   const perm = harness({ report: { ...REPORT, screen: { ...REPORT.screen, permissions: { screenRecording: false, accessibility: true } } } });
   perm.c.renderHomeChrome();
   await perm.settle();
-  assert.equal(perm.get("home-screen-btn").classList.contains("primary"), false);
+  assert.equal(perm.get("home-screen-btn").classList.contains("ready"), false);
   assert.equal(perm.get("home-screen-btn").dataset.homeScreenAct, "panel");
   assert.match(perm.get("home-screen-btn").innerHTML, /dot wait/);
-  assert.equal(perm.get("ask").classList.contains("primary"), true);
 
-  // 4. Offline shows Reconnect state and triggers reconnect on click.
+  // 4. Offline shows red dot and triggers reconnect on click.
   const off = harness({ ok: false });
   off.c.renderHomeChrome();
   assert.equal(off.get("home-screen-btn").classList.contains("hidden"), false);
-  assert.equal(off.get("home-screen-btn").classList.contains("primary"), false);
+  assert.equal(off.get("home-screen-btn").classList.contains("ready"), false);
   assert.equal(off.get("home-screen-btn").dataset.homeScreenAct, "reconnect");
-  assert.match(off.get("home-screen-btn").innerHTML, /Reconnect/);
-  assert.equal(off.get("ask").classList.contains("primary"), true);
+  assert.match(off.get("home-screen-btn").innerHTML, /dot off/);
+  assert.match(off.get("home-screen-btn").attrs["aria-label"], /Reconnect/);
   off.get("home-screen-btn").listeners.click();
   assert.deepEqual(off.calls.at(-1), ["connect", true]);
 
@@ -302,7 +302,9 @@ test("Home Running ignores agent filter while Recent honors S.agentFilter", () =
   // Recent honors agentFilter === "codex" (shows Recent Codex, hides Old Antigravity).
   assert.match(codexHtml, /Recent Codex/);
   assert.doesNotMatch(codexHtml, /Old Antigravity/);
-  // Recent appears before Projects, and section headings omit vanity counts.
+  // Recent uses themed sheet trigger button (never native <select>) and omits vanity counts.
+  assert.match(codexHtml, /data-open-agent-filter/);
+  assert.doesNotMatch(codexHtml, /<select[^>]*data-home-filter/);
   assert.ok(codexHtml.indexOf("Running") < codexHtml.indexOf("Recent"));
   assert.ok(codexHtml.indexOf("Recent") < codexHtml.indexOf("Projects"));
 

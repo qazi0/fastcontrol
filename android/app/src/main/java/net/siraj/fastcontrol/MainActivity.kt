@@ -407,6 +407,9 @@ class MainActivity : ComponentActivity() {
                     }
                     LiveScreenOverlay(
                         state = screenState,
+                        cursorPacked = screenController.cursorPacked,
+                        viewportTransform = screenController.viewportTransform,
+                        cursorClickSeq = screenController.cursorClickSeq,
                         callbacks = screenController,
                         onWebViewTransition = { alpha, translationXPx ->
                             applyWebViewTransition(alpha, translationXPx)
@@ -728,9 +731,9 @@ class MainActivity : ComponentActivity() {
     private fun setHighRefreshRate(enabled: Boolean) {
         if (isDestroyed) return
         val attrs = window.attributes
-        val targetModeId = if (!enabled) {
-            0
-        } else {
+        var targetModeId = 0
+        var targetRefresh = 0f
+        if (enabled) {
             val activeDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 display
             } else {
@@ -738,19 +741,23 @@ class MainActivity : ComponentActivity() {
                 windowManager.defaultDisplay
             }
             val currentMode = activeDisplay?.mode
-            val modes = activeDisplay?.supportedModes
-            if (currentMode != null && modes != null) {
-                modes
-                    .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
-                    .maxByOrNull { it.refreshRate }
-                    ?.modeId
-                    ?: 0
+            val bestMode = activeDisplay?.supportedModes
+                ?.filter {
+                    currentMode == null ||
+                        (it.physicalWidth == currentMode.physicalWidth &&
+                            it.physicalHeight == currentMode.physicalHeight)
+                }
+                ?.maxByOrNull { it.refreshRate }
+            if (bestMode != null) {
+                targetModeId = bestMode.modeId
+                targetRefresh = bestMode.refreshRate
             } else {
-                0
+                targetRefresh = 120f
             }
         }
-        if (attrs.preferredDisplayModeId != targetModeId) {
+        if (attrs.preferredDisplayModeId != targetModeId || attrs.preferredRefreshRate != targetRefresh) {
             attrs.preferredDisplayModeId = targetModeId
+            attrs.preferredRefreshRate = targetRefresh
             window.attributes = attrs
         }
     }

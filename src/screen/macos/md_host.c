@@ -568,7 +568,20 @@ static void host_handle_ctrl(void *user_ctx,
         case MD_CTRL_FREEFALL_TASK: {
             if (payload && payload_len > 0u) {
                 md_macos_wake_display();
-                (void)host_freefall_run_task((const char *)payload, payload_len);
+                const char *task_ptr = (const char *)payload;
+                size_t task_len = payload_len;
+                yyjson_doc *tdoc = NULL;
+                if (payload[0] == '{') {
+                    tdoc = yyjson_read((const char *)payload, payload_len, 0);
+                    yyjson_val *troot = tdoc ? yyjson_doc_get_root(tdoc) : NULL;
+                    yyjson_val *vt = (troot && yyjson_is_obj(troot)) ? yyjson_obj_get(troot, "text") : NULL;
+                    if (vt && yyjson_is_str(vt) && yyjson_get_len(vt) > 0u) {
+                        task_ptr = yyjson_get_str(vt);
+                        task_len = yyjson_get_len(vt);
+                    }
+                }
+                (void)host_freefall_run_task(task_ptr, task_len);
+                if (tdoc) yyjson_doc_free(tdoc);
             }
             break;
         }

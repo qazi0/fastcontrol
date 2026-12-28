@@ -103,6 +103,16 @@ class ScreenSessionController(
     )
     val state: StateFlow<ScreenOverlayState> = _state.asStateFlow()
 
+    // Dedicated draw-phase flows so 120Hz mouse movement and pinch/pan never recompose the HUD.
+    private val _cursorPacked = MutableStateFlow(-1L)
+    val cursorPacked: StateFlow<Long> = _cursorPacked.asStateFlow()
+
+    private val _viewportTransform = MutableStateFlow(ViewportTransform())
+    val viewportTransform: StateFlow<ViewportTransform> = _viewportTransform.asStateFlow()
+
+    private val _cursorClickSeq = MutableStateFlow(0L)
+    val cursorClickSeq: StateFlow<Long> = _cursorClickSeq.asStateFlow()
+
     @Volatile private var autoSyncClipboard: Boolean = initialPrefs.autoSyncClipboard
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var activeBaseUrl: String = ""
@@ -151,6 +161,9 @@ class ScreenSessionController(
                 y: Int,
             ) {
                 inputRelease.recordMouseEvent(action, button)
+                if (action == MdConstants.MOUSE_DOWN || action == MdConstants.MOUSE_DOWN_AT_CURSOR) {
+                    _cursorClickSeq.value = _cursorClickSeq.value + 1L
+                }
                 val h = nativeHandle
                 if (h == 0L) return
                 val isMove = action == MdConstants.MOUSE_MOVE_ABS || action == MdConstants.MOUSE_MOVE_REL
@@ -185,12 +198,10 @@ class ScreenSessionController(
             }
 
             override fun onViewportTransformChanged(transform: ViewportTransform) {
-                _state.update {
-                    it.copy(
-                        zoomScale = transform.scale,
-                        zoomPanX = transform.panX,
-                        zoomPanY = transform.panY,
-                    )
+                _viewportTransform.value = transform
+                val zoomed = transform.isZoomed
+                if (_state.value.isZoomed != zoomed) {
+                    _state.update { it.copy(isZoomed = zoomed) }
                 }
             }
 
@@ -228,12 +239,28 @@ class ScreenSessionController(
 
     init {
         voiceObserverScope.launch {
+            var lastDispatchedClause = ""
             voiceCallManager.state.collect { vs ->
+                val clauseChanged = vs.lastSentClause.isNotBlank() && vs.lastSentClause != lastDispatchedClause
+                if (clauseChanged) {
+                    lastDispatchedClause = vs.lastSentClause
+                }
+                if (!vs.isActive) {
+                    lastDispatchedClause = ""
+                }
                 _state.update {
+                    val nextText = when {
+                        !vs.isActive -> ""
+                        vs.liveTranscript.isNotBlank() -> vs.liveTranscript
+                        clauseChanged -> vs.lastSentClause
+                        it.voiceCallText.isNotBlank() -> it.voiceCallText
+                        else -> vs.lastSentClause
+                    }
                     it.copy(
                         voiceCallActive = vs.isActive,
                         voiceCallListening = vs.isListening,
-                        voiceCallText = vs.liveTranscript.ifBlank { vs.lastSentClause },
+                        voiceCallRunning = if (vs.isActive) it.voiceCallRunning else false,
+                        voiceCallText = nextText,
                     )
                 }
                 onKeepScreenOnChanged("voice_call", vs.isActive)
@@ -307,11 +334,24 @@ class ScreenSessionController(
         override fun onClipboardImage(imageBytes: ByteArray) = Unit
 
         override fun onFreefallEvent(utf8Bytes: ByteArray) {
-            val raw = runCatching { String(utf8Bytes, Charsets.UTF_8) }.getOrNull() ?: return
-            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
-            val status = obj.optString("status").lowercase()
-            val running = status in setOf("running", "started", "thinking", "acting")
-            val text = obj.optString("text", obj.optString("summary", ""))
+            val raw = runCatching { String(utf8Bytes, Charsets.UTF_8) }.getOrNull()?.trim() ?: return
+            if (raw.isEmpty()) return
+            var status = ""
+            var text = ""
+            if (raw.startsWith("{")) {
+                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return
+                status = obj.optString("status", obj.optString("state", "")).lowercase()
+                text = obj.optString("text", obj.optString("detail", obj.optString("summary", ""))).trim()
+            } else {
+                val pipe = raw.indexOf('|')
+                if (pipe > 0) {
+                    status = raw.substring(0, pipe).trim().lowercase()
+                    text = raw.substring(pipe + 1).trim()
+                } else {
+                    text = raw
+                }
+            }
+            val running = status in setOf("running", "started", "thinking", "acting", "step")
             _state.update {
                 it.copy(
                     voiceCallRunning = running,
@@ -366,16 +406,14 @@ class ScreenSessionController(
         }
 
         override fun onCursorPos(normX: Int, normY: Int) {
-            val fx = (normX.coerceIn(0, 65535) / 65535f)
-            val fy = (normY.coerceIn(0, 65535) / 65535f)
-            _state.update {
-                it.copy(
-                    cursorNormX = fx,
-                    cursorNormY = fy,
-                    cursorVisible = true,
-                )
+            val cx = normX.coerceIn(0, 65535)
+            val cy = normY.coerceIn(0, 65535)
+            _cursorPacked.value = (cx.toLong() shl 16) or cy.toLong()
+            if (_viewportTransform.value.isZoomed) {
+                mainHandler.post {
+                    touchEngine.followCursorIfZoomed(cx / 65535f, cy / 65535f)
+                }
             }
-            touchEngine.followCursorIfZoomed(fx, fy)
         }
     }
 
@@ -484,6 +522,8 @@ class ScreenSessionController(
             dec.attachSurface(currentSurface)
         }
 
+        _cursorPacked.value = -1L
+        _viewportTransform.value = ViewportTransform()
         _state.update {
             it.copy(
                 visible = true,
@@ -495,12 +535,15 @@ class ScreenSessionController(
                 posterBitmap = null,
                 fps = 0,
                 latencyMs = 0,
+                pathKind = "",
+                rttMs = 0,
+                encodeMs = 0,
+                decodeMs = 0,
+                bitrateKbps = 0,
+                packetLossPct = 0f,
                 errorCode = "",
                 errorMessage = "",
-                cursorVisible = false,
-                zoomScale = 1f,
-                zoomPanX = 0f,
-                zoomPanY = 0f,
+                isZoomed = false,
                 qualityPreset = chosenPreset,
                 targetFps = chosenFps,
                 codec = chosenCodec,
@@ -938,6 +981,42 @@ class ScreenSessionController(
         }
     }
 
+    override fun onStopFreefall() {
+        dispatchVoiceStop()
+        _state.update { it.copy(voiceCallRunning = false) }
+        emitVoiceStateToWeb()
+    }
+
+    override fun onWakeDisplay() {
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) ScreenNative.nativeClientSendWakeDisplay(cur)
+        }
+        showShareNotice("Display Awakened")
+    }
+
+    override fun onRequestKeyframe() {
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) ScreenNative.nativeClientRequestIdr(cur)
+        }
+    }
+
+    override fun onSyncClipboard() {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(appContext)?.toString()
+        if (text.isNullOrEmpty()) {
+            showShareNotice("Phone Clipboard Is Empty")
+            return
+        }
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        submitNative {
+            val cur = nativeHandle
+            if (cur != 0L) ScreenNative.nativeClientSendClipboardText(cur, bytes)
+        }
+        showShareNotice("Clipboard Synced To Mac")
+    }
+
     override fun onResetZoom() {
         touchEngine.resetZoom()
     }
@@ -1193,12 +1272,27 @@ class ScreenSessionController(
                 if (h == 0L) break
                 val t = ScreenNative.nativeClientGetTelemetry(h) ?: continue
                 val fps = ((t.fpsX10 + 5) / 10).coerceAtLeast(0)
-                val latencyMs = ((t.rttUs + t.captureEncodeUs + t.decodeUs) / 1000).coerceAtLeast(0)
+                val rttMs = (t.rttUs / 1000).coerceAtLeast(0)
+                val encMs = (t.captureEncodeUs / 1000).coerceAtLeast(0)
+                val decMs = (t.decodeUs / 1000).coerceAtLeast(0)
+                val latencyMs = (rttMs + encMs + decMs).coerceAtLeast(0)
+                val pathLabel = when (t.activePath) {
+                    MdConstants.PATH_LAN -> "LAN"
+                    MdConstants.PATH_TAILSCALE -> "Tailscale"
+                    MdConstants.PATH_DIRECT -> "Direct"
+                    else -> "Probing"
+                }
                 _state.update { cur ->
                     if (!cur.visible) cur
                     else cur.copy(
                         fps = if (cur.phase == ScreenPhase.LIVE) fps else 0,
                         latencyMs = if (cur.phase == ScreenPhase.LIVE) latencyMs else 0,
+                        pathKind = pathLabel,
+                        rttMs = rttMs,
+                        encodeMs = encMs,
+                        decodeMs = decMs,
+                        bitrateKbps = t.bitrateKbps.coerceAtLeast(0),
+                        packetLossPct = t.packetLossPermille / 10f,
                         videoWidth = if (t.videoWidth > 0) t.videoWidth else cur.videoWidth,
                         videoHeight = if (t.videoHeight > 0) t.videoHeight else cur.videoHeight,
                     )
@@ -1345,6 +1439,8 @@ class ScreenSessionController(
         onKeepScreenOnChanged("screen", false)
         onDisplayRefreshRateChanged(false)
 
+        _cursorPacked.value = -1L
+        _viewportTransform.value = ViewportTransform()
         _state.update {
             it.copy(
                 visible = false,
@@ -1353,7 +1449,7 @@ class ScreenSessionController(
                 posterBitmap = poster,
                 fps = 0,
                 latencyMs = 0,
-                cursorVisible = false,
+                isZoomed = false,
                 errorCode = "",
                 errorMessage = "",
             )
@@ -1630,7 +1726,7 @@ class ScreenSessionController(
         if (trimmed.isEmpty()) return
         val liveHandle = nativeHandle
         if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE) {
-            val payload = JSONObject().put("text", trimmed).toString().toByteArray(Charsets.UTF_8)
+            val payload = trimmed.toByteArray(Charsets.UTF_8)
             submitNative {
                 val cur = nativeHandle
                 if (cur != 0L) ScreenNative.nativeClientSendFreefallTask(cur, payload)

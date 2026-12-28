@@ -322,9 +322,9 @@ window.renderHomeChrome = () => {
     }
   }
 
-  // 2. Top-right Screen button (single filled primary on Android when ready)
+  // 2. Top-right Screen icon button (sleek 44x44 icon inline with Search and Settings)
   const screenBtn = $("home-screen-btn");
-  let screenPrimary = false;
+  let screenReady = false;
   if (screenBtn) {
     const data = id ? panelState.data.get(id) : null;
     const perms = data?.screen?.permissions || {};
@@ -337,23 +337,23 @@ window.renderHomeChrome = () => {
         btnDisabled = waiting;
         btnAct = "reconnect";
         btnLabel = waiting ? `Connecting To ${serverName(id)}` : `Reconnect ${serverName(id)}`;
-        btnHtml = `<span class="dot ${computerDotClass(c)}"></span><span>${waiting ? "Connecting" : "Reconnect"}</span>`;
+        btnHtml = `${PANEL_ICONS.screen}<span class="dot ${computerDotClass(c)}"></span>`;
       } else if (hostCan(id, "screen")) {
         showBtn = true;
         if (permMissing) {
           btnAct = "panel";
           btnLabel = `Allow Screen Permission On ${serverName(id)}`;
-          btnHtml = `<span class="dot wait"></span>${PANEL_ICONS.screen}<span>Screen</span>`;
+          btnHtml = `${PANEL_ICONS.screen}<span class="dot wait"></span>`;
         } else {
-          screenPrimary = true;
+          screenReady = true;
           btnAct = "screen";
           btnLabel = `Open Live Screen On ${serverName(id)}`;
-          btnHtml = `${PANEL_ICONS.screen}<span>Screen</span>`;
+          btnHtml = PANEL_ICONS.screen;
         }
       }
     }
     screenBtn.classList.toggle("hidden", !showBtn);
-    screenBtn.classList.toggle("primary", screenPrimary);
+    screenBtn.classList.toggle("ready", screenReady);
     screenBtn.disabled = btnDisabled;
     if (showBtn) {
       screenBtn.dataset.homeScreenAct = btnAct;
@@ -367,7 +367,7 @@ window.renderHomeChrome = () => {
     }
   }
 
-  // 3. Compact 56px bottom dock (strictly one filled primary on Home)
+  // 3. Compact 56px bottom dock (4 equal neutral keys on Android; New Chat primary on browser/legacy)
   const dock = $("home-dock");
   if (dock) {
     const hasServers = S.servers.length > 0;
@@ -398,10 +398,10 @@ window.renderHomeChrome = () => {
       const html = `${PANEL_ICONS.sliders}<span>Controls</span>`;
       if (panelState.html.dockCtl !== html) { panelState.html.dockCtl = html; ctlBtn.innerHTML = html; }
     }
-    if (askBtn) {
-      askBtn.classList.toggle("primary", hasServers && !screenPrimary);
-    }
     const visibleCount = (showCall ? 1 : 0) + (showDict ? 1 : 0) + (showCtl ? 1 : 0) + (hasServers ? 1 : 0);
+    if (askBtn) {
+      askBtn.classList.toggle("primary", hasServers && visibleCount <= 2);
+    }
     dock.classList.toggle("compact-pair", visibleCount <= 2);
   }
 
@@ -413,7 +413,7 @@ window.renderHomeChrome = () => {
   }
   const side = $("home-side");
   if (side) {
-    const html = homeSideHTML(id, screenPrimary);
+    const html = homeSideHTML(id, false);
     if (panelState.html.homeSide !== html) {
       const active = side.contains(document.activeElement) ? document.activeElement : null;
       const find = active && ["switch", "seg", "select", "do"].map((k) => active.dataset?.[k] && `[data-${k}="${CSS.escape(active.dataset[k])}"]${active.dataset.value ? `[data-value="${CSS.escape(active.dataset.value)}"]` : ""}`).find(Boolean);
