@@ -33,19 +33,46 @@ legacy-go-test:
 	rsync -a --delete web/ legacy-go/web/
 	cd legacy-go && go vet ./... && go test ./...
 
-# Installs a per-user LaunchAgent so the relay starts at login and restarts on crash.
+# Installs the primary C17 relay as a per-user login service (macOS LaunchAgent or Linux systemd).
 install: fastcontrol
-	mkdir -p $(HOME)/.fastcontrol $(HOME)/Library/LaunchAgents
-	cp fastcontrol $(HOME)/.fastcontrol/fastcontrol.next
+	mkdir -p $(HOME)/.fastcontrol
+	chmod 700 $(HOME)/.fastcontrol
+	install -m 755 fastcontrol $(HOME)/.fastcontrol/fastcontrol.next
 	mv $(HOME)/.fastcontrol/fastcontrol.next $(HOME)/.fastcontrol/fastcontrol
-	sed -e "s#__BIN__#$(HOME)/.fastcontrol/fastcontrol#" -e "s#__HOME__#$(HOME)#g" contrib/com.fastcontrol.plist > $(HOME)/Library/LaunchAgents/com.fastcontrol.plist
-	launchctl bootout gui/$$(id -u)/com.fastcontrol 2>/dev/null || true
-	launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.fastcontrol.plist
-	@echo "Pairing link: http://<this-mac-ip>:8787/#t=$$(cat $(HOME)/.fastcontrol/token 2>/dev/null)"
+	@if [ "$$(uname -s)" = Darwin ]; then \
+		mkdir -p $(HOME)/Library/LaunchAgents $(HOME)/Applications; \
+		if [ ! -f $(HOME)/Library/LaunchAgents/com.fastcontrol.plist ]; then \
+			sed -e "s#__BIN__#$(HOME)/.fastcontrol/fastcontrol#" -e "s#__HOME__#$(HOME)#g" contrib/com.fastcontrol.plist > $(HOME)/Library/LaunchAgents/com.fastcontrol.plist; \
+		fi; \
+		install -m 755 contrib/fastcontrol-repair.command $(HOME)/.fastcontrol/repair.command; \
+		ln -sfn $(HOME)/.fastcontrol/repair.command "$(HOME)/Applications/fastcontrol Recovery.command"; \
+		printf '#!/bin/bash\n"$$HOME/.fastcontrol/fastcontrol" -pair\nread -r -p "Press Return to close. " ignored\n' > $(HOME)/.fastcontrol/pair.command; \
+		chmod 755 $(HOME)/.fastcontrol/pair.command; \
+		ln -sfn $(HOME)/.fastcontrol/pair.command "$(HOME)/Applications/fastcontrol Pair.command"; \
+		if launchctl print gui/$$(id -u)/com.fastcontrol >/dev/null 2>&1; then \
+			launchctl kickstart -k gui/$$(id -u)/com.fastcontrol; \
+		else \
+			launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/com.fastcontrol.plist; \
+		fi; \
+	else \
+		mkdir -p $(HOME)/.config/systemd/user; \
+		if [ ! -f $(HOME)/.config/systemd/user/fastcontrol.service ]; then \
+			cp contrib/fastcontrol.service $(HOME)/.config/systemd/user/fastcontrol.service; \
+		fi; \
+		if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then \
+			systemctl --user daemon-reload && systemctl --user enable --now fastcontrol.service && systemctl --user restart fastcontrol.service; \
+		fi; \
+	fi
+	@echo "Installed C17 fastcontrol relay. Show pairing QR: ~/.fastcontrol/fastcontrol -pair"
 
 uninstall:
-	launchctl bootout gui/$$(id -u)/com.fastcontrol 2>/dev/null || true
-	rm -f $(HOME)/Library/LaunchAgents/com.fastcontrol.plist
+	@if [ "$$(uname -s)" = Darwin ]; then \
+		launchctl bootout gui/$$(id -u)/com.fastcontrol 2>/dev/null || true; \
+		rm -f $(HOME)/Library/LaunchAgents/com.fastcontrol.plist "$(HOME)/Applications/fastcontrol Recovery.command" "$(HOME)/Applications/fastcontrol Pair.command"; \
+	else \
+		systemctl --user disable --now fastcontrol.service 2>/dev/null || true; \
+		rm -f $(HOME)/.config/systemd/user/fastcontrol.service; \
+	fi
 
 # Android shell app (android/). Builds from the local Gradle cache and bundles web/.
 ANDROID_APK := android/app/build/outputs/apk/debug/app-debug.apk

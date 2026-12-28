@@ -12,6 +12,7 @@ endif()
 
 option(ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(STATIC_OPENSSL "Link OpenSSL statically for portable release binaries" OFF)
 
 if(ENABLE_ASAN AND ENABLE_TSAN)
     message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN cannot both be ON")
@@ -20,6 +21,10 @@ endif()
 if(APPLE AND EXISTS "/opt/homebrew/opt/openssl@3")
     list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew/opt/openssl@3")
     set(OPENSSL_ROOT_DIR "/opt/homebrew/opt/openssl@3")
+endif()
+
+if(STATIC_OPENSSL)
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
 endif()
 
 find_package(OpenSSL 3 REQUIRED)

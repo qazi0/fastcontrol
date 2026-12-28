@@ -12,18 +12,18 @@ Instant access to your existing Codex, Claude Code, Antigravity, and Grok sessio
 - Attach images, PDFs and other local files to a chat. View chat images full-screen, zoom and download them.
 - Play generated audio in chat and download linked files to Android.
 - Read Markdown files from the connected computer inside the app.
-- Follow Codex and Claude subagent transcripts, Claude workflow workers, background command output, and Antigravity swarms (`Overview`, `Roster`, `Board`, and `@member` steering).
+- Follow Codex and Claude subagent transcripts, Claude workflow workers, background command output, and Antigravity swarms (`Overview`, `Board`, `Members`, `Graph`, colored `@handles`, clickable `#seq` jumps, and live `@member` steering).
 - Receive notifications when tasks finish or need your attention.
 
-## Install on a Mac
+## Install On A Mac
 
-Requires Apple Silicon and macOS 13.3 or newer. Install Codex desktop or Claude Code and sign in, then run:
+Requires Apple Silicon and macOS 13.3 or newer. Install Codex, Claude Code, Antigravity, or Grok and sign in, then run:
 
 ```sh
 curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash
 ```
 
-The installer downloads the relay, verifies its checksum and starts it at login. It also sets up speech transcription. The default model is multilingual Whisper Base Q5: **59,707,625 bytes (56.94 MiB)**. If a supported local MacWhisper model is already installed, fastcontrol reuses it, preferring Parakeet v3.
+The installer downloads the native C17 relay (statically linked against OpenSSL 3 with no Homebrew runtime dependency), verifies its checksum, and starts it at login. It also sets up speech transcription. The default model is multilingual Whisper Base Q5: **59,707,625 bytes (56.94 MiB)**. If a local Parakeet ANE daemon or supported MacWhisper model is already installed, fastcontrol reuses it automatically (preferring Parakeet v3), supporting long-form 10+ minute voice recordings without artificial timeouts (`128 MiB` cap).
 
 To skip the model download:
 
@@ -114,7 +114,7 @@ After updating an older installation, install the new APK and pair again with th
 
 ## Use From Another Computer
 
-Open the target computer's relay address in a browser and pair with its token. The same interface controls its Codex and Claude Code sessions. Add other hosts through Computers.
+Open the target computer's relay address in a browser and pair with its token. The same interface controls its Codex, Claude Code, Antigravity, and Grok sessions. Add other hosts through Computers.
 
 If your browser blocks LAN addresses, forward the relay through SSH:
 
@@ -132,7 +132,11 @@ Audio is sent to the computer selected for the chat, transcribed locally and ret
 
 ## Build From Source
 
-Requires a C17 compiler (Clang or GCC), CMake 3.20 or newer, OpenSSL 3, zlib, SQLite 3, Python 3, and Node.js (for web UI tests):
+The default primary server on macOS and Linux is the native **C17 relay** (`include/`, `src/`, `CMakeLists.txt`).
+
+Prerequisites:
+- **macOS:** Xcode Command Line Tools, CMake 3.20+, OpenSSL 3 (`brew install cmake openssl@3`), Python 3, and Node.js (for web UI tests).
+- **Linux (Ubuntu/Debian):** `sudo apt-get install build-essential cmake libssl-dev libsqlite3-dev zlib1g-dev python3 nodejs`.
 
 ```sh
 git clone https://github.com/qazi0/fastcontrol.git
@@ -142,17 +146,19 @@ make
 ./fastcontrol -no-qr
 ```
 
-Mac commands:
+Common commands:
 
 ```sh
-make install          # Start the C17 relay at login
-make android          # Debug APK
-make android-release  # Signed APK
-make package          # Mac archive and checksums
-make legacy-go        # Build legacy Go fallback binary in legacy-go/
+make install          # Install the C17 relay and start it at login (macOS LaunchAgent / Linux systemd)
+make uninstall        # Stop and remove the login service
+make android          # Build debug Android APK
+make android-release  # Build signed release Android APK
+make package          # Build self-contained release archive and SHA-256 checksums
+make legacy-go        # Build the archived v0.2.35 Go fallback binary in legacy-go/
+make legacy-go-test   # Run go vet and go test inside legacy-go/
 ```
 
-Android builds use Java 17 and Android SDK 36. The Makefile builds Gradle offline; populate the dependency cache with a normal Gradle build on a new machine. Linux packaging uses `scripts/package-linux.sh`, GCC and CMake. Windows packaging uses `scripts/build-windows.ps1`, CMake and Visual Studio with Clang and the C++ tools for the target architecture.
+The v0.2.35 Go implementation is preserved in-tree under `legacy-go/` as a fallback and continues to build the native Windows packages (`scripts/build-windows.ps1`). Android builds use Java 17 and Android SDK 36. The Makefile builds Gradle offline; populate the dependency cache with a normal Gradle build on a new machine. Linux packaging uses `scripts/package-linux.sh`, GCC, and CMake. Windows packaging uses `scripts/build-windows.ps1`, Go, CMake, and Visual Studio with Clang and the C++ tools for the target architecture.
 
 Create `android/signing.properties` locally for signed APKs:
 
