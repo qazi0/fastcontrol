@@ -496,45 +496,58 @@ private class AndroidMediaCodecBackend(
             else -> MediaFormat.MIMETYPE_VIDEO_HEVC
         }
         val codecName = selectBestHardwareDecoder(mime)
-        var created: MediaCodec? = null
-        return try {
-            created = createDecoder(mime, codecName)
-            val format = buildLowLatencyFormat(mime, width, height, csd0, csd1, includeVendorKeys = true)
-            try {
-                created.configure(format, targetSurface, null, 0)
-            } catch (vendorEx: Exception) {
-                Log.w(TAG, "Retrying MediaCodec configure without Qualcomm vendor low-latency keys", vendorEx)
-                // Reset or recreate codec before reconfiguring so it never stays in Error state.
-                val resetOk = runCatching { created?.reset(); true }.getOrDefault(false)
-                if (!resetOk) {
-                    runCatching { created?.release() }
-                    created = createDecoder(mime, codecName)
-                }
-                val cleanFormat = buildLowLatencyFormat(mime, width, height, csd0, csd1, includeVendorKeys = false)
-                created!!.configure(cleanFormat, targetSurface, null, 0)
-            }
-            val activeCodec = created!!
-            runCatching {
-                activeCodec.setOnFrameRenderedListener(
-                    { _, _, _ ->
-                        if (codec === activeCodec && !notifiedFirstFrame) {
-                            notifiedFirstFrame = true
-                            onFirstFrameRendered()
-                        }
-                    },
-                    ownerHandler,
-                )
-            }
-            activeCodec.start()
-            codec = activeCodec
-            Log.i(TAG, "Hardware decoder ready: ${activeCodec.name} ${width}x${height} ($mime)")
-            true
-        } catch (ex: Exception) {
-            Log.e(TAG, "Failed to configure decoder for $mime ${width}x${height}", ex)
-            runCatching { created?.release() }
-            codec = null
-            false
+        data class Attempt(val name: String?, val includeVendorKeys: Boolean, val includeLowLatencyKeys: Boolean)
+        val attempts = buildList {
+            add(Attempt(codecName, includeVendorKeys = true, includeLowLatencyKeys = true))
+            add(Attempt(codecName, includeVendorKeys = false, includeLowLatencyKeys = true))
+            add(Attempt(null, includeVendorKeys = false, includeLowLatencyKeys = false))
         }
+        for ((idx, attempt) in attempts.withIndex()) {
+            var created: MediaCodec? = null
+            try {
+                created = createDecoder(mime, attempt.name)
+                val format = buildLowLatencyFormat(
+                    mime = mime,
+                    width = width,
+                    height = height,
+                    csd0 = csd0,
+                    csd1 = csd1,
+                    includeVendorKeys = attempt.includeVendorKeys,
+                    includeLowLatencyKeys = attempt.includeLowLatencyKeys,
+                )
+                created.configure(format, targetSurface, null, 0)
+                val activeCodec = created
+                runCatching {
+                    activeCodec.setOnFrameRenderedListener(
+                        { _, _, _ ->
+                            if (codec === activeCodec && !notifiedFirstFrame) {
+                                notifiedFirstFrame = true
+                                onFirstFrameRendered()
+                            }
+                        },
+                        ownerHandler,
+                    )
+                }
+                activeCodec.start()
+                codec = activeCodec
+                Log.i(
+                    TAG,
+                    "Hardware decoder ready: ${activeCodec.name} ${width}x${height} ($mime, attempt=${idx + 1})",
+                )
+                return true
+            } catch (ex: Exception) {
+                Log.w(
+                    TAG,
+                    "Decoder start attempt ${idx + 1}/${attempts.size} failed for $mime ${width}x${height} (codec=${attempt.name ?: "default"})",
+                    ex,
+                )
+                runCatching { created?.setOnFrameRenderedListener(null, null) }
+                runCatching { created?.release() }
+            }
+        }
+        Log.e(TAG, "All decoder attempts failed for $mime ${width}x${height}")
+        codec = null
+        return false
     }
 
     override fun flush(): Boolean {
@@ -634,17 +647,22 @@ private class AndroidMediaCodecBackend(
         csd0: ByteArray?,
         csd1: ByteArray?,
         includeVendorKeys: Boolean,
+        includeLowLatencyKeys: Boolean = true,
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_FRAME_RATE, 120)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height * 3 / 2, 2 * 1024 * 1024))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            // Never set KEY_FRAME_RATE=120 here: Qualcomm c2.qti.hevc.decoder.low_latency rejects
+            // 2048x1328@120fps on MediaCodec.start() with err 0xfffffff4/NO_MEMORY. KEY_OPERATING_RATE
+            // clocks the hardware decoder to max speed without tripping session-budget limits.
+            if (includeLowLatencyKeys) {
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height * 3 / 2, 2 * 1024 * 1024))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
             }
             if (includeVendorKeys) {
                 setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
