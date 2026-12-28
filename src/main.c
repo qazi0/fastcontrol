@@ -520,7 +520,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Could not read speech status\n");
             return 1;
         }
-        (void)fwrite(json, 1u, len, stdout);
+        size_t nw = fwrite(json, 1u, len, stdout);
+        (void)nw;
         (void)fputc('\n', stdout);
         free(json);
         return 0;
@@ -539,7 +540,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Could not collect usage report\n");
             return 1;
         }
-        (void)fwrite(json, 1u, len, stdout);
+        size_t nw = fwrite(json, 1u, len, stdout);
+        (void)nw;
         (void)fputc('\n', stdout);
         free(json);
         return 0;

@@ -344,9 +344,9 @@ static size_t normalize_san_list(
 }
 
 static bool san_lists_equal(
-    const char a[TLS_MAX_SANS][TLS_SAN_STR_CAP],
+    char a[TLS_MAX_SANS][TLS_SAN_STR_CAP],
     size_t acount,
-    const char b[TLS_MAX_SANS][TLS_SAN_STR_CAP],
+    char b[TLS_MAX_SANS][TLS_SAN_STR_CAP],
     size_t bcount
 ) {
     if (acount != bcount) {

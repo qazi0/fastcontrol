@@ -1640,8 +1640,10 @@ static bool cl_discover_models(ClaudeManager *cm, char *err_buf, size_t err_cap)
         char *istr = yyjson_mut_to_str(idoc, &ilen);
         yyjson_mut_doc_free(idoc);
         if (istr) {
-            (void)write(in_p[1], istr, ilen);
-            (void)write(in_p[1], "\n", 1);
+            ssize_t nw1 = write(in_p[1], istr, ilen);
+            ssize_t nw2 = write(in_p[1], "\n", 1);
+            (void)nw1;
+            (void)nw2;
             free(istr);
         }
     }

@@ -172,8 +172,57 @@ bool claude_pid_info(pid_t pid, int64_t *out_start_sec, char *out_comm, size_t c
     }
     return true;
 #else
-    (void)pid;
-    return false;
+    char stat_path[64];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", (int)pid);
+    FILE *fp = fopen(stat_path, "r");
+    if (!fp) return false;
+    char buf[2048];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    if (n == 0) return false;
+    buf[n] = '\0';
+
+    char *lp = strchr(buf, '(');
+    char *rp = strrchr(buf, ')');
+    if (!lp || !rp || rp <= lp) return false;
+    if (out_comm && comm_cap > 0) {
+        size_t clen = (size_t)(rp - lp - 1);
+        if (clen >= comm_cap) clen = comm_cap - 1;
+        memcpy(out_comm, lp + 1, clen);
+        out_comm[clen] = '\0';
+    }
+
+    const char *p = rp + 1;
+    while (*p == ' ') p++;
+    /* Skip 19 space-separated fields (fields 3..21) to reach field 22 (starttime). */
+    for (int f = 0; f < 19; f++) {
+        while (*p && *p != ' ') p++;
+        while (*p == ' ') p++;
+        if (*p == '\0') return false;
+    }
+    char *endp = NULL;
+    unsigned long long start_ticks = strtoull(p, &endp, 10);
+    if (!endp || endp == p) return false;
+
+    int64_t btime = 0;
+    FILE *sfp = fopen("/proc/stat", "r");
+    if (!sfp) return false;
+    char line[512];
+    while (fgets(line, sizeof(line), sfp)) {
+        if (strncmp(line, "btime ", 6) == 0) {
+            btime = strtoll(line + 6, NULL, 10);
+            break;
+        }
+    }
+    fclose(sfp);
+    if (btime <= 0) return false;
+
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    if (out_start_sec) {
+        *out_start_sec = btime + (int64_t)(start_ticks / (unsigned long long)hz);
+    }
+    return true;
 #endif
 }
 
