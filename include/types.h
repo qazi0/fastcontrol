@@ -150,6 +150,7 @@ typedef struct RelayConfig {
     char home_dir[512];
     char host_name[256];
     char token[128];
+    char launch_url[2048];
     bool use_tls;
     bool no_qr;
     bool no_screen;
@@ -223,6 +224,8 @@ GrokManager *hub_grok(Hub *hub);
 void hub_set_screen_host(Hub *hub, ScreenHost *sh);
 ScreenHost *hub_screen_host(Hub *hub);
 void hub_compute_token_fp12(const Hub *hub, char out_fp12[13]);
+bool hub_generate_pair_code(Hub *hub, char out_code[7], uint32_t *out_ttl_sec);
+bool hub_exchange_pair_code(Hub *hub, const char *code);
 uint64_t hub_bump_control_panel_rev(Hub *hub);
 uint64_t hub_control_panel_rev(Hub *hub);
 void hub_get_host_settings(Hub *hub, HostSettings *out);

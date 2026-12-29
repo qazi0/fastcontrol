@@ -320,7 +320,7 @@ static void print_usage(const char *prog) {
         "  -port <int>        Port to listen on (default %d)\n"
         "  -screen-port <int> UDP port for screen streaming (default %d)\n"
         "  -no-screen         Disable native screen streaming host\n"
-        "  -app               Open the macOS desktop app window\n"
+        "  -app               Open the native desktop app window\n"
         "  -menubar           Run with macOS menu bar status popover\n"
         "  -bind <spec>       Comma-separated IPs or 'auto' (default auto)\n"
         "  -token-file <path> Pairing token file (default ~/.fastcontrol/token)\n"
@@ -376,6 +376,13 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
         }
 #endif
         has_explicit_flag = true;
+#ifdef _WIN32
+        if (strncmp(arg, "fastcontrol://", 14u) == 0) {
+            (void)snprintf(cfg->launch_url, sizeof(cfg->launch_url), "%s", arg);
+            cfg->mode_app = true;
+            continue;
+        }
+#endif
         if (arg[0] != '-') {
             fprintf(stderr, "Unexpected argument: %s\n", arg);
             return false;
@@ -569,11 +576,49 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
     return true;
 }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
 static bool is_local_port_listening(int port) {
     if (port <= 0 || port > 65535) {
         return false;
     }
+#ifdef _WIN32
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) {
+        return false;
+    }
+    u_long nb = 1u;
+    (void)ioctlsocket(fd, FIONBIO, &nb);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool listening = false;
+    int rc = connect(fd, (struct sockaddr *)&addr, (int)sizeof(addr));
+    if (rc == 0) {
+        listening = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wfds;
+        fd_set efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(fd, &wfds);
+        FD_SET(fd, &efds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 150000;
+        if (select(0, NULL, &wfds, &efds, &tv) > 0 && FD_ISSET(fd, &wfds)) {
+            int so_err = 0;
+            int slen = (int)sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err == 0) {
+                listening = true;
+            }
+        }
+    }
+    closesocket(fd);
+    return listening;
+#else
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return false;
@@ -608,6 +653,7 @@ static bool is_local_port_listening(int port) {
     }
     close(fd);
     return listening;
+#endif
 }
 #endif
 
@@ -743,7 +789,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     /* If launched as desktop GUI while the local FastControl daemon is already running,
      * attach purely as a desktop client without touching the running daemon or ports. */
     if (cfg.mode_app && is_local_port_listening(cfg.port)) {

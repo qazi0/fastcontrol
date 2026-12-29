@@ -22,11 +22,12 @@ let screenPrefs = null, coveredPlace = null;
 // ----------------------------------------------------------- capabilities --
 
 const nativeScreen = () => { try { return !!Native?.openScreen && (Native.screenVersion?.() || 0) >= 1; } catch { return false; } };
-const isDesktopClient = () => { try { return Native?.clientPlatform?.() === "macos"; } catch { return false; } };
+const isDesktopClient = () => { try { const p = Native?.clientPlatform?.(); return p === "macos" || p === "windows"; } catch { return false; } };
+const desktopClientNoun = () => { try { return Native?.clientPlatform?.() === "windows" ? "This PC" : "This Mac"; } catch { return "This Mac"; } };
 const isLocalSelfServer = (id) => {
   if (!isDesktopClient() || !id) return false;
   try { if (Native?.localServerId?.() === id) return true; } catch {}
-  if (id === "this-mac") return true;
+  if (id === "this-mac" || id === "this-pc") return true;
   const s = S.servers.find((x) => x.id === id);
   return !!(s && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(s.url || "")));
 };
@@ -199,7 +200,7 @@ function controlsHTML(id) {
   }
   if (phone && !desktop) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
   if (desktop && canOpenScreen(id)) html += switchHTML("openFullScreen", "Open In Full Screen", prefs.openFullScreen !== false, "Opens Live Screen In A Native Full Screen Space");
-  if (hostCan(id, "clipboard") && !isLocalSelfServer(id)) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? "This Mac" : "the Phone"} and the ${hostNoun(id)}`);
+  if (hostCan(id, "clipboard") && !isLocalSelfServer(id)) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? desktopClientNoun() : "the Phone"} and the ${hostNoun(id)}`);
   if (phone && !isLocalSelfServer(id)) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
   const providers = data.freefall?.providers || [];
   if (canFreefall(id) && data.freefall?.available && providers.length) {

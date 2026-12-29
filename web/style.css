@@ -157,6 +157,7 @@ textarea, input { caret-color: var(--ink); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; display: inline-block; }
 .dot.on { display: none; }
 .dot.off { background: var(--error); }
+.dot.standby { background: var(--faint); }
 .dot.wait { background: var(--warn); }
 
 .search-row { padding: 0 16px 8px; }
@@ -1137,6 +1138,10 @@ pre code { background: none !important; padding: 0 !important; font-size: inheri
   .swarm-body { padding: 16px 24px 32px; }
   .swarm-steer { padding-left: 24px; padding-right: 24px; }
 }
+
+.pair-code-box { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-radius: var(--r-md); background: var(--raised); margin: 4px 0 8px; }
+.pair-code-val { flex: 1; font-size: var(--t-title); line-height: 24px; font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+.pair-code-box .btn { min-height: 44px; padding: 0 12px; background: var(--surface); }
 
 /* Calm Running / Recent Home transitions (DESIGN.md 240-280ms enter/exit curves) */
 .home-running-wrap, .home-below-running { will-change: transform, opacity; }

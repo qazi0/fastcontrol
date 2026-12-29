@@ -90,21 +90,27 @@ static bool compute_x509_spki_hex(X509 *cert, char out_pin[65]) {
     return true;
 }
 
+bool fc_macos_cert_der_spki_pin(const uint8_t *cert_der,
+                                size_t cert_der_len,
+                                char out_pin_hex[65]) {
+    if (!cert_der || cert_der_len == 0u || !out_pin_hex) return false;
+    out_pin_hex[0] = '\0';
+    const unsigned char *p = (const unsigned char *)cert_der;
+    X509 *cert = d2i_X509(NULL, &p, (long)cert_der_len);
+    if (!cert) return false;
+    bool ok = compute_x509_spki_hex(cert, out_pin_hex);
+    X509_free(cert);
+    return ok;
+}
+
 bool fc_macos_cert_der_matches_spki_pin(const uint8_t *cert_der,
                                         size_t cert_der_len,
                                         const char *expected_pin_hex) {
     if (!cert_der || cert_der_len == 0u || !expected_pin_hex) return false;
     char want[65];
     if (!normalize_pin_hex64(expected_pin_hex, want)) return false;
-
-    const unsigned char *p = (const unsigned char *)cert_der;
-    X509 *cert = d2i_X509(NULL, &p, (long)cert_der_len);
-    if (!cert) return false;
-
     char actual[65];
-    bool computed = compute_x509_spki_hex(cert, actual);
-    X509_free(cert);
-    if (!computed) return false;
+    if (!fc_macos_cert_der_spki_pin(cert_der, cert_der_len, actual)) return false;
     return constant_time_eq(actual, 64u, want, 64u);
 }
 
@@ -121,8 +127,9 @@ bool fc_macos_pem_file_spki_pin(const char *cert_pem_path, char out_pin_hex[65])
     return ok;
 }
 
-bool fc_macos_trust_matches_spki_pin(SecTrustRef trust, const char *expected_pin_hex) {
-    if (!trust || !expected_pin_hex || !expected_pin_hex[0]) return false;
+bool fc_macos_trust_spki_pin(SecTrustRef trust, char out_pin_hex[65]) {
+    if (!trust || !out_pin_hex) return false;
+    out_pin_hex[0] = '\0';
     CFArrayRef chain = SecTrustCopyCertificateChain(trust);
     if (!chain || CFArrayGetCount(chain) <= 0) {
         if (chain) CFRelease(chain);
@@ -136,12 +143,21 @@ bool fc_macos_trust_matches_spki_pin(SecTrustRef trust, const char *expected_pin
     CFDataRef cert_data = SecCertificateCopyData(leaf);
     CFRelease(chain);
     if (!cert_data) return false;
-    bool ok = fc_macos_cert_der_matches_spki_pin(
+    bool ok = fc_macos_cert_der_spki_pin(
         (const uint8_t *)CFDataGetBytePtr(cert_data),
         (size_t)CFDataGetLength(cert_data),
-        expected_pin_hex);
+        out_pin_hex);
     CFRelease(cert_data);
     return ok;
+}
+
+bool fc_macos_trust_matches_spki_pin(SecTrustRef trust, const char *expected_pin_hex) {
+    if (!trust || !expected_pin_hex || !expected_pin_hex[0]) return false;
+    char want[65];
+    if (!normalize_pin_hex64(expected_pin_hex, want)) return false;
+    char actual[65];
+    if (!fc_macos_trust_spki_pin(trust, actual)) return false;
+    return constant_time_eq(actual, 64u, want, 64u);
 }
 
 /* =========================================================================

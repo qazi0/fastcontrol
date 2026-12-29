@@ -270,7 +270,7 @@ void qr_print_terminal(const char *text) {
     free(qr_buf);
 }
 
-static bool http_get_loopback_pairing(int port, const char *token, int *out_status, StrBuf *out_body) {
+static bool http_loopback_request(const char *method, const char *path, int port, const char *token, int *out_status, StrBuf *out_body) {
     *out_status = 0;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
@@ -301,11 +301,12 @@ static bool http_get_loopback_pairing(int port, const char *token, int *out_stat
     char req[512];
     int req_len = snprintf(
         req, sizeof(req),
-        "GET /pairing HTTP/1.1\r\n"
+        "%s %s HTTP/1.1\r\n"
         "Host: 127.0.0.1:%d\r\n"
         "Authorization: Bearer %s\r\n"
+        "Content-Length: 0\r\n"
         "Connection: close\r\n\r\n",
-        port, token
+        method, path, port, token
     );
     if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
         close(fd);
@@ -441,7 +442,7 @@ RelayStatus pairing_cli_fetch_and_print(int port, const char *token) {
         int status = 0;
         StrBuf body;
         strbuf_init(&body);
-        if (http_get_loopback_pairing(port, token, &status, &body)) {
+        if (http_loopback_request("GET", "/pairing", port, token, &status, &body)) {
             if (status == 401) {
                 strbuf_free(&body);
                 fprintf(stderr, "Pairing credentials do not match the running relay\n");
@@ -479,8 +480,26 @@ RelayStatus pairing_cli_fetch_and_print(int port, const char *token) {
                         host ? host : "", url_ptrs, url_count, token, pin, pair_uri, sizeof(pair_uri)
                     );
                     if (st == STATUS_OK) {
-                        printf("\nPair with %s\nScan this QR with your phone camera and open fastcontrol.\n\n",
-                               host ? host : "this Mac");
+                        char code_fmt[16] = "";
+                        int cstatus = 0;
+                        StrBuf cbody;
+                        strbuf_init(&cbody);
+                        if (http_loopback_request("POST", "/api/pair/code", port, token, &cstatus, &cbody) &&
+                            cstatus == 200 && cbody.data && cbody.len > 0) {
+                            yyjson_doc *cdoc = yyjson_read(cbody.data, cbody.len, 0);
+                            if (cdoc) {
+                                yyjson_val *croot = yyjson_doc_get_root(cdoc);
+                                const char *fmt = yyjson_get_str(yyjson_obj_get(croot, "formatted"));
+                                if (fmt && fmt[0]) snprintf(code_fmt, sizeof(code_fmt), "%s", fmt);
+                                yyjson_doc_free(cdoc);
+                            }
+                        }
+                        strbuf_free(&cbody);
+                        printf("\nPair with %s\n", host ? host : "this computer");
+                        if (code_fmt[0]) {
+                            printf("6-Digit Pairing Code: %s (Valid For 5 Minutes)\n", code_fmt);
+                        }
+                        printf("Or scan this QR with your phone camera and open fastcontrol.\n\n");
                         qr_print_terminal(pair_uri);
                         yyjson_doc_free(doc);
                         strbuf_free(&body);

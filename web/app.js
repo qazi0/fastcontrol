@@ -125,7 +125,7 @@ if (Native?.getServers) {
   try {
     const nativeList = JSON.parse(Native.getServers());
     if (Array.isArray(nativeList) && nativeList.length) {
-      if (Native.clientPlatform?.() === "macos" || !S.servers.length) {
+      if (isDesktopPlatform() || !S.servers.length) {
         S.servers = nativeList;
         store.set("servers", S.servers);
       }
@@ -274,14 +274,21 @@ async function recoverComputer(serverID,helperID,peerID) {
   if(result.ok){const target=conns.get(serverID);if(target){target.paused=false;target.backoff=300;target.connect(true);}}
   repaint();
 }
+function isDesktopPlatform() {
+  try {
+    const p = Native?.clientPlatform?.();
+    return p === "macos" || p === "windows";
+  } catch { return false; }
+}
 function computerStatus(connection) {
   if(connection?.ok && connection.state!=="wait")return "Connected";
   if(connection?.state==="rejected")return "Pairing Token Rejected";
   if(connection?.state==="wait")return "Connecting";
+  if(connection?.paused)return "Standby";
   return "Not Reachable";
 }
 function computerDotClass(connection) {
-  return connection?.ok && connection.state!=="wait" ? "on" : connection?.state==="wait" ? "wait" : "off";
+  return connection?.ok && connection.state!=="wait" ? "on" : connection?.state==="wait" ? "wait" : connection?.paused ? "standby" : "off";
 }
 function refreshComputerStatus(connection) {
   for(const element of document.querySelectorAll('[data-computer-status]')) {
@@ -406,7 +413,7 @@ class Conn {
         this.staggerTimer=setTimeout(launchNext,CANDIDATE_STAGGER_MS);
       }
       let w;
-      try{w=Native?.openRelaySocket && (this.s.pin || Native?.clientPlatform?.() === "macos") ? new PinnedRelaySocket(this.s,u) : new WebSocket(u.replace(/^http/,"ws")+"/ws?t="+encodeURIComponent(this.s.token));}
+      try{w=Native?.openRelaySocket && (this.s.pin || (typeof isDesktopPlatform === "function" && isDesktopPlatform())) ? new PinnedRelaySocket(this.s,u) : new WebSocket(u.replace(/^http/,"ws")+"/ws?t="+encodeURIComponent(this.s.token));}
       catch{
         if(!winner && my===this.attempt && ++failed===urls.length){clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.unreachable(my);}
         else{clearTimeout(this.staggerTimer);launchNext();}
@@ -693,6 +700,8 @@ class Conn {
 }
 let appBackgrounded = false;
 function isServerActive(id) {
+  // Desktop apps keep all paired computers live on Home and in Settings for instant switching.
+  if (typeof isDesktopPlatform === "function" && isDesktopPlatform() && (S.view === "home" || S.sheet === "macs")) return true;
   // An offline computer needs the others connected, because one of them may recover it.
   if (S.view === "panel" && S.panelServer) return id === S.panelServer || !conns.get(S.panelServer)?.ok;
   if ((S.view === "thread" || S.view === "swarm") && S.sid) return id === S.sid;
@@ -1598,7 +1607,7 @@ function renderHome() {
   let h = runHtml + (belowHtml ? `<div class="home-below-running">${belowHtml}</div>` : "");
   if (!allProvThreads.length && !userProjectCards.length) {
     const c = [...conns.values()].find((c) => S.machine === "all" || c.s.id === S.machine);
-    h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : `Make sure fastcontrol is running and ${Native?.clientPlatform?.() === "macos" ? "this Mac" : "this phone"} can reach it.`}</div>`;
+    h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : `Make sure fastcontrol is running and ${Native?.clientPlatform?.() === "macos" ? "this Mac" : Native?.clientPlatform?.() === "windows" ? "this PC" : "this phone"} can reach it.`}</div>`;
   }
   paintHomeList(list, h);
 }
@@ -4608,7 +4617,9 @@ const SHEETS = {
         return list.filter((it) => it && it.url && !it.serverId && !pairedOrigins.has(String(it.url).replace(/\/+$/, "").toLowerCase()));
       } catch { return []; }
     };
-    const isDesktop = Native?.clientPlatform?.() === "macos";
+    let localPairCode = null;
+    const isDesktop = ["macos", "windows"].includes(Native?.clientPlatform?.());
+    const localId = isDesktop ? (Native?.localServerId?.() || "this-mac") : "";
     const draw = () => {
       const notif = Native ? (() => { try { return Native.notificationsEnabled(); } catch { return false; } })() : true;
       const prefs = readPrefs();
@@ -4625,9 +4636,16 @@ const SHEETS = {
           const dim = Native && !isDesktop && !notif ? " muted" : "";
           return `<button type="button" role="switch" aria-checked="${on}" class="switch-row${dim}" data-notify-pref="${item.key}" title="${item.desc}"><span>${item.title}</span><span class="switch" aria-hidden="true"></span></button>`;
         }).join("");
+      const localConn = localId ? conns.get(localId) : [...conns.values()].find((x) => x?.ok);
+      const pairCodeHTML = localConn?.ok
+        ? `<h3>Pair Another Device</h3>` +
+          (localPairCode
+            ? `<div class="pair-code-box"><span class="pair-code-val mono">${esc(localPairCode.formatted)}</span><button type="button" class="btn" data-x="copy-pair-code">Copy Code</button><button type="button" class="btn" data-x="gen-pair-code">New Code</button></div>`
+            : `<button type="button" class="mi" data-x="gen-pair-code">${I.lock}<span class="txt">Show 6-Digit Pairing Code</span>${I.chev}</button>`)
+        : "";
       const nearbyHTML = nearby.length
         ? `<h3>Nearby Computers</h3>` + nearby.map((n) =>
-            `<button type="button" class="mi computer" data-nearby-url="${esc(n.url)}" data-nearby-name="${esc(n.name || n.host || "")}" data-nearby-alts="${esc(JSON.stringify(n.alts || []))}"${n.tls ? ' title="Paste Pairing Link From This Computer For TLS Pin"' : ""}>${I.mac || ""}<span class="txt">${esc(n.name || n.host || hostOf(n.url))}<span class="d">${esc(n.url)}</span></span>${I.chev}</button>`
+            `<button type="button" class="mi computer" data-nearby-url="${esc(n.url)}" data-nearby-name="${esc(n.name || n.host || "")}" data-nearby-alts="${esc(JSON.stringify(n.alts || []))}"${n.tls ? ' title="Enter The 6-Digit Pairing Code From This Computer"' : ""}>${I.mac || ""}<span class="txt">${esc(n.name || n.host || hostOf(n.url))}<span class="d">${esc(n.url)}</span></span>${I.chev}</button>`
           ).join("")
         : "";
 
@@ -4637,13 +4655,14 @@ const SHEETS = {
           const c = conns.get(s.id);
           return `<button type="button" class="mi computer" data-panel="${esc(s.id)}">${I.mac || ""}<span class="txt">${esc(s.name || hostOf(s.url))}<span class="d computer-status" data-computer-status="${esc(s.id)}">${esc(computerStatus(c))}</span></span><span class="dot ${computerDotClass(c)}"></span>${I.chev}</button>`;
         }).join("") +
+        pairCodeHTML +
         notifyControls +
         (Native?.checkAppUpdates ? mi('app-updates',I.download,'Check For Updates','fastcontrol '+esc(Native.appVersion()),I.chev) : '') +
         nearbyHTML +
         `<h3>Add A Computer</h3>` +
         (Native?.scanPairingQr ? `<div class="field"><button type="button" class="btn primary scan-qr-btn scan-qr-block" data-x="scan-qr">${I.qr}<span>Scan QR Code</span></button></div>` : "") +
         `<div class="field"><input id="sv-url" placeholder="Pairing Link Or http://100.64.0.2:8787" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></div>` +
-        `<div class="field"><input id="sv-token" placeholder="Token" autocomplete="off" autocapitalize="off" spellcheck="false"></div>` +
+        `<div class="field"><input id="sv-token" placeholder="6-Digit Pairing Code Or Token" autocomplete="off" autocapitalize="off" spellcheck="false"></div>` +
         `<div class="field"><input id="sv-name" placeholder="Name (Optional)" autocomplete="off"></div>` +
         `<div class="sheet-actions"><span class="grow"></span><button class="btn primary" data-x="add">Add Computer</button></div>`;
       const u = sh.querySelector("#sv-url");
@@ -4702,18 +4721,80 @@ const SHEETS = {
         draw();
         toast(on ? "Notifications On" : "Notifications Off");
       }
+      if (x === "gen-pair-code") {
+        const targetConn = localId ? conns.get(localId) : [...conns.values()].find((c) => c?.ok);
+        if (!targetConn?.ok) { toast("Connect To This Computer First"); return; }
+        xBtn.disabled = true;
+        try {
+          const r = await fetch(targetConn.base + "/api/pair/code", {
+            method: "POST",
+            headers: { Authorization: "Bearer " + targetConn.s.token },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!r.ok) throw Error("Update This Computer's Relay First");
+          const d = await r.json();
+          if (!d?.code) throw Error("Could Not Generate Pairing Code");
+          localPairCode = { code: d.code, formatted: d.formatted || d.code };
+          draw();
+        } catch (err) {
+          toast(nice(err?.message || "Could Not Generate Pairing Code"));
+          xBtn.disabled = false;
+        }
+        return;
+      }
+      if (x === "copy-pair-code") {
+        if (localPairCode?.code) copyText(localPairCode.code);
+        return;
+      }
       if (x === "add") {
         const urlInput = sh.querySelector("#sv-url");
         let url = urlInput.value.trim();
-        const token = sh.querySelector("#sv-token").value.trim();
-        const pin=urlInput.dataset.pin || "";
+        let token = sh.querySelector("#sv-token").value.trim();
+        let pin = urlInput.dataset.pin || "";
         let alts = [];
         try { const parsed = JSON.parse(urlInput.dataset.alts || "[]"); if (Array.isArray(parsed)) alts = parsed; } catch {}
-        const name = sh.querySelector("#sv-name").value.trim();
-        if (!url || !token) { toast("Enter The Address And Token"); return; }
+        let name = sh.querySelector("#sv-name").value.trim();
+        if (!url || !token) { toast("Enter The Address And Pairing Code"); return; }
         if (!/^https?:\/\//.test(url)) url = "http://" + url;
         url = url.replace(/\/+$/, "");
         if (url.startsWith("http://") && !/:\d+$/.test(url)) url += ":8787";
+        const digitsOnly = token.replace(/[\s-]+/g, "");
+        const isSixDigitCode = /^\d{6}$/.test(digitsOnly);
+        if (isSixDigitCode) {
+          xBtn.disabled = true; xBtn.textContent = "Pairing";
+          try {
+            const r = await fetch(url + "/api/pair/exchange", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ code: digitsOnly }),
+              fcPinExchange: true,
+              signal: AbortSignal.timeout(8000),
+            });
+            const d = await r.json().catch(() => null);
+            if (!r.ok || !d?.ok || !d?.token) {
+              throw Error(d?.error || (r.status === 404 ? "Update That Computer's Relay For 6-Digit Codes" : "Invalid Or Expired Pairing Code"));
+            }
+            const peerPin = (r.headers?.get?.("X-FC-Peer-Pin") || "").toLowerCase();
+            if (url.startsWith("https://") && d.pin && peerPin && peerPin !== String(d.pin).toLowerCase()) {
+              throw Error("Certificate Pin Mismatch");
+            }
+            token = d.token;
+            pin = String(d.pin || peerPin || "").toLowerCase();
+            if (!name && d.name) name = String(d.name);
+            if (Array.isArray(d.urls)) alts = [...alts, ...d.urls];
+            const existed = findMatchingServer(url, token, pin, alts) >= 0;
+            const s = addServer({ url, token, name, custom: !!sh.querySelector("#sv-name").value.trim(), pin, alts });
+            S.machine = s.id; store.set("machine", s.id);
+            syncActiveConns(false);
+            closeSheet(); renderHome();
+            toast((existed ? "Updated " : "Paired With ") + (s.name || hostOf(s.url)));
+          } catch (err) {
+            toast(nice(err?.message || ("Cannot Reach " + url)));
+          } finally {
+            xBtn.disabled = false; xBtn.textContent = "Add Computer";
+          }
+          return;
+        }
         if(pin && (!Native?.prepareRelayPairing || !Native.prepareRelayPairing(url,token,pin))){toast('Open this secure pairing link in the latest FastControl app');return;}
         xBtn.disabled = true; xBtn.textContent = "Checking";
         let ok = false, msg = "";

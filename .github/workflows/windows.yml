@@ -30,9 +30,9 @@ jobs:
         with:
           path: C:\fc-deps
           key: fc-win-deps-v1-${{ matrix.arch }}-${{ hashFiles('scripts/setup-win-deps.ps1') }}
-      - name: Provision Static Windows Dependencies (OpenSSL, zlib, SQLite3)
+      - name: Provision Static Windows Dependencies (OpenSSL, zlib, SQLite3, WebView2)
         run: |
-          if (-not (Test-Path 'C:\fc-deps\openssl\lib\libssl.lib')) {
+          if (-not (Test-Path 'C:\fc-deps\openssl\lib\libssl.lib') -or -not (Test-Path 'C:\fc-deps\webview2\lib\WebView2LoaderStatic.lib')) {
             ./scripts/setup-win-deps.ps1 -DepsDir 'C:\fc-deps' -Architecture ${{ matrix.arch }}
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
@@ -61,13 +61,16 @@ jobs:
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             -DFC_WIN_DEPS_DIR=C:/fc-deps
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-win-ci --config Release --target test_core test_session_sync --parallel 4
+          cmake --build build-win-ci --config Release --target test_core test_session_sync test_win_viewer --parallel 4
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $TestCore = if (Test-Path 'build-win-ci/test_core.exe') { 'build-win-ci/test_core.exe' } else { 'build-win-ci/Release/test_core.exe' }
           $TestSync = if (Test-Path 'build-win-ci/test_session_sync.exe') { 'build-win-ci/test_session_sync.exe' } else { 'build-win-ci/Release/test_session_sync.exe' }
+          $TestWinViewer = if (Test-Path 'build-win-ci/test_win_viewer.exe') { 'build-win-ci/test_win_viewer.exe' } else { 'build-win-ci/Release/test_win_viewer.exe' }
           & $TestCore
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $TestSync
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $TestWinViewer
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item build-win-ci -Recurse -Force -ErrorAction SilentlyContinue
       - name: Build and Inspect Release Artifacts

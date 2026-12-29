@@ -42,6 +42,10 @@ $PerlSha256    = "7707700d5ad027773b775134fe48cd9610abf221433fcfb68c8eb0ec9c6fde
 $JomUrl        = "https://master.qt.io/official_releases/jom/jom_1_1_4.zip"
 $JomSha256     = "d533c1ef49214229681e90196ed2094691e8c4a0a0bef0b2c901debcb562682b"
 
+$WebView2Ver    = "1.0.4443.33"
+$WebView2Url    = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$WebView2Ver/microsoft.web.webview2.$WebView2Ver.nupkg"
+$WebView2Sha256 = "a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b"
+
 if ($Jobs -lt 1) { $Jobs = 4 }
 
 # Auto-discover Visual Studio vcvarsall.bat via vswhere
@@ -350,8 +354,33 @@ nmake install_dev
 }
 Write-Host "OpenSSL ready: $(Join-Path $OpenSslPrefix 'lib\libssl.lib')"
 
-# 4. Link and run end-to-end static /MT verification binary
-Write-Host "[4/4] Verifying static /MT linking across OpenSSL + zlib + SQLite3 + D3D11 + Winsock2..."
+# 4. Provision Microsoft.Web.WebView2 static /MT loader + header (zero external DLLs)
+$WebView2Prefix = Join-Path $DepsDir "webview2"
+if ($Force -or -not (Test-Path (Join-Path $WebView2Prefix "lib\WebView2LoaderStatic.lib")) -or -not (Test-Path (Join-Path $WebView2Prefix "include\WebView2.h"))) {
+    Write-Host "[4/5] Provisioning WebView2 $WebView2Ver static /MT loader ($VsArchArg)..."
+    $Wv2Pkg = Join-Path $DlDir "microsoft.web.webview2.$WebView2Ver.nupkg"
+    Get-VerifiedFile -Url $WebView2Url -DestPath $Wv2Pkg -ExpectedSha256 $WebView2Sha256
+
+    $Wv2Work = Join-Path $WorkDir "extract-webview2"
+    if (Test-Path $Wv2Work) { Remove-Item -Recurse -Force $Wv2Work }
+    New-Item -ItemType Directory -Force -Path $Wv2Work | Out-Null
+    & tar.exe -xf $Wv2Pkg -C $Wv2Work
+    if ($LASTEXITCODE -ne 0) { throw "tar extract failed for WebView2 nupkg" }
+
+    $Wv2Hdr = Join-Path $Wv2Work "build\native\include\WebView2.h"
+    $Wv2Lib = Join-Path $Wv2Work "build\native\$VsArchArg\WebView2LoaderStatic.lib"
+    if (-not (Test-Path $Wv2Hdr) -or -not (Test-Path $Wv2Lib)) {
+        throw "WebView2 static header or library missing for $VsArchArg"
+    }
+    if (Test-Path $WebView2Prefix) { Remove-Item -Recurse -Force $WebView2Prefix }
+    New-Item -ItemType Directory -Force -Path (Join-Path $WebView2Prefix "include"), (Join-Path $WebView2Prefix "lib") | Out-Null
+    Copy-Item $Wv2Hdr (Join-Path $WebView2Prefix "include\WebView2.h") -Force
+    Copy-Item $Wv2Lib (Join-Path $WebView2Prefix "lib\WebView2LoaderStatic.lib") -Force
+}
+Write-Host "WebView2 ready: $(Join-Path $WebView2Prefix 'lib\WebView2LoaderStatic.lib')"
+
+# 5. Link and run end-to-end static /MT verification binary
+Write-Host "[5/5] Verifying static /MT linking across OpenSSL + zlib + SQLite3 + D3D11 + Winsock2..."
 $VerifyDir = Join-Path $WorkDir "verify-deps"
 if (Test-Path $VerifyDir) { Remove-Item -Recurse -Force $VerifyDir }
 New-Item -ItemType Directory -Force -Path $VerifyDir | Out-Null

@@ -1506,11 +1506,4 @@ int host_run_menubar_app(Hub *hub, ScreenHost *sh) {
     return 1;
 }
 
-int host_run_desktop_app(Hub *hub, ScreenHost *sh, const RelayConfig *cfg) {
-    (void)hub;
-    (void)sh;
-    (void)cfg;
-    return 1;
-}
-
 } /* extern "C" */

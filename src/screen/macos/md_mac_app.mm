@@ -475,7 +475,7 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "      }\n"
 "      try {\n"
 "        window.webkit.messageHandlers.fcFetch.postMessage({\n"
-"          id, url: urlStr, method, headers: hdrObj, bodyBase64: bodyB64\n"
+"          id, url: urlStr, method, headers: hdrObj, bodyBase64: bodyB64, pinExchange: !!opts.fcPinExchange\n"
 "        });\n"
 "      } catch (e) {\n"
 "        pendingFetches.delete(id);\n"
@@ -485,6 +485,31 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "  };\n"
 "})();\n", b64];
 }
+
+@interface FcPinExchangeDelegate : NSObject <NSURLSessionDelegate>
+@property(nonatomic, copy) NSString *capturedPeerPin;
+@end
+
+@implementation FcPinExchangeDelegate
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
+    (void)session;
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        SecTrustRef trust = challenge.protectionSpace.serverTrust;
+        if (trust != NULL) {
+            char pin_hex[65];
+            if (fc_macos_trust_spki_pin(trust, pin_hex)) {
+                self.capturedPeerPin = [NSString stringWithUTF8String:pin_hex];
+                completionHandler(NSURLSessionAuthChallengeUseCredential,
+                                  [NSURLCredential credentialForTrust:trust]);
+                return;
+            }
+        }
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+@end
 
 /* =========================================================================
  * FcMacAppController Implementation
@@ -875,9 +900,10 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
         NSString *pUrl = nil, *pTok = nil, *pName = nil, *pPin = nil, *pAlts = nil;
         for (NSURLQueryItem *q in comps.queryItems) {
+            NSString *val = [q.value stringByReplacingOccurrencesOfString:@"+" withString:@" "];
             if ([q.name isEqualToString:@"url"]) pUrl = q.value;
             else if ([q.name isEqualToString:@"t"]) pTok = q.value;
-            else if ([q.name isEqualToString:@"name"]) pName = q.value;
+            else if ([q.name isEqualToString:@"name"]) pName = val;
             else if ([q.name isEqualToString:@"pin"]) pPin = q.value;
             else if ([q.name isEqualToString:@"alts"]) pAlts = q.value;
         }
@@ -1089,6 +1115,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     NSString *method = [reqDict[@"method"] isKindOfClass:[NSString class]] ? reqDict[@"method"] : @"GET";
     NSDictionary *hdrs = [reqDict[@"headers"] isKindOfClass:[NSDictionary class]] ? reqDict[@"headers"] : nil;
     NSString *bodyB64 = [reqDict[@"bodyBase64"] isKindOfClass:[NSString class]] ? reqDict[@"bodyBase64"] : @"";
+    BOOL pinExchange = [reqDict[@"pinExchange"] boolValue];
 
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) {
@@ -1112,43 +1139,61 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         if (bodyData) req.HTTPBody = bodyData;
     }
 
+    NSURLSession *targetSession = _netSession;
+    FcPinExchangeDelegate *exDel = nil;
+    BOOL oneShot = NO;
+    if (pinExchange && [url.path isEqualToString:@"/api/pair/exchange"]) {
+        NSURLSessionConfiguration *ecfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        ecfg.timeoutIntervalForRequest = 10.0;
+        ecfg.timeoutIntervalForResource = 12.0;
+        exDel = [[FcPinExchangeDelegate alloc] init];
+        targetSession = [NSURLSession sessionWithConfiguration:ecfg delegate:exDel delegateQueue:nil];
+        oneShot = YES;
+    }
+
     __weak FcMacAppController *weakSelf = self;
     NSURLSessionDataTask *task =
-        [_netSession dataTaskWithRequest:req
-                       completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                           FcMacAppController *strong = weakSelf;
-                           if (!strong) return;
-                           if (error) {
-                               [strong evalJsWithB64Fn:@"__fcFetchResolve"
-                                            jsonObject:@{
-                                                @"id" : reqId,
-                                                @"error" : error.localizedDescription ?: @"Network Error"
-                                            }];
-                               return;
-                           }
-                           NSInteger status = 200;
-                           NSMutableDictionary *rh = [NSMutableDictionary dictionary];
-                           if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
-                               NSHTTPURLResponse *hr = (NSHTTPURLResponse *)response;
-                               status = hr.statusCode;
-                               for (id k in hr.allHeaderFields) {
-                                   id v = hr.allHeaderFields[k];
-                                   if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
-                                       rh[(NSString *)k] = (NSString *)v;
-                                   }
-                               }
-                           }
-                           NSString *b64 = data.length > 0 ? [data base64EncodedStringWithOptions:0] : @"";
-                           [strong evalJsWithB64Fn:@"__fcFetchResolve"
-                                        jsonObject:@{
-                                            @"id" : reqId,
-                                            @"status" : @(status),
-                                            @"statusText" : [NSHTTPURLResponse localizedStringForStatusCode:status] ?: @"",
-                                            @"headers" : rh,
-                                            @"bodyBase64" : b64
-                                        }];
-                       }];
+        [targetSession dataTaskWithRequest:req
+                         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                             FcMacAppController *strong = weakSelf;
+                             if (!strong) return;
+                             if (error) {
+                                 [strong evalJsWithB64Fn:@"__fcFetchResolve"
+                                              jsonObject:@{
+                                                  @"id" : reqId,
+                                                  @"error" : error.localizedDescription ?: @"Network Error"
+                                              }];
+                                 return;
+                             }
+                             NSInteger status = 200;
+                             NSMutableDictionary *rh = [NSMutableDictionary dictionary];
+                             if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                                 NSHTTPURLResponse *hr = (NSHTTPURLResponse *)response;
+                                 status = hr.statusCode;
+                                 for (id k in hr.allHeaderFields) {
+                                     id v = hr.allHeaderFields[k];
+                                     if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
+                                         rh[(NSString *)k] = (NSString *)v;
+                                     }
+                                 }
+                             }
+                             if (exDel.capturedPeerPin.length == 64) {
+                                 rh[@"X-FC-Peer-Pin"] = exDel.capturedPeerPin;
+                             }
+                             NSString *b64 = data.length > 0 ? [data base64EncodedStringWithOptions:0] : @"";
+                             [strong evalJsWithB64Fn:@"__fcFetchResolve"
+                                          jsonObject:@{
+                                              @"id" : reqId,
+                                              @"status" : @(status),
+                                              @"statusText" : [NSHTTPURLResponse localizedStringForStatusCode:status] ?: @"",
+                                              @"headers" : rh,
+                                              @"bodyBase64" : b64
+                                          }];
+                         }];
     [task resume];
+    if (oneShot) {
+        [targetSession finishTasksAndInvalidate];
+    }
 }
 
 /* =========================================================================

@@ -127,7 +127,7 @@ try {
             if (Test-Path $LegacyWeb) { Remove-Item $LegacyWeb -Recurse -Force }
         }
     } else {
-        if (-not (Test-Path (Join-Path $DepsDir 'openssl/lib/libssl.lib'))) {
+        if (-not (Test-Path (Join-Path $DepsDir 'openssl/lib/libssl.lib')) -or -not (Test-Path (Join-Path $DepsDir 'webview2/lib/WebView2LoaderStatic.lib'))) {
             & (Join-Path $Root 'scripts/setup-win-deps.ps1') -DepsDir $DepsDir -Architecture $Architecture
             if ($LASTEXITCODE -ne 0) { throw 'Windows Dependency Setup Failed' }
         }

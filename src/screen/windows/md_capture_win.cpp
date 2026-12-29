@@ -283,7 +283,7 @@ static bool init_d3d_devices(CaptureGpuResources &r, bool prefer_nvenc) {
 
     for (UINT ai = 0u;; ++ai) {
         IDXGIAdapter1 *adapter = nullptr;
-        if (r.factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) {
+        if (FAILED(r.factory->EnumAdapters1(ai, &adapter)) || adapter == nullptr) {
             break;
         }
         DXGI_ADAPTER_DESC1 adesc{};
@@ -297,7 +297,7 @@ static bool init_d3d_devices(CaptureGpuResources &r, bool prefer_nvenc) {
 
         for (UINT oi = 0u;; ++oi) {
             IDXGIOutput *out = nullptr;
-            if (adapter->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) {
+            if (FAILED(adapter->EnumOutputs(oi, &out)) || out == nullptr) {
                 break;
             }
             DXGI_OUTPUT_DESC odesc{};

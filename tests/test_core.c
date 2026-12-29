@@ -1236,6 +1236,54 @@ static void test_activity_gate(void) {
     hub_destroy(hub);
 }
 
+/* 12. One-time 6-digit pairing code generation, exchange, single-use, and lockout */
+static void test_pair_code_exchange(void) {
+    RelayConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = 8798;
+    snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
+    snprintf(cfg.host_name, sizeof(cfg.host_name), "pair-host");
+    snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef0123456789abcdef");
+
+    Hub *hub = hub_create(&cfg);
+    CHECK(hub != NULL, "hub_create failed");
+
+    /* Before generation, no code may exchange */
+    CHECK(!hub_exchange_pair_code(hub, "123456"), "exchange must fail before code generated");
+
+    char code1[7];
+    uint32_t ttl = 0u;
+    CHECK(hub_generate_pair_code(hub, code1, &ttl), "hub_generate_pair_code failed");
+    CHECK(strlen(code1) == 6u, "pair code must be 6 digits");
+    CHECK(ttl >= 290u && ttl <= 310u, "pair code TTL must be ~300s");
+    for (int i = 0; i < 6; i++) {
+        CHECK(code1[i] >= '0' && code1[i] <= '9', "pair code must be ASCII digits");
+    }
+
+    /* Formatted code with spaces and dashes must exchange cleanly */
+    char formatted[16];
+    snprintf(formatted, sizeof(formatted), "%.3s-%.3s ", code1, code1 + 3);
+    CHECK(hub_exchange_pair_code(hub, formatted), "valid formatted 6-digit code must exchange");
+
+    /* Single-use: second exchange with same code must fail */
+    CHECK(!hub_exchange_pair_code(hub, code1), "replayed 6-digit code must fail");
+
+    /* Lockout after 5 failed attempts */
+    char code2[7];
+    CHECK(hub_generate_pair_code(hub, code2, &ttl), "second pair code generation failed");
+    char wrong[7];
+    memcpy(wrong, code2, 7u);
+    wrong[0] = (code2[0] == '0') ? '1' : '0';
+    for (int attempt = 0; attempt < 5; attempt++) {
+        CHECK(!hub_exchange_pair_code(hub, wrong), "wrong 6-digit code must fail");
+    }
+    /* Even the correct code must now be invalidated */
+    CHECK(!hub_exchange_pair_code(hub, code2), "code must lock out after 5 wrong attempts");
+
+    hub_destroy(hub);
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -1301,6 +1349,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_concurrency_tsan);
     RUN_TEST(test_ws_permessage_deflate);
     RUN_TEST(test_activity_gate);
+    RUN_TEST(test_pair_code_exchange);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

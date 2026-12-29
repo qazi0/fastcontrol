@@ -123,11 +123,15 @@ void md_macos_end_latency_critical_activity(void *token);
 bool fc_macos_cert_der_matches_spki_pin(const uint8_t *cert_der,
                                         size_t cert_der_len,
                                         const char *expected_pin_hex);
+bool fc_macos_cert_der_spki_pin(const uint8_t *cert_der,
+                                size_t cert_der_len,
+                                char out_pin_hex[65]);
 bool fc_macos_pem_file_spki_pin(const char *cert_pem_path, char out_pin_hex[65]);
 
 #ifdef __OBJC__
 #import <Security/Security.h>
 bool fc_macos_trust_matches_spki_pin(SecTrustRef trust, const char *expected_pin_hex);
+bool fc_macos_trust_spki_pin(SecTrustRef trust, char out_pin_hex[65]);
 #endif
 
 /* Pure viewer geometry and cross-platform keyboard translation helpers (tested directly). */

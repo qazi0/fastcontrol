@@ -366,6 +366,8 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
         src/screen/windows/md_capture_win.cpp
         src/screen/windows/md_encoder_win.cpp
         src/screen/windows/md_input_win.cpp
+        src/screen/windows/md_viewer_win.cpp
+        src/screen/windows/md_win_app.cpp
     )
     target_include_directories(screen_windows PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -387,6 +389,7 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
         third_party
         screen_core
         fc_win32_compat
+        OpenSSL::Crypto
         d3d11
         dxgi
         mfplat
@@ -398,6 +401,7 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
         ole32
         avrt
         winmm
+        winhttp
         bcrypt
         ws2_32
         iphlpapi
@@ -405,7 +409,22 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
         advapi32
         shell32
         shlwapi
+        uuid
+        version
     )
+    if(EXISTS "${FC_WIN_DEPS_DIR}/webview2/include/WebView2.h" AND
+       EXISTS "${FC_WIN_DEPS_DIR}/webview2/lib/WebView2LoaderStatic.lib")
+        target_compile_definitions(screen_windows PRIVATE FC_HAVE_WEBVIEW2=1)
+        target_include_directories(screen_windows SYSTEM PRIVATE
+            "${FC_WIN_DEPS_DIR}/webview2/include"
+        )
+        target_link_libraries(screen_windows PUBLIC
+            "${FC_WIN_DEPS_DIR}/webview2/lib/WebView2LoaderStatic.lib"
+        )
+        message(STATUS "FastControl Windows GUI: static Edge WebView2 enabled (${FC_WIN_DEPS_DIR}/webview2)")
+    else()
+        message(STATUS "FastControl Windows GUI: WebView2LoaderStatic not found in ${FC_WIN_DEPS_DIR}/webview2 (building viewer without embedded WebView2)")
+    endif()
     target_link_libraries(relay_lib PUBLIC screen_windows)
 endif()
 
@@ -472,6 +491,17 @@ if(WIN32 AND ENABLE_SCREEN_HOST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/te
     target_compile_options(test_screen_win PRIVATE ${STRICT_CXX_WARNINGS})
     target_link_libraries(test_screen_win PRIVATE relay_lib)
     add_test(NAME test_screen_win COMMAND test_screen_win)
+endif()
+
+if(WIN32 AND ENABLE_SCREEN_HOST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_win_viewer.cpp")
+    add_executable(test_win_viewer tests/test_win_viewer.cpp)
+    target_include_directories(test_win_viewer PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/windows"
+    )
+    target_compile_options(test_win_viewer PRIVATE ${STRICT_CXX_WARNINGS})
+    target_link_libraries(test_win_viewer PRIVATE relay_lib)
+    add_test(NAME test_win_viewer COMMAND test_win_viewer)
 endif()
 
 if(NOT WIN32)

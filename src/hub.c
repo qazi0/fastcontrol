@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #ifndef _WIN32
 #include <pthread.h>
@@ -115,6 +116,9 @@ struct Hub {
     char addrs[MAX_ADDRS][256];
     size_t addr_count;
     char tls_pin[65];
+    char pair_code[7];
+    uint64_t pair_code_expires_ms;
+    int pair_code_attempts;
     int last_running_count;
     bool started;
     atomic_bool stopping;
@@ -2336,6 +2340,76 @@ void hub_compute_token_fp12(const Hub *hub, char out_fp12[13]) {
         out_fp12[i * 2u + 1u] = hex[digest[i] & 0x0Fu];
     }
     out_fp12[12] = '\0';
+}
+
+bool hub_generate_pair_code(Hub *hub, char out_code[7], uint32_t *out_ttl_sec) {
+    if (!hub || !out_code) return false;
+    uint32_t v = 0u;
+    for (;;) {
+        unsigned char raw[4];
+        if (RAND_bytes(raw, (int)sizeof(raw)) != 1) {
+            return false;
+        }
+        v = ((uint32_t)raw[0] << 24) | ((uint32_t)raw[1] << 16) |
+            ((uint32_t)raw[2] << 8) | (uint32_t)raw[3];
+        /* Rejection-sample for unbiased modulo 1,000,000. */
+        if (v < 4294000000u) break;
+    }
+    unsigned int num = (unsigned int)(v % 1000000u);
+    char code[7];
+    snprintf(code, sizeof(code), "%06u", num);
+    uint64_t ttl_ms = 300000u; /* 5 minutes */
+
+    pthread_mutex_lock(&hub->mu);
+    memcpy(hub->pair_code, code, sizeof(hub->pair_code));
+    hub->pair_code_expires_ms = monotonic_ms() + ttl_ms;
+    hub->pair_code_attempts = 0;
+    pthread_mutex_unlock(&hub->mu);
+
+    memcpy(out_code, code, 7u);
+    if (out_ttl_sec) *out_ttl_sec = 300u;
+    return true;
+}
+
+bool hub_exchange_pair_code(Hub *hub, const char *code) {
+    if (!hub || !code) return false;
+    char digits[8];
+    size_t dlen = 0u;
+    for (const char *p = code; *p != '\0'; p++) {
+        if (*p == ' ' || *p == '-' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        if (!isdigit((unsigned char)*p) || dlen >= 6u) {
+            return false;
+        }
+        digits[dlen++] = *p;
+    }
+    if (dlen != 6u) return false;
+    digits[6] = '\0';
+
+    uint64_t now = monotonic_ms();
+    bool matched = false;
+    pthread_mutex_lock(&hub->mu);
+    if (hub->pair_code[0] != '\0' &&
+        now <= hub->pair_code_expires_ms &&
+        hub->pair_code_attempts < 5) {
+        if (constant_time_eq(hub->pair_code, 6u, digits, 6u)) {
+            matched = true;
+            memset(hub->pair_code, 0, sizeof(hub->pair_code));
+            hub->pair_code_expires_ms = 0u;
+            hub->pair_code_attempts = 0;
+        } else {
+            hub->pair_code_attempts++;
+            if (hub->pair_code_attempts >= 5) {
+                memset(hub->pair_code, 0, sizeof(hub->pair_code));
+                hub->pair_code_expires_ms = 0u;
+            }
+        }
+    } else if (hub->pair_code[0] != '\0' && now > hub->pair_code_expires_ms) {
+        memset(hub->pair_code, 0, sizeof(hub->pair_code));
+        hub->pair_code_expires_ms = 0u;
+        hub->pair_code_attempts = 0;
+    }
+    pthread_mutex_unlock(&hub->mu);
+    return matched;
 }
 
 uint64_t hub_bump_control_panel_rev(Hub *hub) {

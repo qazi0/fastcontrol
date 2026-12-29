@@ -559,9 +559,113 @@ static void handle_pairing_get(Hub *hub, const HttpRequest *req, HttpResponse *r
     resp->owns_body = true;
 }
 
+static void resp_set_json_error(HttpResponse *resp, int status, const char *msg, const char *allow);
+
+static void handle_pair_code_post(Hub *hub, HttpResponse *resp) {
+    char code[7];
+    uint32_t ttl_sec = 0u;
+    if (!hub_generate_pair_code(hub, code, &ttl_sec)) {
+        resp_set_json_error(resp, 500, "Could Not Generate Pairing Code", NULL);
+        return;
+    }
+    const RelayConfig *cfg = hub_config(hub);
+    char formatted[16];
+    snprintf(formatted, sizeof(formatted), "%.3s %.3s", code, code + 3);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        resp_set_json_error(resp, 500, "Out Of Memory", NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    yyjson_mut_obj_add_strcpy(doc, root, "code", code);
+    yyjson_mut_obj_add_strcpy(doc, root, "formatted", formatted);
+    yyjson_mut_obj_add_uint(doc, root, "expiresInSec", ttl_sec);
+    yyjson_mut_obj_add_strcpy(doc, root, "host", (cfg && cfg->host_name[0]) ? cfg->host_name : "fastcontrol");
+    size_t len = 0u;
+    char *json = yyjson_mut_to_str(doc, &len);
+    yyjson_mut_doc_free(doc);
+    if (!json) {
+        resp_set_json_error(resp, 500, "Out Of Memory", NULL);
+        return;
+    }
+    resp->status = 200;
+    snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
+    snprintf(resp->extra_headers, sizeof(resp->extra_headers), "Cache-Control: no-store\r\n");
+    resp->body = (uint8_t *)json;
+    resp->body_len = len;
+    resp->owns_body = true;
+}
+
+static void handle_pair_exchange_post(Hub *hub, const HttpRequest *req, HttpResponse *resp) {
+    if (!req->body || req->body_len == 0u || req->body_len > 1024u) {
+        resp_set_json_error(resp, 400, "Enter The 6-Digit Pairing Code", NULL);
+        return;
+    }
+    yyjson_doc *idoc = yyjson_read((const char *)req->body, req->body_len, 0);
+    if (!idoc) {
+        resp_set_json_error(resp, 400, "Invalid JSON", NULL);
+        return;
+    }
+    yyjson_val *iroot = yyjson_doc_get_root(idoc);
+    yyjson_val *vcode = (iroot && yyjson_is_obj(iroot)) ? yyjson_obj_get(iroot, "code") : NULL;
+    char code_buf[32] = "";
+    if (vcode && yyjson_is_str(vcode)) {
+        snprintf(code_buf, sizeof(code_buf), "%s", yyjson_get_str(vcode));
+    }
+    yyjson_doc_free(idoc);
+
+    if (!hub_exchange_pair_code(hub, code_buf)) {
+        resp_set_json_error(resp, 401, "Invalid Or Expired Pairing Code", NULL);
+        return;
+    }
+
+    const RelayConfig *cfg = hub_config(hub);
+    char urls[32][256];
+    char pin[128];
+    pin[0] = '\0';
+    size_t url_count = hub_get_addresses(hub, urls, 32, pin, sizeof(pin));
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        resp_set_json_error(resp, 500, "Out Of Memory", NULL);
+        return;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_bool(doc, root, "ok", true);
+    yyjson_mut_obj_add_strcpy(doc, root, "token", (cfg && cfg->token[0]) ? cfg->token : "");
+    yyjson_mut_obj_add_strcpy(doc, root, "name", (cfg && cfg->host_name[0]) ? cfg->host_name : "Computer");
+    if (pin[0] != '\0') {
+        yyjson_mut_obj_add_strcpy(doc, root, "pin", pin);
+    }
+    yyjson_mut_val *arr = yyjson_mut_arr(doc);
+    for (size_t i = 0u; i < url_count; i++) {
+        yyjson_mut_arr_add_strcpy(doc, arr, urls[i]);
+    }
+    yyjson_mut_obj_add_val(doc, root, "urls", arr);
+
+    size_t len = 0u;
+    char *json = yyjson_mut_to_str(doc, &len);
+    yyjson_mut_doc_free(doc);
+    if (!json) {
+        resp_set_json_error(resp, 500, "Out Of Memory", NULL);
+        return;
+    }
+    resp->status = 200;
+    snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
+    snprintf(resp->extra_headers, sizeof(resp->extra_headers), "Cache-Control: no-store\r\n");
+    resp->body = (uint8_t *)json;
+    resp->body_len = len;
+    resp->owns_body = true;
+}
+
 static bool is_api_cors_route(const char *path) {
     return strcmp(path, "/auth") == 0 ||
            strcmp(path, "/pairing") == 0 ||
+           strcmp(path, "/api/pair/code") == 0 ||
+           strcmp(path, "/api/pair/exchange") == 0 ||
            strcmp(path, "/usage") == 0 ||
            strcmp(path, "/image") == 0 ||
            strcmp(path, "/audio") == 0 ||
@@ -635,6 +739,8 @@ static bool validate_api_method(const char *path, const char *method, const char
         return true;
     }
     if (strcmp(path, "/api/control-panel/settings") == 0 ||
+        strcmp(path, "/api/pair/code") == 0 ||
+        strcmp(path, "/api/pair/exchange") == 0 ||
         strcmp(path, "/api/screen/bootstrap") == 0 ||
         strcmp(path, "/api/screen/devices/revoke") == 0 ||
         strcmp(path, "/api/screen/focus") == 0 ||
@@ -1339,8 +1445,9 @@ static void *conn_worker_main(void *arg) {
         }
 
         /* P1 #1: Auth and HTTP method validation BEFORE reading any request body */
+        bool is_pair_exchange = (strcmp(req.path, "/api/pair/exchange") == 0);
         if (api_route) {
-            if (!check_auth(srv->hub, &req)) {
+            if (!is_pair_exchange && !check_auth(srv->hub, &req)) {
                 HttpResponse resp;
                 resp_init(&resp);
                 resp_set_plain(&resp, 401, "bad token");
@@ -1398,7 +1505,7 @@ static void *conn_worker_main(void *arg) {
            temp file (zero 128 MiB heap StrBuf spike). */
         bool is_transcribe = (strcmp(req.path, "/transcribe") == 0 ||
                               strcmp(req.path, "/api/voice/dictate") == 0);
-        size_t max_body_bytes = is_transcribe ? MAX_TRANSCRIBE_BYTES : MAX_UPLOAD_BYTES;
+        size_t max_body_bytes = is_pair_exchange ? 1024u : (is_transcribe ? MAX_TRANSCRIBE_BYTES : MAX_UPLOAD_BYTES);
         const char *too_large_msg = is_transcribe
             ? "Recording Must Be Smaller Than 128 MB"
             : "File Must Be Smaller Than 25 MB";
@@ -1556,6 +1663,10 @@ static void *conn_worker_main(void *arg) {
                 resp.status = 204;
             } else if (strcmp(req.path, "/pairing") == 0) {
                 handle_pairing_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/pair/code") == 0) {
+                handle_pair_code_post(srv->hub, &resp);
+            } else if (strcmp(req.path, "/api/pair/exchange") == 0) {
+                handle_pair_exchange_post(srv->hub, &req, &resp);
             } else if (strcmp(req.path, "/usage") == 0) {
                 UsageManager *um = hub_usage(srv->hub);
                 if (um) {
