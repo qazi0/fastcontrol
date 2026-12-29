@@ -46,6 +46,16 @@ typedef void (*MdOnCursorPosFn)(void *user_ctx,
                                 uint16_t disp_w,
                                 uint16_t disp_h);
 
+typedef void (*MdOnAudioFrameFn)(void *user_ctx,
+                                 const uint8_t *audio_data,
+                                 size_t audio_len,
+                                 uint32_t seq,
+                                 uint64_t pts_us,
+                                 uint32_t sample_rate,
+                                 uint8_t channels,
+                                 uint8_t format,
+                                 uint16_t frame_samples);
+
 typedef struct MdTransportCallbacks {
     void *user_ctx;
     MdOnVideoFrameFn on_video_frame;
@@ -55,6 +65,7 @@ typedef struct MdTransportCallbacks {
     MdOnSessionStateFn on_session_state;
     MdOnDevicePairedFn on_device_paired;
     MdOnCursorPosFn on_cursor_pos;
+    MdOnAudioFrameFn on_audio_frame;
 } MdTransportCallbacks;
 
 typedef struct MdHostTransportConfig {
@@ -103,6 +114,15 @@ MdStatus md_transport_host_send_cursor_pos_ex(MdTransport *tr,
                                               uint16_t norm_y,
                                               uint16_t disp_w,
                                               uint16_t disp_h);
+MdStatus md_transport_host_send_audio(MdTransport *tr,
+                                      const uint8_t *audio_data,
+                                      size_t audio_len,
+                                      uint32_t seq,
+                                      uint64_t pts_us,
+                                      uint32_t sample_rate,
+                                      uint8_t channels,
+                                      uint8_t format,
+                                      uint16_t frame_samples);
 void md_transport_host_disconnect_peer(MdTransport *tr);
 MdStatus md_transport_host_register_device(MdTransport *tr,
                                            const uint8_t x25519_pk[MD_KEY_LEN],

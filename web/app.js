@@ -4385,7 +4385,54 @@ window.handleAndroidBack = () => {
 };
 bindSheetSwipe($("sheet"), $("scrim"));
 $("scrim").onclick = () => closeSheet();
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.sheet) closeSheet(); });
+
+const DESKTOP_ZOOM_MIN = 0.85;
+const DESKTOP_ZOOM_MAX = 1.6;
+const DESKTOP_ZOOM_STEP = 0.1;
+const supportsDesktopZoom = () => !Native || isDesktopPlatform();
+let desktopZoom = 1;
+function applyDesktopZoom(next, announce = false) {
+  const num = Number(next);
+  const clamped = Number.isFinite(num)
+    ? Math.max(DESKTOP_ZOOM_MIN, Math.min(DESKTOP_ZOOM_MAX, Math.round(num * 100) / 100))
+    : 1;
+  desktopZoom = Math.abs(clamped - 1) < 0.01 ? 1 : clamped;
+  document.documentElement?.style?.setProperty("--fc-zoom", String(desktopZoom));
+  store.set("desktopZoom", desktopZoom);
+  if (announce) toast(`Zoom ${Math.round(desktopZoom * 100)}%`);
+  return desktopZoom;
+}
+if (supportsDesktopZoom()) {
+  applyDesktopZoom(store.get("desktopZoom", 1), false);
+}
+window.fcAdjustZoom = (delta) => {
+  if (!supportsDesktopZoom()) return 1;
+  return applyDesktopZoom(desktopZoom + Number(delta || 0), true);
+};
+window.fcResetZoom = () => {
+  if (!supportsDesktopZoom()) return 1;
+  return applyDesktopZoom(1, true);
+};
+window.fcGetZoom = () => desktopZoom;
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && S.sheet) {
+    closeSheet();
+    return;
+  }
+  if (!supportsDesktopZoom()) return;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+  if (e.key === "+" || e.key === "=" || e.code === "Equal" || e.code === "NumpadAdd") {
+    e.preventDefault();
+    window.fcAdjustZoom(DESKTOP_ZOOM_STEP);
+  } else if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+    e.preventDefault();
+    window.fcAdjustZoom(-DESKTOP_ZOOM_STEP);
+  } else if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+    e.preventDefault();
+    window.fcResetZoom();
+  }
+});
 const mi = (act, icon, name, d = "", side = "", cls = "") => `<button class="mi ${cls}" data-act="${act}">${icon || ""}<span class="txt">${name}${d ? `<span class="d">${d}</span>` : ""}</span>${side}</button>`;
 
 const SHEETS = {

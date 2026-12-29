@@ -102,6 +102,7 @@ class ScreenSessionController(
         ScreenOverlayState(
             mouseMode = initialPrefs.mouseMode,
             cursorHighlight = initialPrefs.cursorHighlight,
+            streamAudio = initialPrefs.streamAudio,
             dictationEngine = initialPrefs.dictationEngine,
         ),
     )
@@ -118,6 +119,8 @@ class ScreenSessionController(
     val cursorClickSeq: StateFlow<Long> = _cursorClickSeq.asStateFlow()
 
     @Volatile private var autoSyncClipboard: Boolean = initialPrefs.autoSyncClipboard
+    @Volatile private var streamAudio: Boolean = initialPrefs.streamAudio
+    private val audioPlayer = ScreenAudioPlayer()
     @Volatile private var preferredDictationEngine: DictationEngine = initialPrefs.dictationEngine
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var activeBaseUrl: String = ""
@@ -479,6 +482,11 @@ class ScreenSessionController(
                 }
             }
         }
+
+        override fun onAudioFrame(pcmBytes: ByteArray, sampleRate: Int, channels: Int, format: Int) {
+            if (!streamAudio || format != 1 || pcmBytes.isEmpty()) return
+            audioPlayer.enqueue(pcmBytes, sampleRate)
+        }
     }
 
     // ---- Public Control API (Bridge + MainActivity) ----
@@ -753,6 +761,7 @@ class ScreenSessionController(
         cursorHighlight = _state.value.cursorHighlight,
         dictationEngine = preferredDictationEngine,
         autoSyncClipboard = autoSyncClipboard,
+        streamAudio = streamAudio,
     ).toJson().toString()
 
     fun setScreenPrefsJson(json: String) {
@@ -761,6 +770,7 @@ class ScreenSessionController(
         var nextCursor = _state.value.cursorHighlight
         var nextEngine = preferredDictationEngine
         var nextAutoClip = autoSyncClipboard
+        var nextStreamAudio = streamAudio
 
         if (obj.has("mouseMode")) {
             nextMouse = ScreenIdentityStore.parseMouseMode(obj.optString("mouseMode"))
@@ -778,12 +788,16 @@ class ScreenSessionController(
         if (obj.has("autoSyncClipboard")) {
             nextAutoClip = obj.optBoolean("autoSyncClipboard", nextAutoClip)
         }
+        if (obj.has("streamAudio")) {
+            nextStreamAudio = obj.optBoolean("streamAudio", nextStreamAudio)
+        }
 
         val prefs = ScreenClientPrefs(
             mouseMode = nextMouse,
             cursorHighlight = nextCursor,
             dictationEngine = nextEngine,
             autoSyncClipboard = nextAutoClip,
+            streamAudio = nextStreamAudio,
         )
         applyClientPrefs(prefs, pushToHost = false, explicitServerId = obj.optString("server").ifBlank { null }, extraHostObj = obj)
     }
@@ -1098,6 +1112,7 @@ class ScreenSessionController(
             cursorHighlight = _state.value.cursorHighlight,
             dictationEngine = preferredDictationEngine,
             autoSyncClipboard = autoSyncClipboard,
+            streamAudio = streamAudio,
         )
         applyClientPrefs(prefs, pushToHost = true)
     }
@@ -1108,8 +1123,20 @@ class ScreenSessionController(
             cursorHighlight = enabled,
             dictationEngine = preferredDictationEngine,
             autoSyncClipboard = autoSyncClipboard,
+            streamAudio = streamAudio,
         )
         applyClientPrefs(prefs, pushToHost = true)
+    }
+
+    override fun onSetStreamAudio(enabled: Boolean) {
+        val prefs = ScreenClientPrefs(
+            mouseMode = _state.value.mouseMode,
+            cursorHighlight = _state.value.cursorHighlight,
+            dictationEngine = preferredDictationEngine,
+            autoSyncClipboard = autoSyncClipboard,
+            streamAudio = enabled,
+        )
+        applyClientPrefs(prefs, pushToHost = false)
     }
 
     override fun onSetQuality(preset: Int, targetFps: Int, codec: String) {
@@ -1159,6 +1186,7 @@ class ScreenSessionController(
                     _state.value.activeWindowId.toInt(),
                     false,
                     true,
+                    streamAudio,
                 )
                 ScreenNative.nativeClientRequestIdr(cur)
             }
@@ -1416,12 +1444,16 @@ class ScreenSessionController(
                         0,
                         false,
                         true,
+                        streamAudio,
                         seqFloor,
                         nativeListener,
                     )
                     if (handle == 0L) {
                         connectRc = -1
                         return@submitNative
+                    }
+                    if (streamAudio) {
+                        audioPlayer.start(48000)
                     }
                     synchronized(lifecycleLock) {
                         if (!attemptTracker.isCurrent(attemptId)) {
@@ -1597,6 +1629,7 @@ class ScreenSessionController(
         }
         decToRelease?.detachSurface()
         decToRelease?.release()
+        audioPlayer.stop()
         if (handleToFree != 0L) {
             runAsyncCleanup(execToClose, handleToFree)
         } else {
@@ -1664,6 +1697,7 @@ class ScreenSessionController(
         // Synchronously detach surface and release MediaCodec + HandlerThread + ADPF.
         decToRelease?.detachSurface()
         decToRelease?.release()
+        audioPlayer.stop()
 
         if (handleToClose != 0L) {
             runAsyncCleanup(execToClose, handleToClose)
@@ -2124,10 +2158,39 @@ class ScreenSessionController(
         explicitServerId: String? = null,
         extraHostObj: JSONObject? = null,
     ) {
+        val prevAudio = streamAudio
         autoSyncClipboard = prefs.autoSyncClipboard
+        streamAudio = prefs.streamAudio
         preferredDictationEngine = prefs.dictationEngine
         touchEngine.mouseMode = prefs.mouseMode
         identityStore.saveClientPrefs(prefs)
+        if (_state.value.visible) {
+            if (streamAudio) {
+                audioPlayer.start(48000)
+            } else {
+                audioPlayer.stop()
+            }
+            if (prevAudio != streamAudio && nativeHandle != 0L) {
+                val curPreset = _state.value.qualityPreset.coerceIn(0, 2)
+                val curFps = _state.value.targetFps.coerceIn(15, 120)
+                val curCodec = if (_state.value.codec.lowercase() == "h264" || _state.value.codec.lowercase() == "avc") {
+                    MdConstants.CODEC_H264
+                } else {
+                    MdConstants.CODEC_HEVC
+                }
+                val (w, h, bitrate) = streamProfileFor(curPreset, curFps)
+                val wantAudio = streamAudio
+                submitNative {
+                    val cur = nativeHandle
+                    if (cur != 0L) {
+                        ScreenNative.nativeClientSetStreamConfig(
+                            cur, w, h, curFps, bitrate, curCodec, curPreset,
+                            _state.value.activeWindowId.toInt(), false, true, wantAudio,
+                        )
+                    }
+                }
+            }
+        }
         _state.update {
             val nextEngine = if (it.visible) {
                 HostCapabilities.resolveDictationEngine(
@@ -2141,6 +2204,7 @@ class ScreenSessionController(
             it.copy(
                 mouseMode = prefs.mouseMode,
                 cursorHighlight = prefs.cursorHighlight,
+                streamAudio = prefs.streamAudio,
                 dictationEngine = if (it.dictating) it.dictationEngine else nextEngine,
             )
         }

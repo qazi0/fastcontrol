@@ -227,6 +227,7 @@ interface NativeSessionListener {
     )
 
     fun onCursorPos(normX: Int, normY: Int, dispW: Int, dispH: Int)
+    fun onAudioFrame(pcmBytes: ByteArray, sampleRate: Int, channels: Int, format: Int)
 }
 
 object ScreenNative {
@@ -276,6 +277,7 @@ object ScreenNative {
         focusWindowId: Int,
         cropToWindow: Boolean,
         hiDpi: Boolean,
+        streamAudio: Boolean,
         initialHandshakeSeq: Long,
         listener: NativeSessionListener,
     ): Long
@@ -386,6 +388,7 @@ object ScreenNative {
         focusWindowId: Int,
         cropToWindow: Boolean,
         hiDpi: Boolean,
+        streamAudio: Boolean,
     ): Int
 
     @JvmStatic

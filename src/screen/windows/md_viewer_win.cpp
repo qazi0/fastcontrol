@@ -31,6 +31,8 @@
 #include <initguid.h>
 #include <codecapi.h>
 #include <avrt.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 
 #include "md_win_internal.h"
 #include "screen/md_input.h"
@@ -50,6 +52,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -1192,6 +1195,23 @@ static void win_viewer_on_ctrl_msg(void *user_ctx,
     }
 }
 
+static void win_viewer_on_audio_frame(void *user_ctx,
+                                      const uint8_t *audio_data,
+                                      size_t audio_len,
+                                      uint32_t seq,
+                                      uint64_t pts_us,
+                                      uint32_t sample_rate,
+                                      uint8_t channels,
+                                      uint8_t format,
+                                      uint16_t frame_samples) {
+    FcWinViewerSession *s = (FcWinViewerSession *)user_ctx;
+    if (!s || s->stopping.load(std::memory_order_acquire)) return;
+    if (s->cbs.on_audio) {
+        s->cbs.on_audio(s->cbs.user_ctx, audio_data, audio_len, seq, pts_us,
+                        sample_rate, channels, format, frame_samples);
+    }
+}
+
 static void win_viewer_on_session_state(void *user_ctx,
                                         MdSessionState state,
                                         const MdTelemetrySnapshot *telemetry) {
@@ -1447,13 +1467,15 @@ MdStatus fc_win_viewer_session_connect(FcWinViewerSession *sess) {
     tcfg.initial_stream.max_bitrate_kbps = sess->cfg.max_bitrate_kbps;
     tcfg.initial_stream.codec = sess->cfg.codec;
     tcfg.initial_stream.preset = sess->cfg.preset;
-    tcfg.initial_stream.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR;
+    tcfg.initial_stream.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
+                                 (sess->cfg.stream_audio ? MD_STREAM_FLAG_AUDIO : 0u);
     tcfg.initial_handshake_seq = seq_floor + 1u;
     tcfg.callbacks.user_ctx = sess;
     tcfg.callbacks.on_video_frame = win_viewer_on_video_frame;
     tcfg.callbacks.on_ctrl_msg = win_viewer_on_ctrl_msg;
     tcfg.callbacks.on_session_state = win_viewer_on_session_state;
     tcfg.callbacks.on_cursor_pos = win_viewer_on_cursor_pos;
+    tcfg.callbacks.on_audio_frame = win_viewer_on_audio_frame;
 
     MdTransport *tr = nullptr;
     MdStatus tst = md_transport_client_create(&tcfg, &tr);
@@ -1623,15 +1645,216 @@ struct WinCursorShapePayload {
 static const int kCmdToggleSwap = 1001;
 static const int kCmdToggleFullScreen = 1002;
 static const int kCmdDisconnect = 1003;
+static const int kCmdToggleAudio = 1004;
+
+class FcWinAudioPlayer {
+public:
+    FcWinAudioPlayer() = default;
+    ~FcWinAudioPlayer() { stop(); }
+
+    void start(uint32_t sample_rate = 48000u) {
+        if (sample_rate < 8000u || sample_rate > 96000u) sample_rate = 48000u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_ && sample_rate_ == sample_rate) return;
+        }
+        stop();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            sample_rate_ = sample_rate;
+            ring_.assign((size_t)sample_rate * 4u / 4u, 0u);
+            rd_ = wr_ = used_ = 0u;
+            running_ = true;
+        }
+        stop_flag_.store(false, std::memory_order_release);
+        worker_ = std::thread([this]() { runLoop(); });
+    }
+
+    void stop() {
+        stop_flag_.store(true, std::memory_order_release);
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        running_ = false;
+        ring_.clear();
+        rd_ = wr_ = used_ = 0u;
+    }
+
+    void enqueue(const uint8_t *pcm, size_t len, uint32_t sample_rate) {
+        if (!pcm || len == 0u) return;
+        bool need_restart = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!running_) return;
+            if (sample_rate >= 8000u && sample_rate <= 96000u && sample_rate != sample_rate_) {
+                need_restart = true;
+            }
+        }
+        if (need_restart) {
+            start(sample_rate);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!running_ || ring_.empty()) return;
+        size_t cap = ring_.size();
+        size_t max_backlog = ((size_t)sample_rate_ * 4u * 75u) / 1000u;
+        size_t target_backlog = ((size_t)sample_rate_ * 4u * 20u) / 1000u;
+        if (max_backlog > cap) max_backlog = cap;
+        if (used_ + len > max_backlog) {
+            size_t drop = (used_ + len > target_backlog) ? (used_ + len - target_backlog) : 0u;
+            if (drop > used_) drop = used_;
+            drop &= ~3u;
+            rd_ = (rd_ + drop) % cap;
+            used_ -= drop;
+        }
+        if (len > cap - used_) {
+            size_t drop = (len - (cap - used_) + 3u) & ~3u;
+            if (drop > used_) drop = used_;
+            rd_ = (rd_ + drop) % cap;
+            used_ -= drop;
+        }
+        size_t to_write = std::min(len, cap - used_);
+        size_t first = std::min(to_write, cap - wr_);
+        std::memcpy(ring_.data() + wr_, pcm, first);
+        if (to_write > first) {
+            std::memcpy(ring_.data(), pcm + first, to_write - first);
+        }
+        wr_ = (wr_ + to_write) % cap;
+        used_ += to_write;
+    }
+
+private:
+    void runLoop() {
+        HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        bool co_init = SUCCEEDED(co_hr);
+        DWORD tidx = 0u;
+        HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &tidx);
+
+        while (!stop_flag_.load(std::memory_order_acquire)) {
+            uint32_t sr = 48000u;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sr = sample_rate_;
+            }
+            IMMDeviceEnumerator *enumerator = nullptr;
+            IMMDevice *device = nullptr;
+            IAudioClient *client = nullptr;
+            IAudioRenderClient *render = nullptr;
+            UINT32 buf_frames = 0u;
+
+            HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          __uuidof(IMMDeviceEnumerator),
+                                          reinterpret_cast<void **>(&enumerator));
+            if (SUCCEEDED(hr) && enumerator) {
+                hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+            }
+            if (SUCCEEDED(hr) && device) {
+                hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                      reinterpret_cast<void **>(&client));
+            }
+            if (SUCCEEDED(hr) && client) {
+                WAVEFORMATEX wfx{};
+                wfx.wFormatTag = WAVE_FORMAT_PCM;
+                wfx.nChannels = 2u;
+                wfx.nSamplesPerSec = sr;
+                wfx.wBitsPerSample = 16u;
+                wfx.nBlockAlign = 4u;
+                wfx.nAvgBytesPerSec = sr * 4u;
+                DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                              AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 400000, 0, &wfx, nullptr);
+            }
+            if (SUCCEEDED(hr) && client) {
+                hr = client->GetBufferSize(&buf_frames);
+            }
+            if (SUCCEEDED(hr) && client) {
+                hr = client->GetService(__uuidof(IAudioRenderClient),
+                                        reinterpret_cast<void **>(&render));
+            }
+            if (SUCCEEDED(hr) && client && render && buf_frames > 0u) {
+                BYTE *init_dst = nullptr;
+                if (SUCCEEDED(render->GetBuffer(buf_frames, &init_dst)) && init_dst) {
+                    (void)render->ReleaseBuffer(buf_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+                }
+                hr = client->Start();
+            }
+            if (FAILED(hr) || !client || !render || buf_frames == 0u) {
+                if (render) render->Release();
+                if (client) client->Release();
+                if (device) device->Release();
+                if (enumerator) enumerator->Release();
+                Sleep(200);
+                continue;
+            }
+
+            while (!stop_flag_.load(std::memory_order_acquire)) {
+                UINT32 padding = 0u;
+                HRESULT phr = client->GetCurrentPadding(&padding);
+                if (FAILED(phr)) break;
+                UINT32 avail = (buf_frames > padding) ? (buf_frames - padding) : 0u;
+                if (avail >= 240u) {
+                    UINT32 want_frames = std::min<UINT32>(avail, 480u);
+                    BYTE *dst = nullptr;
+                    if (SUCCEEDED(render->GetBuffer(want_frames, &dst)) && dst) {
+                        size_t need_bytes = (size_t)want_frames * 4u;
+                        size_t copied = 0u;
+                        {
+                            std::lock_guard<std::mutex> lk(mu_);
+                            if (used_ > 0u && !ring_.empty()) {
+                                size_t cap = ring_.size();
+                                copied = std::min(need_bytes, used_) & ~3u;
+                                size_t first = std::min(copied, cap - rd_);
+                                std::memcpy(dst, ring_.data() + rd_, first);
+                                if (copied > first) {
+                                    std::memcpy(dst + first, ring_.data(), copied - first);
+                                }
+                                rd_ = (rd_ + copied) % cap;
+                                used_ -= copied;
+                            }
+                        }
+                        if (copied == 0u) {
+                            (void)render->ReleaseBuffer(want_frames, AUDCLNT_BUFFERFLAGS_SILENT);
+                        } else {
+                            if (copied < need_bytes) {
+                                std::memset(dst + copied, 0, need_bytes - copied);
+                            }
+                            (void)render->ReleaseBuffer(want_frames, 0u);
+                        }
+                    }
+                }
+                Sleep(4);
+            }
+
+            (void)client->Stop();
+            render->Release();
+            client->Release();
+            device->Release();
+            enumerator->Release();
+        }
+
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        if (co_init) CoUninitialize();
+    }
+
+    std::mutex mu_;
+    std::vector<uint8_t> ring_;
+    size_t rd_ = 0u, wr_ = 0u, used_ = 0u;
+    uint32_t sample_rate_ = 48000u;
+    bool running_ = false;
+    std::atomic<bool> stop_flag_{true};
+    std::thread worker_;
+};
 
 struct FcWinViewerWindow {
     FcWinViewerConfig cfg{};
     FcWinViewerUiEventFn ui_cb = nullptr;
     void *ui_ctx = nullptr;
+    std::string server_key;
 
     HWND hwnd = nullptr;
     HWND toolbar_hwnd = nullptr;
     HWND label_hwnd = nullptr;
+    HWND btn_audio = nullptr;
     HWND btn_swap = nullptr;
     HWND btn_fs = nullptr;
     HWND btn_disc = nullptr;
@@ -1665,7 +1888,9 @@ struct FcWinViewerWindow {
     std::atomic<bool> swap_ctrl_cmd{true};
     std::atomic<bool> cursor_highlight{false};
     std::atomic<bool> sync_clipboard{true};
+    std::atomic<bool> stream_audio{false};
     std::atomic<DWORD> last_clip_seq{0u};
+    FcWinAudioPlayer audio_player;
 
     bool fullscreen = false;
     RECT saved_rect{};
@@ -2059,16 +2284,37 @@ struct FcWinViewerWindow {
         RECT rc{};
         GetClientRect(hwnd, &rc);
         int cw = rc.right - rc.left;
-        int pill_w = std::min(740, std::max(540, cw - 32));
+        int pill_w = std::min(840, std::max(640, cw - 32));
         int pill_h = 44;
         int px = std::max(8, (cw - pill_w) / 2);
         int py = toolbar_visible ? 12 : -60;
         SetWindowPos(toolbar_hwnd, HWND_TOP, px, py, pill_w, pill_h, SWP_NOACTIVATE);
-        if (label_hwnd) SetWindowPos(label_hwnd, nullptr, 12, 10, pill_w - 326, 24, SWP_NOZORDER);
+        if (label_hwnd) SetWindowPos(label_hwnd, nullptr, 12, 10, pill_w - 422, 24, SWP_NOZORDER);
+        if (btn_audio) SetWindowPos(btn_audio, nullptr, pill_w - 404, 6, 88, 32, SWP_NOZORDER);
         if (btn_swap) SetWindowPos(btn_swap, nullptr, pill_w - 308, 6, 108, 32, SWP_NOZORDER);
         if (btn_fs) SetWindowPos(btn_fs, nullptr, pill_w - 192, 6, 94, 32, SWP_NOZORDER);
         if (btn_disc) SetWindowPos(btn_disc, nullptr, pill_w - 90, 6, 82, 32, SWP_NOZORDER);
         ShowWindow(toolbar_hwnd, toolbar_visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    }
+
+    void setStreamAudio(bool enabled) {
+        stream_audio.store(enabled, std::memory_order_release);
+        cfg.stream_audio = enabled;
+        if (enabled) audio_player.start(48000u);
+        else audio_player.stop();
+        if (btn_audio) SetWindowTextW(btn_audio, enabled ? L"Audio: On" : L"Audio: Off");
+        if (session) {
+            MdStreamConfig sc{};
+            sc.target_width = cfg.target_width;
+            sc.target_height = cfg.target_height;
+            sc.target_fps = cfg.target_fps;
+            sc.max_bitrate_kbps = cfg.max_bitrate_kbps;
+            sc.codec = cfg.codec;
+            sc.preset = cfg.preset;
+            sc.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
+                        (enabled ? MD_STREAM_FLAG_AUDIO : 0u);
+            (void)fc_win_viewer_session_set_stream_config(session, &sc);
+        }
     }
 
     void revealToolbar(bool auto_hide) {
@@ -2109,6 +2355,7 @@ struct FcWinViewerWindow {
 
     void teardown() {
         if (closing.exchange(true, std::memory_order_acq_rel)) return;
+        audio_player.stop();
         setCursorHidden(false);
         releaseHeldKeys();
         if (hwnd) {
@@ -2151,7 +2398,26 @@ struct FcWinViewerWindow {
     }
 };
 
-static FcWinViewerWindow *g_win_viewer = nullptr;
+static std::map<std::string, FcWinViewerWindow *> g_win_viewers;
+
+static void win_ui_on_audio(void *ctx,
+                            const uint8_t *audio_data,
+                            size_t audio_len,
+                            uint32_t seq,
+                            uint64_t pts_us,
+                            uint32_t sample_rate,
+                            uint8_t channels,
+                            uint8_t format,
+                            uint16_t frame_samples) {
+    (void)seq; (void)pts_us; (void)channels; (void)frame_samples;
+    FcWinViewerWindow *win = (FcWinViewerWindow *)ctx;
+    if (!win || win->closing.load(std::memory_order_acquire) ||
+        !win->stream_audio.load(std::memory_order_acquire) ||
+        !audio_data || audio_len == 0u || format != MD_AUDIO_FMT_PCM16) {
+        return;
+    }
+    win->audio_player.enqueue(audio_data, audio_len, sample_rate);
+}
 
 static void win_ui_on_frame(void *ctx, const uint8_t *annexb, size_t len, uint32_t frame_id,
                             uint64_t pts_us, MdVideoCodec codec, uint16_t w, uint16_t h, uint8_t flags) {
@@ -2238,7 +2504,11 @@ static LRESULT CALLBACK toolbar_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_COMMAND: {
             if (!win) break;
             int id = LOWORD(wParam);
-            if (id == kCmdToggleSwap) {
+            if (id == kCmdToggleAudio) {
+                bool next = !win->stream_audio.load(std::memory_order_acquire);
+                win->setStreamAudio(next);
+                SetFocus(win->hwnd);
+            } else if (id == kCmdToggleSwap) {
                 bool next = !win->swap_ctrl_cmd.load(std::memory_order_acquire);
                 win->swap_ctrl_cmd.store(next, std::memory_order_release);
                 SetWindowTextW(win->btn_swap, next ? L"Ctrl=Cmd: On" : L"Ctrl=Cmd: Off");
@@ -2468,8 +2738,18 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         case WM_DESTROY: {
+            auto it = g_win_viewers.find(win->server_key);
+            if (it != g_win_viewers.end() && it->second == win) {
+                g_win_viewers.erase(it);
+            }
+            bool any_left = !g_win_viewers.empty();
+            FcWinViewerUiEventFn saved_cb = win->ui_cb;
+            void *saved_ctx = win->ui_ctx;
+            win->ui_cb = nullptr;
             win->teardown();
-            if (g_win_viewer == win) g_win_viewer = nullptr;
+            if (saved_cb) {
+                saved_cb(saved_ctx, any_left, any_left ? "connected" : "closed", nullptr);
+            }
             delete win;
             return 0;
         }
@@ -2485,8 +2765,13 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
                                FcWinViewerUiEventFn on_ui_event,
                                void *ui_ctx) {
     if (!cfg) return false;
-    if (g_win_viewer && g_win_viewer->hwnd) {
-        DestroyWindow(g_win_viewer->hwnd);
+    std::string key = cfg->server_id[0] ? std::string(cfg->server_id) : std::string(cfg->base_url);
+    if (key.empty()) key = "default";
+    auto existing_it = g_win_viewers.find(key);
+    if (existing_it != g_win_viewers.end() && existing_it->second && existing_it->second->hwnd) {
+        ShowWindow(existing_it->second->hwnd, SW_RESTORE);
+        SetForegroundWindow(existing_it->second->hwnd);
+        return true;
     }
 
     static bool classes_registered = false;
@@ -2514,11 +2799,16 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
 
     FcWinViewerWindow *win = new FcWinViewerWindow();
     win->cfg = *cfg;
+    win->server_key = key;
     win->ui_cb = on_ui_event;
     win->ui_ctx = ui_ctx;
     win->host_display_name = cfg->host_name[0] ? cfg->host_name : "Computer";
     win->cursor_highlight.store(cfg->cursor_highlight, std::memory_order_relaxed);
     win->sync_clipboard.store(cfg->sync_clipboard, std::memory_order_relaxed);
+    win->stream_audio.store(cfg->stream_audio, std::memory_order_relaxed);
+    if (cfg->stream_audio) {
+        win->audio_player.start(48000u);
+    }
     win->last_clip_seq.store(GetClipboardSequenceNumber(), std::memory_order_relaxed);
     win->mmcss_handle = AvSetMmThreadCharacteristicsW(L"Pro Audio", &win->mmcss_idx);
 
@@ -2553,6 +2843,11 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
                                       12, 10, 360, 24, win->toolbar_hwnd, nullptr, hinst, nullptr);
     SendMessageW(win->label_hwnd, WM_SETFONT, (WPARAM)win->mono_font, TRUE);
 
+    win->btn_audio = CreateWindowExW(0u, L"BUTTON", cfg->stream_audio ? L"Audio: On" : L"Audio: Off",
+                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                     284, 6, 88, 32, win->toolbar_hwnd, (HMENU)(INT_PTR)kCmdToggleAudio, hinst, nullptr);
+    SendMessageW(win->btn_audio, WM_SETFONT, (WPARAM)win->ui_font, TRUE);
+
     win->btn_swap = CreateWindowExW(0u, L"BUTTON", L"Ctrl=Cmd: On",
                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                     380, 6, 108, 32, win->toolbar_hwnd, (HMENU)(INT_PTR)kCmdToggleSwap, hinst, nullptr);
@@ -2586,6 +2881,7 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
     cbs.on_state = win_ui_on_state;
     cbs.on_clipboard = win_ui_on_clipboard;
     cbs.on_cursor_shape = win_ui_on_cursor_shape;
+    cbs.on_audio = win_ui_on_audio;
 
     MdStatus st = fc_win_viewer_session_create(&win->cfg, &cbs, &win->session);
     if (st != MD_OK || !win->session) {
@@ -2593,7 +2889,7 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
         return false;
     }
 
-    g_win_viewer = win;
+    g_win_viewers[key] = win;
     FcWinViewerSession *sess = win->session;
     win->connect_thread = std::thread([sess]() {
         (void)fc_win_viewer_session_connect(sess);
@@ -2602,19 +2898,33 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
 }
 
 void fc_win_viewer_close_window(void) {
-    if (g_win_viewer && g_win_viewer->hwnd) {
-        DestroyWindow(g_win_viewer->hwnd);
+    std::vector<HWND> hwnds;
+    for (auto &kv : g_win_viewers) {
+        if (kv.second && kv.second->hwnd) hwnds.push_back(kv.second->hwnd);
+    }
+    for (HWND h : hwnds) {
+        DestroyWindow(h);
     }
 }
 
 bool fc_win_viewer_is_window_open(void) {
-    return g_win_viewer != nullptr && g_win_viewer->hwnd != nullptr;
+    return !g_win_viewers.empty();
 }
 
 void fc_win_viewer_set_cursor_highlight(bool enabled) {
-    if (g_win_viewer) g_win_viewer->cursor_highlight.store(enabled, std::memory_order_release);
+    for (auto &kv : g_win_viewers) {
+        if (kv.second) kv.second->cursor_highlight.store(enabled, std::memory_order_release);
+    }
 }
 
 void fc_win_viewer_set_sync_clipboard(bool enabled) {
-    if (g_win_viewer) g_win_viewer->sync_clipboard.store(enabled, std::memory_order_release);
+    for (auto &kv : g_win_viewers) {
+        if (kv.second) kv.second->sync_clipboard.store(enabled, std::memory_order_release);
+    }
+}
+
+void fc_win_viewer_set_stream_audio(bool enabled) {
+    for (auto &kv : g_win_viewers) {
+        if (kv.second) kv.second->setStreamAudio(enabled);
+    }
 }

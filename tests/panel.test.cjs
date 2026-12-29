@@ -406,15 +406,18 @@ test("macOS desktop client exposes Open Live Screen on right rail, Open In Full 
 
   const ctl = h.part("ctl");
   assert.match(ctl, /Open In Full Screen/);
+  assert.match(ctl, /Stream Audio/);
   assert.match(ctl, /Copies Text Between This Mac and the Computer/);
   assert.doesNotMatch(ctl, /Mouse Mode/);
   assert.doesNotMatch(ctl, /Dictation Engine/);
 
-  // Toggling Open In Full Screen updates local screenPrefs without mutating host settings over WS.
+  // Toggling Open In Full Screen and Stream Audio updates local screenPrefs without mutating host settings over WS.
   const callsBefore = h.calls.length;
   h.click("[data-switch]", { switch: "openFullScreen" }, { "aria-checked": "true" });
+  h.click("[data-switch]", { switch: "streamAudio" }, { "aria-checked": "false" });
   assert.equal(h.calls.length, callsBefore);
   assert.equal(h.bridge.some((x) => x[0] === "setScreenPrefs" && x[1].openFullScreen === false), true);
+  assert.equal(h.bridge.some((x) => x[0] === "setScreenPrefs" && x[1].streamAudio === true), true);
 
   // Desktop Home right rail renders Open Live Screen as the single filled primary button.
   h.S.view = "home";

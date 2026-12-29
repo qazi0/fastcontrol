@@ -1,3 +1,4 @@
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -9,7 +10,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <pthread.h>
+#include <vector>
 
 @class MdCaptureCallbackContext;
 @class MdCaptureStreamDelegate;
@@ -144,6 +147,7 @@ struct CaptureConfigSnapshot {
     bool crop_to_window;
     bool chroma_444;
     bool client_cursor;
+    bool capture_audio;
 };
 
 struct MdCapturePipeline {
@@ -159,11 +163,16 @@ struct MdCapturePipeline {
     bool enc_chroma_444;
     bool client_cursor;
     bool applied_client_cursor;
+    bool capture_audio;
+    bool applied_capture_audio;
 
     MdEncodedFrameCallback cb;
     void *cb_ctx;
+    MdCapturedAudioCallback audio_cb;
+    void *audio_cb_ctx;
 
     std::atomic<uint32_t> next_frame_id;
+    std::atomic<uint32_t> next_audio_seq;
     std::atomic<bool> running;
 
     std::atomic<uint32_t> eff_focus_window_id;
@@ -172,6 +181,13 @@ struct MdCapturePipeline {
 
     dispatch_queue_t op_queue;
     dispatch_queue_t sample_queue;
+    dispatch_queue_t audio_queue;
+
+    /* Owned strictly by serial audio_queue (zero lock contention). */
+    int16_t audio_accum[240 * 2];
+    uint32_t audio_accum_frames;
+    uint32_t audio_silent_chunks;
+    uint32_t audio_last_sr;
 
     pthread_mutex_t lock;
     MdHardwareEncoder *encoder;
@@ -362,6 +378,12 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
     if (@available(macOS 14.0, *)) {
         cfg.captureResolution = SCCaptureResolutionBest;
     }
+    if (@available(macOS 13.0, *)) {
+        cfg.capturesAudio = snap.capture_audio ? YES : NO;
+        cfg.excludesCurrentProcessAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+    }
     uint16_t safe_fps = (snap.fps >= 10u && snap.fps <= 120u) ? snap.fps : 120u;
     cfg.queueDepth = 3;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)safe_fps);
@@ -422,11 +444,169 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
     return self;
 }
 
+static inline int16_t clamp_f32_to_i16(float v) {
+    if (v >= 1.0f) return 32767;
+    if (v <= -1.0f) return -32768;
+    return (int16_t)(v * 32767.0f);
+}
+
+static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBufferRef sampleBuffer) {
+    if (!ctx || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer) ||
+        !CMSampleBufferDataIsReady(sampleBuffer)) {
+        return;
+    }
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mSampleRate <= 0.0 || asbd->mChannelsPerFrame == 0u) return;
+
+    CMItemCount num_frames_cm = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (num_frames_cm <= 0 || num_frames_cm > 16384) return;
+    uint32_t num_frames = (uint32_t)num_frames_cm;
+    uint32_t sr = (uint32_t)(asbd->mSampleRate + 0.5);
+    uint32_t ch = (uint32_t)asbd->mChannelsPerFrame;
+    bool is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0u;
+    bool is_non_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0u;
+
+    size_t needed = 0u;
+    OSStatus sz_err = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, &needed, NULL, 0u, NULL, NULL, 0u, NULL);
+    if ((sz_err != noErr && sz_err != kCMSampleBufferError_ArrayTooSmall) ||
+        needed < sizeof(AudioBufferList) || needed > 65536u) {
+        return;
+    }
+
+    alignas(16) uint8_t stack_buf[512];
+    std::vector<uint8_t> heap_buf;
+    AudioBufferList *abl = NULL;
+    if (needed <= sizeof(stack_buf)) {
+        abl = (AudioBufferList *)stack_buf;
+    } else {
+        heap_buf.resize(needed + 16u);
+        uintptr_t aligned = ((uintptr_t)heap_buf.data() + 15u) & ~(uintptr_t)15u;
+        abl = (AudioBufferList *)aligned;
+    }
+    CMBlockBufferRef block_buf = NULL;
+    OSStatus err = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, NULL, abl, needed, NULL, NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block_buf);
+    if (err != noErr || !block_buf || abl->mNumberBuffers == 0u) {
+        if (block_buf) CFRelease(block_buf);
+        return;
+    }
+
+    MdCapturedAudioCallback acb = NULL;
+    void *actx = NULL;
+    MdCapturePipeline *pipe = NULL;
+
+    pthread_mutex_lock(&ctx->_mu);
+    if (!ctx->_retired && ctx->_pipe) {
+        pipe = ctx->_pipe;
+        pthread_mutex_lock(&pipe->lock);
+        if (pipe->running.load(std::memory_order_acquire) && pipe->capture_audio && pipe->audio_cb) {
+            acb = pipe->audio_cb;
+            actx = pipe->audio_cb_ctx;
+        }
+        pthread_mutex_unlock(&pipe->lock);
+    }
+    if (!pipe || !acb) {
+        pthread_mutex_unlock(&ctx->_mu);
+        CFRelease(block_buf);
+        return;
+    }
+
+    if (pipe->audio_last_sr != sr) {
+        pipe->audio_accum_frames = 0u;
+        pipe->audio_last_sr = sr;
+    }
+
+    uint64_t now_us = md_now_us();
+    for (uint32_t i = 0u; i < num_frames; ++i) {
+        int16_t l = 0, r = 0;
+        if (is_float && asbd->mBitsPerChannel == 32u) {
+            if (is_non_interleaved && abl->mNumberBuffers >= 2u &&
+                abl->mBuffers[0].mData && abl->mBuffers[1].mData &&
+                abl->mBuffers[0].mDataByteSize >= (i + 1u) * sizeof(float) &&
+                abl->mBuffers[1].mDataByteSize >= (i + 1u) * sizeof(float)) {
+                const float *fl = (const float *)abl->mBuffers[0].mData;
+                const float *fr = (const float *)abl->mBuffers[1].mData;
+                l = clamp_f32_to_i16(fl[i]);
+                r = clamp_f32_to_i16(fr[i]);
+            } else if (abl->mBuffers[0].mData) {
+                const float *fi = (const float *)abl->mBuffers[0].mData;
+                if (ch >= 2u && abl->mBuffers[0].mDataByteSize >= (i * ch + 2u) * sizeof(float)) {
+                    l = clamp_f32_to_i16(fi[i * ch]);
+                    r = clamp_f32_to_i16(fi[i * ch + 1u]);
+                } else if (abl->mBuffers[0].mDataByteSize >= (i + 1u) * sizeof(float)) {
+                    l = clamp_f32_to_i16(fi[i]);
+                    r = l;
+                }
+            }
+        } else if (!is_float && asbd->mBitsPerChannel == 16u) {
+            if (is_non_interleaved && abl->mNumberBuffers >= 2u &&
+                abl->mBuffers[0].mData && abl->mBuffers[1].mData &&
+                abl->mBuffers[0].mDataByteSize >= (i + 1u) * sizeof(int16_t) &&
+                abl->mBuffers[1].mDataByteSize >= (i + 1u) * sizeof(int16_t)) {
+                const int16_t *sl = (const int16_t *)abl->mBuffers[0].mData;
+                const int16_t *sr_buf = (const int16_t *)abl->mBuffers[1].mData;
+                l = sl[i];
+                r = sr_buf[i];
+            } else if (abl->mBuffers[0].mData) {
+                const int16_t *si = (const int16_t *)abl->mBuffers[0].mData;
+                if (ch >= 2u && abl->mBuffers[0].mDataByteSize >= (i * ch + 2u) * sizeof(int16_t)) {
+                    l = si[i * ch];
+                    r = si[i * ch + 1u];
+                } else if (abl->mBuffers[0].mDataByteSize >= (i + 1u) * sizeof(int16_t)) {
+                    l = si[i];
+                    r = l;
+                }
+            }
+        }
+        pipe->audio_accum[pipe->audio_accum_frames * 2u + 0u] = l;
+        pipe->audio_accum[pipe->audio_accum_frames * 2u + 1u] = r;
+        pipe->audio_accum_frames++;
+
+        if (pipe->audio_accum_frames == 240u) {
+            bool silent = true;
+            for (size_t k = 0u; k < 480u; ++k) {
+                if (pipe->audio_accum[k] != 0) { silent = false; break; }
+            }
+            if (silent) {
+                if (pipe->audio_silent_chunks < 1000u) pipe->audio_silent_chunks++;
+            } else {
+                pipe->audio_silent_chunks = 0u;
+            }
+            if (pipe->audio_silent_chunks <= 50u) {
+                uint32_t seq = pipe->next_audio_seq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                acb(actx,
+                    (const uint8_t *)pipe->audio_accum,
+                    sizeof(pipe->audio_accum),
+                    seq,
+                    now_us,
+                    sr,
+                    2u,
+                    MD_AUDIO_FMT_PCM16,
+                    240u);
+            }
+            pipe->audio_accum_frames = 0u;
+        }
+    }
+
+    pthread_mutex_unlock(&ctx->_mu);
+    CFRelease(block_buf);
+}
+
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
     (void)stream;
     @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            if (type == SCStreamOutputTypeAudio) {
+                handle_macos_audio_sample(_ctx, sampleBuffer);
+                return;
+            }
+        }
         if (type != SCStreamOutputTypeScreen || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
             return;
         }
@@ -635,6 +815,11 @@ static void retire_and_stop_stream(SCStream *stream,
                 NSError *rm_err = nil;
                 [stream removeStreamOutput:delegate type:SCStreamOutputTypeScreen error:&rm_err];
                 (void)rm_err;
+                if (@available(macOS 13.0, *)) {
+                    NSError *rm_aerr = nil;
+                    [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:&rm_aerr];
+                    (void)rm_aerr;
+                }
             }
             MdScOpResult *box = [[MdScOpResult alloc] init];
             [stream stopCaptureWithCompletionHandler:^(NSError *err) {
@@ -666,6 +851,7 @@ static void stop_on_op_queue(MdCapturePipeline *pipe) {
 
         retire_and_stop_stream(active_stream, active_delegate, active_ctx);
         dispatch_sync(pipe->sample_queue, ^{});
+        dispatch_sync(pipe->audio_queue, ^{});
         release_encoder_and_buffer_after_drain(pipe);
     }
 }
@@ -692,6 +878,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
         snap.crop_to_window = pipe->crop_to_window;
         snap.chroma_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
         snap.client_cursor = pipe->client_cursor;
+        snap.capture_audio = pipe->capture_audio;
         pthread_mutex_unlock(&pipe->lock);
 
         if (has_stale) {
@@ -732,6 +919,13 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
             [ctx retire];
             return MD_ERR_IO;
         }
+        if (@available(macOS 13.0, *)) {
+            NSError *aud_err = nil;
+            (void)[stream addStreamOutput:delegate
+                                     type:SCStreamOutputTypeAudio
+                       sampleHandlerQueue:pipe->audio_queue
+                                    error:&aud_err];
+        }
 
         pthread_mutex_lock(&pipe->lock);
         pipe->stream = stream;
@@ -741,6 +935,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
         pipe->abr_fps_sync_scheduled = false;
         pipe->desired_fps = snap.fps;
         pipe->applied_client_cursor = snap.client_cursor;
+        pipe->applied_capture_audio = snap.capture_audio;
         pipe->running.store(true, std::memory_order_release);
         publish_effective_state_locked(pipe);
         pthread_mutex_unlock(&pipe->lock);
@@ -755,6 +950,12 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
         NSError *start_err = nil;
         BOOL completed = [box waitSeconds:3 outError:&start_err];
         if (!completed || start_err != nil) {
+            if (start_err != nil) {
+                std::fprintf(stderr, "[screen] SCStream startCapture failed (audio=%d): %s (%ld)\n",
+                             snap.capture_audio ? 1 : 0,
+                             start_err.localizedDescription.UTF8String ?: "",
+                             (long)start_err.code);
+            }
             pthread_mutex_lock(&pipe->lock);
             pipe->running.store(false, std::memory_order_release);
             if (pipe->stream == stream) {
@@ -766,7 +967,15 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
 
             retire_and_stop_stream(stream, delegate, ctx);
             dispatch_sync(pipe->sample_queue, ^{});
+            dispatch_sync(pipe->audio_queue, ^{});
             release_encoder_and_buffer_after_drain(pipe);
+            if (completed && start_err != nil && snap.capture_audio) {
+                /* Retry once without system audio so an audio-capture error never blocks video. */
+                pthread_mutex_lock(&pipe->lock);
+                pipe->capture_audio = false;
+                pthread_mutex_unlock(&pipe->lock);
+                return start_on_op_queue(pipe);
+            }
             return !completed ? MD_ERR_TIMEOUT : MD_ERR_PERMISSION;
         }
 
@@ -845,15 +1054,24 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->enc_chroma_444 = false;
         pipe->client_cursor = false;
         pipe->applied_client_cursor = false;
+        pipe->capture_audio = false;
+        pipe->applied_capture_audio = false;
         pipe->cb = cb;
         pipe->cb_ctx = cb_ctx;
+        pipe->audio_cb = NULL;
+        pipe->audio_cb_ctx = NULL;
         pipe->next_frame_id.store(1u, std::memory_order_relaxed);
+        pipe->next_audio_seq.store(0u, std::memory_order_relaxed);
         pipe->running.store(false, std::memory_order_relaxed);
         pipe->eff_focus_window_id.store(0u, std::memory_order_relaxed);
         pipe->eff_crop_to_window.store(false, std::memory_order_relaxed);
         pipe->eff_codec.store((int)codec, std::memory_order_relaxed);
         pipe->op_queue = dispatch_queue_create("com.fastcontrol.capture.ops", DISPATCH_QUEUE_SERIAL);
         pipe->sample_queue = dispatch_queue_create("com.fastcontrol.capture.samples", DISPATCH_QUEUE_SERIAL);
+        pipe->audio_queue = dispatch_queue_create("com.fastcontrol.capture.audio", DISPATCH_QUEUE_SERIAL);
+        pipe->audio_accum_frames = 0u;
+        pipe->audio_silent_chunks = 0u;
+        pipe->audio_last_sr = 48000u;
         pipe->encoder = NULL;
         pipe->enc_codec = codec;
         pipe->enc_width = 0u;
@@ -885,6 +1103,18 @@ void md_capture_set_client_cursor(MdCapturePipeline *pipe, bool client_cursor) {
     if (!pipe) return;
     pthread_mutex_lock(&pipe->lock);
     pipe->client_cursor = client_cursor;
+    pthread_mutex_unlock(&pipe->lock);
+}
+
+void md_capture_set_audio(MdCapturePipeline *pipe,
+                          bool enabled,
+                          MdCapturedAudioCallback cb,
+                          void *cb_ctx) {
+    if (!pipe) return;
+    pthread_mutex_lock(&pipe->lock);
+    pipe->capture_audio = enabled;
+    pipe->audio_cb = cb;
+    pipe->audio_cb_ctx = cb_ctx;
     pthread_mutex_unlock(&pipe->lock);
 }
 
@@ -982,6 +1212,7 @@ MdStatus md_capture_set_focus_window(MdCapturePipeline *pipe, uint32_t window_id
                 prev_snap.crop_to_window = pipe->crop_to_window;
                 prev_snap.chroma_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
                 prev_snap.client_cursor = pipe->client_cursor;
+                prev_snap.capture_audio = pipe->capture_audio;
 
                 candidate = prev_snap;
                 candidate.focus_window_id = (crop && window_id != 0u) ? window_id : 0u;
@@ -1102,11 +1333,13 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
 
                 bool req_444 = (pipe->chroma_444 && codec == MD_CODEC_HEVC);
                 bool req_client_cursor = pipe->client_cursor;
+                bool req_capture_audio = pipe->capture_audio;
                 codec_changed = (pipe->codec != codec || pipe->enc_chroma_444 != req_444);
                 dims_changed = (new_w != pipe->target_width || new_h != pipe->target_height);
                 stream_cfg_changed = dims_changed || (new_fps != pipe->fps) ||
                                      (pipe->enc_chroma_444 != req_444) ||
-                                     (pipe->applied_client_cursor != req_client_cursor);
+                                     (pipe->applied_client_cursor != req_client_cursor) ||
+                                     (pipe->applied_capture_audio != req_capture_audio);
                 val_w = (pipe->encoder != NULL && pipe->enc_width >= 64u && !dims_changed)
                             ? pipe->enc_width
                             : new_w;
@@ -1121,6 +1354,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 candidate.crop_to_window = pipe->crop_to_window;
                 candidate.chroma_444 = req_444;
                 candidate.client_cursor = req_client_cursor;
+                candidate.capture_audio = req_capture_audio;
                 active_stream = pipe->stream;
                 is_running = pipe->running.load(std::memory_order_acquire);
                 pthread_mutex_unlock(&pipe->lock);
@@ -1209,6 +1443,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                     pipe->desired_fps = new_fps;
                     pipe->bitrate_kbps = new_kbps;
                     pipe->applied_client_cursor = candidate.client_cursor;
+                    pipe->applied_capture_audio = candidate.capture_audio;
                     if (dims_changed) {
                         pipe->focus_epoch += 1u;
                         stale_pb = pipe->last_pixel_buffer;
@@ -1245,6 +1480,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                     pipe->desired_fps = new_fps;
                     pipe->bitrate_kbps = new_kbps;
                     pipe->applied_client_cursor = candidate.client_cursor;
+                    pipe->applied_capture_audio = candidate.capture_audio;
                     if (dims_changed) {
                         pipe->focus_epoch += 1u;
                         stale_pb = pipe->last_pixel_buffer;
@@ -1395,6 +1631,7 @@ MdStatus md_capture_set_bitrate(MdCapturePipeline *pipe, uint32_t bitrate_kbps, 
                                     snap.crop_to_window = p->crop_to_window;
                                     snap.chroma_444 = (p->chroma_444 && p->codec == MD_CODEC_HEVC);
                                     snap.client_cursor = p->client_cursor;
+                                    snap.capture_audio = p->capture_audio;
                                     active_stream = p->stream;
                                     ok_to_update = true;
                                 } else {

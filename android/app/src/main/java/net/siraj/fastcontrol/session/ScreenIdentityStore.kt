@@ -146,6 +146,7 @@ data class ScreenClientPrefs(
     val cursorHighlight: Boolean = true,
     val dictationEngine: DictationEngine = DictationEngine.PARAKEET,
     val autoSyncClipboard: Boolean = true,
+    val streamAudio: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("mouseMode", if (mouseMode == MouseMode.DIRECT) "direct" else "trackpad")
@@ -156,6 +157,7 @@ data class ScreenClientPrefs(
             DictationEngine.ANDROID -> "android"
         })
         .put("autoSyncClipboard", autoSyncClipboard)
+        .put("streamAudio", streamAudio)
 }
 
 /**
@@ -338,11 +340,13 @@ class ScreenIdentityStore internal constructor(
         val cursor = p.getBoolean(KEY_CURSOR_HIGHLIGHT, true)
         val engine = parseDictationEngine(p.getString(KEY_DICTATION_ENGINE, "parakeet").orEmpty())
         val autoClip = p.getBoolean(KEY_AUTO_SYNC_CLIPBOARD, true)
+        val audio = p.getBoolean(KEY_STREAM_AUDIO, false)
         return ScreenClientPrefs(
             mouseMode = mode,
             cursorHighlight = cursor,
             dictationEngine = engine,
             autoSyncClipboard = autoClip,
+            streamAudio = audio,
         )
     }
 
@@ -357,6 +361,7 @@ class ScreenIdentityStore internal constructor(
                 DictationEngine.ANDROID -> "android"
             })
             .putBoolean(KEY_AUTO_SYNC_CLIPBOARD, prefs.autoSyncClipboard)
+            .putBoolean(KEY_STREAM_AUDIO, prefs.streamAudio)
             .apply()
     }
 
@@ -367,6 +372,7 @@ class ScreenIdentityStore internal constructor(
         private const val KEY_CURSOR_HIGHLIGHT = "cursor_highlight"
         private const val KEY_DICTATION_ENGINE = "dictation_engine"
         private const val KEY_AUTO_SYNC_CLIPBOARD = "auto_sync_clipboard"
+        private const val KEY_STREAM_AUDIO = "stream_audio"
 
         fun encodeKeyB64(bytes: ByteArray): String =
             Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)

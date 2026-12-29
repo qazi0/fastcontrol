@@ -353,7 +353,7 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "  }\n"
 "  const init = JSON.parse(b64ToStr('%@'));\n"
 "  let serversJson = JSON.stringify(init.servers || []);\n"
-"  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false });\n"
+"  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false, autoSyncClipboard: true, streamAudio: false });\n"
 "  let notifyPrefsJson = JSON.stringify(init.notifyPrefs || { completed: true, attention: true, failed: true });\n"
 "  let discoveredJson = JSON.stringify(init.discovered || []);\n"
 "  let pendingIntentJson = init.pendingIntent ? JSON.stringify(init.pendingIntent) : '';\n"
@@ -578,7 +578,8 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         : [NSMutableDictionary dictionaryWithDictionary:@{
             @"openFullScreen" : @YES,
             @"cursorHighlight" : @NO,
-            @"autoSyncClipboard" : @YES
+            @"autoSyncClipboard" : @YES,
+            @"streamAudio" : @NO
         }];
     if (_screenPrefs[@"openFullScreen"] == nil) {
         _screenPrefs[@"openFullScreen"] = @YES;
@@ -725,6 +726,17 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
     NSMenuItem *reloadItem = [viewMenu addItemWithTitle:@"Reload" action:@selector(onMenuReload:) keyEquivalent:@"r"];
     reloadItem.target = self;
+    [viewMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *zoomInItem = [viewMenu addItemWithTitle:@"Zoom In" action:@selector(onMenuZoomIn:) keyEquivalent:@"+"];
+    zoomInItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    zoomInItem.target = self;
+    NSMenuItem *zoomOutItem = [viewMenu addItemWithTitle:@"Zoom Out" action:@selector(onMenuZoomOut:) keyEquivalent:@"-"];
+    zoomOutItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    zoomOutItem.target = self;
+    NSMenuItem *zoomResetItem = [viewMenu addItemWithTitle:@"Actual Size" action:@selector(onMenuZoomReset:) keyEquivalent:@"0"];
+    zoomResetItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+    zoomResetItem.target = self;
+    [viewMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *fsItem = [viewMenu addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     fsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
     viewItem.submenu = viewMenu;
@@ -950,6 +962,30 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     }
 }
 
+- (void)onMenuZoomIn:(id)sender {
+    (void)sender;
+    if (_webView) {
+        [_webView evaluateJavaScript:@"if (typeof window.fcAdjustZoom === 'function') window.fcAdjustZoom(0.1);"
+                   completionHandler:nil];
+    }
+}
+
+- (void)onMenuZoomOut:(id)sender {
+    (void)sender;
+    if (_webView) {
+        [_webView evaluateJavaScript:@"if (typeof window.fcAdjustZoom === 'function') window.fcAdjustZoom(-0.1);"
+                   completionHandler:nil];
+    }
+}
+
+- (void)onMenuZoomReset:(id)sender {
+    (void)sender;
+    if (_webView) {
+        [_webView evaluateJavaScript:@"if (typeof window.fcResetZoom === 'function') window.fcResetZoom();"
+                   completionHandler:nil];
+    }
+}
+
 - (void)onMenuCopyLocalPairLink:(id)sender {
     (void)sender;
     char link[4096];
@@ -1052,6 +1088,9 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             }
             if (_screenPrefs[@"autoSyncClipboard"] != nil) {
                 fc_mac_viewer_set_sync_clipboard([_screenPrefs[@"autoSyncClipboard"] boolValue]);
+            }
+            if (_screenPrefs[@"streamAudio"] != nil) {
+                fc_mac_viewer_set_stream_audio([_screenPrefs[@"streamAudio"] boolValue]);
             }
         }
     } else if ([op isEqualToString:@"setNotificationPrefs"]) {
@@ -1407,6 +1446,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     vcfg.open_fullscreen = (_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue];
     vcfg.cursor_highlight = [_screenPrefs[@"cursorHighlight"] boolValue];
     vcfg.sync_clipboard = (_screenPrefs[@"autoSyncClipboard"] == nil) ? true : [_screenPrefs[@"autoSyncClipboard"] boolValue];
+    vcfg.stream_audio = [_screenPrefs[@"streamAudio"] boolValue];
 
     (void)fc_mac_viewer_open_window(&vcfg, mac_app_viewer_ui_cb, (__bridge void *)self);
 }

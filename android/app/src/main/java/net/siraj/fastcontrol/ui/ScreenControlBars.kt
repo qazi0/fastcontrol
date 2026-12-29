@@ -286,6 +286,7 @@ internal fun ControlsPopover(
                 callbacks.onSetQuality(quality, state.targetFps, Codecs[it].first)
             }
             SwitchRow("Cursor Highlight", state.cursorHighlight, callbacks::onSetCursorHighlight)
+            SwitchRow("Stream Audio", state.streamAudio, callbacks::onSetStreamAudio)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),

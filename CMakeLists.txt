@@ -337,6 +337,7 @@ if(APPLE AND ENABLE_SCREEN_HOST)
         screen_core
         OpenSSL::Crypto
         "-framework AVFoundation"
+        "-framework AudioToolbox"
         "-framework AppKit"
         "-framework ApplicationServices"
         "-framework Carbon"

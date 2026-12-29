@@ -58,6 +58,7 @@ typedef struct MdJniGlobals {
     jmethodID mid_on_session_state;
     jmethodID mid_on_device_paired;
     jmethodID mid_on_cursor_pos;
+    jmethodID mid_on_audio_frame;
 } MdJniGlobals;
 
 static MdJniGlobals g_jni;
@@ -541,6 +542,11 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_jni.cls_listener,
         "onCursorPos",
         "(IIII)V");
+    g_jni.mid_on_audio_frame = md_jni_cache_method(
+        env,
+        g_jni.cls_listener,
+        "onAudioFrame",
+        "([BIII)V");
 
     if (g_jni.mid_string_ctor == NULL ||
         g_jni.str_utf8 == NULL ||
@@ -557,6 +563,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_jni.mid_on_session_state == NULL ||
         g_jni.mid_on_device_paired == NULL ||
         g_jni.mid_on_cursor_pos == NULL ||
+        g_jni.mid_on_audio_frame == NULL ||
         (*env)->ExceptionCheck(env)) {
         md_jni_clear_exception(env, "JNI_OnLoad");
         MD_LOGE("Failed to cache required JNI method IDs");
@@ -947,6 +954,51 @@ static void md_cb_on_device_paired(void *user_ctx, const MdPairedDevice *device)
     md_jni_release_env(detach_now);
 }
 
+static void md_cb_on_audio_frame(void *user_ctx,
+                                 const uint8_t *audio_data,
+                                 size_t audio_len,
+                                 uint32_t seq,
+                                 uint64_t pts_us,
+                                 uint32_t sample_rate,
+                                 uint8_t channels,
+                                 uint8_t format,
+                                 uint16_t frame_samples) {
+    (void)seq;
+    (void)pts_us;
+    (void)frame_samples;
+    MdJniClientCtx *ctx = (MdJniClientCtx *)user_ctx;
+    if (ctx == NULL || ctx->listener_ref == NULL || audio_data == NULL || audio_len == 0u) {
+        return;
+    }
+    JNIEnv *env = NULL;
+    bool detach_now = false;
+    if (!md_jni_acquire_env(&env, &detach_now)) {
+        return;
+    }
+    md_jni_set_in_callback(true);
+    if ((*env)->PushLocalFrame(env, 8) != 0) {
+        md_jni_clear_exception(env, "PushLocalFrame(audio)");
+        md_jni_set_in_callback(false);
+        md_jni_release_env(detach_now);
+        return;
+    }
+    jbyteArray arr = md_jni_new_byte_array(env, audio_data, audio_len);
+    if (arr != NULL) {
+        (*env)->CallVoidMethod(
+            env,
+            ctx->listener_ref,
+            g_jni.mid_on_audio_frame,
+            arr,
+            (jint)sample_rate,
+            (jint)channels,
+            (jint)format);
+        md_jni_clear_exception(env, "onAudioFrame");
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    md_jni_set_in_callback(false);
+    md_jni_release_env(detach_now);
+}
+
 static size_t md_jni_extract_paths(JNIEnv *env,
                                    jobjectArray hosts,
                                    jintArray ports,
@@ -1247,6 +1299,7 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientCreate(JNIEnv *env,
                                                                   jint focus_window_id,
                                                                   jboolean crop_to_window,
                                                                   jboolean hi_dpi,
+                                                                  jboolean stream_audio,
                                                                   jlong initial_handshake_seq,
                                                                   jobject listener) {
     (void)clazz;
@@ -1317,7 +1370,8 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientCreate(JNIEnv *env,
     cfg.initial_stream.preset = (MdQualityPreset)preset;
     cfg.initial_stream.focus_window_id = (uint32_t)focus_window_id;
     cfg.initial_stream.crop_to_window = crop_to_window ? 1u : 0u;
-    cfg.initial_stream.hi_dpi = hi_dpi ? 1u : 0u;
+    cfg.initial_stream.hi_dpi = (uint8_t)((hi_dpi ? MD_STREAM_FLAG_HIDPI : 0u) |
+                                          (stream_audio ? MD_STREAM_FLAG_AUDIO : 0u));
     cfg.initial_handshake_seq = initial_handshake_seq > 0 ? (uint64_t)initial_handshake_seq : 0u;
 
     cfg.callbacks.user_ctx = ctx;
@@ -1326,6 +1380,7 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientCreate(JNIEnv *env,
     cfg.callbacks.on_session_state = md_cb_on_session_state;
     cfg.callbacks.on_device_paired = md_cb_on_device_paired;
     cfg.callbacks.on_cursor_pos = md_cb_on_cursor_pos;
+    cfg.callbacks.on_audio_frame = md_cb_on_audio_frame;
 
     MdStatus st = md_transport_client_create(&cfg, &ctx->transport);
     md_identity_wipe(&client_id);
@@ -1742,7 +1797,8 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientSetStreamConfig(JNIEn
                                                                            jint preset,
                                                                            jint focus_window_id,
                                                                            jboolean crop_to_window,
-                                                                           jboolean hi_dpi) {
+                                                                           jboolean hi_dpi,
+                                                                           jboolean stream_audio) {
     (void)env;
     (void)clazz;
     uint32_t slot_idx = 0u;
@@ -1761,7 +1817,8 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientSetStreamConfig(JNIEn
     cfg.preset = (MdQualityPreset)preset;
     cfg.focus_window_id = (uint32_t)focus_window_id;
     cfg.crop_to_window = crop_to_window != JNI_FALSE ? 1u : 0u;
-    cfg.hi_dpi = hi_dpi ? 1u : 0u;
+    cfg.hi_dpi = (uint8_t)((hi_dpi ? MD_STREAM_FLAG_HIDPI : 0u) |
+                           (stream_audio ? MD_STREAM_FLAG_AUDIO : 0u));
 
     MdStatus st = md_transport_client_set_stream_config(ctx->transport, &cfg);
     md_jni_release_ctx(slot_idx);

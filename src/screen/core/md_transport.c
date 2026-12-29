@@ -2141,6 +2141,24 @@ static void md_handle_data_pkt(MdTransport *tr,
             }
             break;
         }
+        case MD_MSG_AUDIO_FRAME: {
+            if (!tr->is_host && msg_len > MD_AUDIO_HDR_LEN &&
+                msg_len <= MD_AUDIO_HDR_LEN + MD_MAX_AUDIO_PAYLOAD &&
+                tr->cb.on_audio_frame &&
+                atomic_load_explicit(&tr->session_gen, memory_order_acquire) == pkt_session_gen) {
+                uint32_t aseq = md_get_u32_le(msg_body + 0u);
+                uint64_t apts = md_get_u64_le(msg_body + 4u);
+                uint32_t srate = md_get_u32_le(msg_body + 12u);
+                uint8_t ch = msg_body[16u];
+                uint8_t fmt = msg_body[17u];
+                uint16_t fsamp = md_get_u16_le(msg_body + 18u);
+                tr->cb.on_audio_frame(tr->cb.user_ctx,
+                                      msg_body + MD_AUDIO_HDR_LEN,
+                                      msg_len - MD_AUDIO_HDR_LEN,
+                                      aseq, apts, srate, ch, fmt, fsamp);
+            }
+            break;
+        }
         case MD_MSG_TELEMETRY: {
             bool fresh_telem = false;
             pthread_mutex_lock(&tr->sess_mu);
@@ -2914,6 +2932,36 @@ MdStatus md_transport_host_send_cursor_pos(MdTransport *tr,
                                            uint16_t norm_x,
                                            uint16_t norm_y) {
     return md_transport_host_send_cursor_pos_ex(tr, norm_x, norm_y, 0u, 0u);
+}
+
+MdStatus md_transport_host_send_audio(MdTransport *tr,
+                                      const uint8_t *audio_data,
+                                      size_t audio_len,
+                                      uint32_t seq,
+                                      uint64_t pts_us,
+                                      uint32_t sample_rate,
+                                      uint8_t channels,
+                                      uint8_t format,
+                                      uint16_t frame_samples) {
+    if (!tr || !tr->is_host || !audio_data || audio_len == 0u ||
+        audio_len > MD_MAX_AUDIO_PAYLOAD) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (atomic_load_explicit(&tr->t_session_state, memory_order_acquire) !=
+        (uint32_t)MD_STATE_CONNECTED) {
+        return MD_ERR_IO;
+    }
+    uint8_t pt[1u + MD_AUDIO_HDR_LEN + MD_MAX_AUDIO_PAYLOAD];
+    pt[0] = (uint8_t)MD_MSG_AUDIO_FRAME;
+    md_put_u32_le(pt + 1u + 0u, seq);
+    md_put_u64_le(pt + 1u + 4u, pts_us);
+    md_put_u32_le(pt + 1u + 12u, sample_rate);
+    pt[1u + 16u] = channels;
+    pt[1u + 17u] = format;
+    md_put_u16_le(pt + 1u + 18u, frame_samples);
+    memcpy(pt + 1u + MD_AUDIO_HDR_LEN, audio_data, audio_len);
+    return md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt,
+                                 1u + MD_AUDIO_HDR_LEN + audio_len, NULL);
 }
 
 void md_transport_host_disconnect_peer(MdTransport *tr) {

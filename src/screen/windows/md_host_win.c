@@ -204,6 +204,33 @@ static void host_on_cursor_shape(void *ctx,
     free(buf);
 }
 
+static void host_on_captured_audio(void *ctx,
+                                   const uint8_t *audio_data,
+                                   size_t audio_len,
+                                   uint32_t seq,
+                                   uint64_t pts_us,
+                                   uint32_t sample_rate,
+                                   uint8_t channels,
+                                   uint8_t format,
+                                   uint16_t frame_samples) {
+    ScreenHost *sh = (ScreenHost *)ctx;
+    if (!sh || !sh->transport || !audio_data || audio_len == 0u) {
+        return;
+    }
+    if (!atomic_load_explicit(&sh->connected, memory_order_acquire)) {
+        return;
+    }
+    (void)md_transport_host_send_audio(sh->transport,
+                                       audio_data,
+                                       audio_len,
+                                       seq,
+                                       pts_us,
+                                       sample_rate,
+                                       channels,
+                                       format,
+                                       frame_samples);
+}
+
 static void host_on_encoded_frame(void *ctx,
                                   const uint8_t *annexb_data,
                                   size_t len,
@@ -741,6 +768,9 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                         md_win_capture_set_client_cursor(new_cap,
                             (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u,
                             host_on_cursor_shape, sh);
+                        md_win_capture_set_audio(new_cap,
+                            (cfg_snap.hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u,
+                            host_on_captured_audio, sh);
                         if (cfg_snap.crop_to_window != 0u && cfg_snap.focus_window_id != 0u) {
                             (void)md_capture_set_focus_window(new_cap, cfg_snap.focus_window_id, true);
                         }
@@ -797,6 +827,9 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                 md_win_capture_set_client_cursor(cap,
                     (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u,
                     host_on_cursor_shape, sh);
+                md_win_capture_set_audio(cap,
+                    (cfg_snap.hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u,
+                    host_on_captured_audio, sh);
                 MdStatus reconf_st = md_capture_reconfigure(cap,
                                                             cfg_snap.codec,
                                                             cfg_snap.target_width,

@@ -207,6 +207,7 @@ function controlsHTML(id) {
   }
   if (phone && !desktop) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
   if (desktop && canOpenScreen(id)) html += switchHTML("openFullScreen", "Open In Full Screen", prefs.openFullScreen !== false, "Opens Live Screen In A Native Full Screen Space");
+  if (canOpenScreen(id)) html += switchHTML("streamAudio", "Stream Audio", !!prefs.streamAudio, `Plays System Audio From The ${hostNoun(id)} During Live Screen`);
   if (hostCan(id, "clipboard") && !isLocalSelfServer(id)) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? desktopClientNoun() : "the Phone"} and the ${hostNoun(id)}`);
   if (phone && !isLocalSelfServer(id)) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
   const providers = data.freefall?.providers || [];
@@ -607,6 +608,11 @@ async function restartRelay(id) {
 function changeSetting(id, key, value) {
   if (key === "openFullScreen") {
     setScreenPref({ openFullScreen: !!value });
+    refreshPanel(id);
+    return;
+  }
+  if (key === "streamAudio") {
+    setScreenPref({ streamAudio: !!value });
     refreshPanel(id);
     return;
   }

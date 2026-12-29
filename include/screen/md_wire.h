@@ -20,6 +20,8 @@ extern "C" {
 #define MD_FEC_GROUP_MAX_DATA   16u
 #define MD_FEC_GROUP_MAX_PARITY 4u
 #define MD_MAX_CTRL_PAYLOAD     (2u * 1024u * 1024u)
+#define MD_AUDIO_HDR_LEN        20u
+#define MD_MAX_AUDIO_PAYLOAD    1120u
 
 /* Video shard flags */
 #define MD_VIDEO_FLAG_KEYFRAME (1u << 0)
@@ -44,7 +46,8 @@ typedef enum MdMsgType {
     MD_MSG_RELIABLE_ACK   = 0x13,
     MD_MSG_TELEMETRY      = 0x14,
     MD_MSG_MOUSE_FAST     = 0x15,
-    MD_MSG_CURSOR_POS     = 0x16
+    MD_MSG_CURSOR_POS     = 0x16,
+    MD_MSG_AUDIO_FRAME    = 0x17
 } MdMsgType;
 
 typedef enum MdCtrlKind {

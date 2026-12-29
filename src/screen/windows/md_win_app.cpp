@@ -432,7 +432,7 @@ static std::string build_win_bridge_js(const std::string &init_json) {
     js += b64;
     js += "'));\n";
     js += "  let serversJson = JSON.stringify(init.servers || []);\n";
-    js += "  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false, autoSyncClipboard: true });\n";
+    js += "  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false, autoSyncClipboard: true, streamAudio: false });\n";
     js += "  let notifyPrefsJson = JSON.stringify(init.notifyPrefs || { completed: true, attention: true, failed: true });\n";
     js += "  let discoveredJson = '[]';\n";
     js += "  let pendingIntentJson = init.pendingIntent ? JSON.stringify(init.pendingIntent) : '';\n";
@@ -577,7 +577,7 @@ struct FcWinApp {
 
     std::mutex state_mu;
     std::string servers_json = "[]";
-    std::string prefs_json = "{\"openFullScreen\":true,\"cursorHighlight\":false,\"autoSyncClipboard\":true}";
+    std::string prefs_json = "{\"openFullScreen\":true,\"cursorHighlight\":false,\"autoSyncClipboard\":true,\"streamAudio\":false}";
     std::string notify_json = "{\"completed\":true,\"attention\":true,\"failed\":true}";
     std::string pending_intent_json;
     std::string screen_state_json = "{\"covered\":false,\"phase\":\"idle\"}";
@@ -1245,6 +1245,7 @@ struct FcWinApp {
         bool open_fs = true;
         bool cursor_hl = false;
         bool sync_clip = true;
+        bool stream_aud = false;
         {
             std::lock_guard<std::mutex> lk(state_mu);
             yyjson_doc *pdoc = yyjson_read(prefs_json.data(), prefs_json.size(), 0);
@@ -1253,6 +1254,7 @@ struct FcWinApp {
                 open_fs = json_get_bool_or(proot, "openFullScreen", true);
                 cursor_hl = json_get_bool_or(proot, "cursorHighlight", false);
                 sync_clip = json_get_bool_or(proot, "autoSyncClipboard", true);
+                stream_aud = json_get_bool_or(proot, "streamAudio", false);
                 yyjson_doc_free(pdoc);
             }
         }
@@ -1278,6 +1280,7 @@ struct FcWinApp {
         vcfg.open_fullscreen = open_fs;
         vcfg.cursor_highlight = cursor_hl;
         vcfg.sync_clipboard = sync_clip;
+        vcfg.stream_audio = stream_aud;
 
         (void)fc_win_viewer_open_window(&vcfg, &FcWinApp::viewer_ui_cb, this);
     }
@@ -1359,6 +1362,9 @@ struct FcWinApp {
                 }
                 if (yyjson_obj_get(pr, "autoSyncClipboard")) {
                     fc_win_viewer_set_sync_clipboard(json_get_bool_or(pr, "autoSyncClipboard", true));
+                }
+                if (yyjson_obj_get(pr, "streamAudio")) {
+                    fc_win_viewer_set_stream_audio(json_get_bool_or(pr, "streamAudio", false));
                 }
             }
             if (check) yyjson_doc_free(check);
@@ -1450,6 +1456,7 @@ struct FcWinApp {
                     (void)settings->put_AreDefaultContextMenusEnabled(TRUE);
                     (void)settings->put_IsStatusBarEnabled(FALSE);
                     (void)settings->put_AreDevToolsEnabled(FALSE);
+                    (void)settings->put_IsZoomControlEnabled(FALSE);
                     settings->Release();
                 }
 

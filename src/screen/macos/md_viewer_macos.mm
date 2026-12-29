@@ -7,6 +7,7 @@
  */
 
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -665,6 +666,28 @@ static void viewer_on_video_frame(void *user_ctx,
     }
 }
 
+static void viewer_on_cursor_pos(void *user_ctx,
+                                 uint16_t nx,
+                                 uint16_t ny,
+                                 uint16_t dw,
+                                 uint16_t dh);
+static void viewer_on_audio_frame(void *user_ctx,
+                                  const uint8_t *audio_data,
+                                  size_t audio_len,
+                                  uint32_t seq,
+                                  uint64_t pts_us,
+                                  uint32_t sample_rate,
+                                  uint8_t channels,
+                                  uint8_t format,
+                                  uint16_t frame_samples) {
+    FcMacViewerSession *s = (FcMacViewerSession *)user_ctx;
+    if (!s || s->stopping.load(std::memory_order_acquire)) return;
+    if (s->cbs.on_audio) {
+        s->cbs.on_audio(s->cbs.user_ctx, audio_data, audio_len, seq, pts_us,
+                        sample_rate, channels, format, frame_samples);
+    }
+}
+
 static void viewer_on_ctrl_msg(void *user_ctx,
                                MdCtrlKind kind,
                                const uint8_t *payload,
@@ -1084,6 +1107,9 @@ MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
     if (sess->cfg.codec == MD_CODEC_HEVC && sess->cfg.preset == MD_QUALITY_CRISP_TEXT) {
         sflags |= MD_STREAM_FLAG_CHROMA_444;
     }
+    if (sess->cfg.stream_audio) {
+        sflags |= MD_STREAM_FLAG_AUDIO;
+    }
     tcfg.initial_stream.hi_dpi = sflags;
     tcfg.initial_handshake_seq = seq_floor + 1u;
     tcfg.callbacks.user_ctx = sess;
@@ -1091,6 +1117,7 @@ MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
     tcfg.callbacks.on_ctrl_msg = viewer_on_ctrl_msg;
     tcfg.callbacks.on_session_state = viewer_on_session_state;
     tcfg.callbacks.on_cursor_pos = viewer_on_cursor_pos;
+    tcfg.callbacks.on_audio_frame = viewer_on_audio_frame;
 
     MdTransport *tr = NULL;
     MdStatus tst = md_transport_client_create(&tcfg, &tr);
@@ -1283,6 +1310,177 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
 }
 
 /* =========================================================================
+ * Low-Latency CoreAudio AudioQueue Playback (48 kHz Stereo PCM16)
+ * ========================================================================= */
+
+class FcMacAudioPlayer {
+public:
+    FcMacAudioPlayer() { pthread_mutex_init(&mu_, NULL); }
+    ~FcMacAudioPlayer() {
+        stop();
+        pthread_mutex_destroy(&mu_);
+    }
+
+    void start(uint32_t sample_rate = 48000u) {
+        pthread_mutex_lock(&mu_);
+        if (started_ && sample_rate_ == sample_rate) {
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        pthread_mutex_unlock(&mu_);
+        stop();
+
+        if (sample_rate < 8000u || sample_rate > 96000u) sample_rate = 48000u;
+        AudioStreamBasicDescription fmt;
+        std::memset(&fmt, 0, sizeof(fmt));
+        fmt.mSampleRate = (Float64)sample_rate;
+        fmt.mFormatID = kAudioFormatLinearPCM;
+        fmt.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+        fmt.mBitsPerChannel = 16u;
+        fmt.mChannelsPerFrame = 2u;
+        fmt.mFramesPerPacket = 1u;
+        fmt.mBytesPerFrame = 4u;
+        fmt.mBytesPerPacket = 4u;
+
+        AudioQueueRef q = NULL;
+        OSStatus err = AudioQueueNewOutput(&fmt, audioQueueCallback, this, NULL, NULL, 0, &q);
+        if (err != noErr || !q) {
+            return;
+        }
+
+        const uint32_t buf_bytes = (sample_rate / 100u) * 4u; /* 10 ms stereo PCM16 */
+        const size_t ring_cap = (size_t)sample_rate * 4u / 4u; /* 250 ms ring */
+
+        pthread_mutex_lock(&mu_);
+        queue_ = q;
+        sample_rate_ = sample_rate;
+        ring_.assign(ring_cap, 0u);
+        rd_ = 0u;
+        wr_ = 0u;
+        used_ = 0u;
+        started_ = true;
+        for (int i = 0; i < kBufCount; ++i) {
+            buffers_[i] = NULL;
+            if (AudioQueueAllocateBuffer(q, buf_bytes, &buffers_[i]) == noErr && buffers_[i]) {
+                buffers_[i]->mAudioDataByteSize = buf_bytes;
+                std::memset(buffers_[i]->mAudioData, 0, buf_bytes);
+                AudioQueueEnqueueBuffer(q, buffers_[i], 0, NULL);
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        (void)AudioQueueStart(q, NULL);
+    }
+
+    void stop() {
+        AudioQueueRef q = NULL;
+        pthread_mutex_lock(&mu_);
+        q = queue_;
+        queue_ = NULL;
+        started_ = false;
+        rd_ = wr_ = used_ = 0u;
+        pthread_mutex_unlock(&mu_);
+        if (q) {
+            (void)AudioQueueStop(q, true);
+            (void)AudioQueueDispose(q, true);
+        }
+        pthread_mutex_lock(&mu_);
+        for (int i = 0; i < kBufCount; ++i) buffers_[i] = NULL;
+        ring_.clear();
+        pthread_mutex_unlock(&mu_);
+    }
+
+    void enqueue(const uint8_t *pcm, size_t len, uint32_t sample_rate) {
+        if (!pcm || len == 0u) return;
+        if (sample_rate >= 8000u && sample_rate <= 96000u) {
+            bool need_restart = false;
+            pthread_mutex_lock(&mu_);
+            need_restart = (!started_ || sample_rate_ != sample_rate);
+            pthread_mutex_unlock(&mu_);
+            if (need_restart) {
+                start(sample_rate);
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        if (!started_ || ring_.empty()) {
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        size_t cap = ring_.size();
+        /* Keep steady-state audio latency tight (~20 ms): if backlog > 75 ms, trim oldest. */
+        size_t max_backlog = ((size_t)sample_rate_ * 4u * 75u) / 1000u;
+        size_t target_backlog = ((size_t)sample_rate_ * 4u * 20u) / 1000u;
+        if (max_backlog > cap) max_backlog = cap;
+        if (used_ + len > max_backlog) {
+            size_t want_drop = (used_ + len > target_backlog) ? (used_ + len - target_backlog) : 0u;
+            if (want_drop > used_) want_drop = used_;
+            want_drop &= ~3u; /* preserve stereo frame alignment */
+            rd_ = (rd_ + want_drop) % cap;
+            used_ -= want_drop;
+        }
+        if (len > cap - used_) {
+            size_t drop = (len - (cap - used_) + 3u) & ~3u;
+            if (drop > used_) drop = used_;
+            rd_ = (rd_ + drop) % cap;
+            used_ -= drop;
+        }
+        size_t to_write = std::min(len, cap - used_);
+        size_t first = std::min(to_write, cap - wr_);
+        std::memcpy(ring_.data() + wr_, pcm, first);
+        if (to_write > first) {
+            std::memcpy(ring_.data(), pcm + first, to_write - first);
+        }
+        wr_ = (wr_ + to_write) % cap;
+        used_ += to_write;
+        pthread_mutex_unlock(&mu_);
+    }
+
+private:
+    static const int kBufCount = 4;
+
+    static void audioQueueCallback(void *user_data, AudioQueueRef q, AudioQueueBufferRef buf) {
+        FcMacAudioPlayer *self = static_cast<FcMacAudioPlayer *>(user_data);
+        if (!self || !buf) return;
+        uint32_t need = buf->mAudioDataBytesCapacity;
+        uint8_t *dst = static_cast<uint8_t *>(buf->mAudioData);
+        size_t copied = 0u;
+
+        pthread_mutex_lock(&self->mu_);
+        bool alive = (self->started_ && self->queue_ == q && !self->ring_.empty());
+        if (alive && self->used_ > 0u) {
+            size_t cap = self->ring_.size();
+            copied = std::min<size_t>(need, self->used_);
+            copied &= ~3u;
+            size_t first = std::min(copied, cap - self->rd_);
+            std::memcpy(dst, self->ring_.data() + self->rd_, first);
+            if (copied > first) {
+                std::memcpy(dst + first, self->ring_.data(), copied - first);
+            }
+            self->rd_ = (self->rd_ + copied) % cap;
+            self->used_ -= copied;
+        }
+        pthread_mutex_unlock(&self->mu_);
+
+        if (copied < need) {
+            std::memset(dst + copied, 0, need - copied);
+        }
+        buf->mAudioDataByteSize = need;
+        if (alive) {
+            (void)AudioQueueEnqueueBuffer(q, buf, 0, NULL);
+        }
+    }
+
+    pthread_mutex_t mu_;
+    AudioQueueRef queue_ = NULL;
+    AudioQueueBufferRef buffers_[kBufCount] = {NULL, NULL, NULL, NULL};
+    uint32_t sample_rate_ = 48000u;
+    bool started_ = false;
+    std::vector<uint8_t> ring_;
+    size_t rd_ = 0u;
+    size_t wr_ = 0u;
+    size_t used_ = 0u;
+};
+
+/* =========================================================================
  * Native AppKit Full-Screen Remote Desktop Canvas + Auto-Hiding Toolbar
  * ========================================================================= */
 
@@ -1313,6 +1511,8 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
     std::atomic<bool> _captureShortcuts;
     std::atomic<bool> _cursorHighlight;
     std::atomic<bool> _syncClipboard;
+    std::atomic<bool> _streamAudio;
+    FcMacAudioPlayer _audioPlayer;
 
     NSWindow *_window;
     FcRemoteCanvasView *_canvasView;
@@ -1321,6 +1521,7 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
     NSTextField *_hostLabel;
     NSTextField *_statsLabel;
     NSButton *_streamMenuBtn;
+    NSButton *_audioBtn;
     NSButton *_swapBtn;
     NSButton *_shortcutBtn;
     NSButton *_fullScreenBtn;
@@ -1355,9 +1556,12 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
                     uiCallback:(FcViewerUiEventFn)cb
                          uiCtx:(void *)ctx;
 - (void)openAndConnect;
+- (void)focusWindow;
 - (void)closeViewer;
 - (void)setCursorHighlightEnabled:(BOOL)enabled;
 - (void)setSyncClipboardEnabled:(BOOL)enabled;
+- (void)setStreamAudioEnabled:(BOOL)enabled;
+- (void)enqueueAudioBytes:(const uint8_t *)pcm len:(size_t)len sampleRate:(uint32_t)sr;
 - (void)handleMouseEvent:(NSEvent *)event kind:(MdMouseAction)action button:(MdMouseButton)btn;
 - (void)handleScrollEvent:(NSEvent *)event;
 - (void)handleKeyEvent:(NSEvent *)event isDown:(BOOL)isDown;
@@ -1628,6 +1832,15 @@ static void ui_viewer_on_cursor_shape(void *ctx,
                                       uint32_t sid,
                                       const uint8_t *bgra,
                                       size_t bgra_len);
+static void ui_viewer_on_audio(void *ctx,
+                               const uint8_t *audio_data,
+                               size_t audio_len,
+                               uint32_t seq,
+                               uint64_t pts_us,
+                               uint32_t sample_rate,
+                               uint8_t channels,
+                               uint8_t format,
+                               uint16_t frame_samples);
 
 static NSButton *make_toolbar_btn(NSString *title, id target, SEL action, BOOL danger) {
     NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
@@ -1692,6 +1905,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _captureShortcuts.store(false, std::memory_order_relaxed);
         _cursorHighlight.store(cfg->cursor_highlight, std::memory_order_relaxed);
         _syncClipboard.store(cfg->sync_clipboard, std::memory_order_relaxed);
+        _streamAudio.store(cfg->stream_audio, std::memory_order_relaxed);
         _toolbarVisible = YES;
         _cursorHidden = NO;
         _hasClientCursor = NO;
@@ -1793,6 +2007,11 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _streamMenuBtn = make_toolbar_btn(@"Stream", self, @selector(onStreamMenu:), NO);
     [_toolbarPill addSubview:_streamMenuBtn];
 
+    _audioBtn = make_toolbar_btn(@"Audio", self, @selector(onToggleAudio:), NO);
+    style_toggle_btn(_audioBtn, @"Audio", _streamAudio.load(std::memory_order_relaxed) ? YES : NO);
+    _audioBtn.toolTip = @"Stream Remote System Audio To This Mac";
+    [_toolbarPill addSubview:_audioBtn];
+
     _swapBtn = make_toolbar_btn(@"Swap Cmd/Ctrl", self, @selector(onToggleSwapCmdCtrl:), NO);
     _swapBtn.hidden = YES;
     [_toolbarPill addSubview:_swapBtn];
@@ -1838,7 +2057,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                                    statsW, _statsLabel.frame.size.height);
     x += statsW + 12.0;
 
-    NSArray<NSButton *> *btns = @[_streamMenuBtn, _swapBtn, _shortcutBtn, _fullScreenBtn, _disconnectBtn];
+    NSArray<NSButton *> *btns = @[_streamMenuBtn, _audioBtn, _swapBtn, _shortcutBtn, _fullScreenBtn, _disconnectBtn];
     for (NSButton *b in btns) {
         if (b.hidden) continue;
         b.frame = NSMakeRect(x, 6.0, b.frame.size.width, 32.0);
@@ -1883,8 +2102,12 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _appliedStreamCfg.preset = _cfg.preset;
     _appliedStreamCfg.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
                                ((_cfg.codec == MD_CODEC_HEVC && _cfg.preset == MD_QUALITY_CRISP_TEXT)
-                                    ? MD_STREAM_FLAG_CHROMA_444 : 0u);
+                                    ? MD_STREAM_FLAG_CHROMA_444 : 0u) |
+                               (_streamAudio.load(std::memory_order_relaxed) ? MD_STREAM_FLAG_AUDIO : 0u);
     _hasAppliedStreamCfg = YES;
+    if (_streamAudio.load(std::memory_order_relaxed)) {
+        _audioPlayer.start(48000u);
+    }
 
     [_window makeKeyAndOrderFront:nil];
     [_window makeFirstResponder:_canvasView];
@@ -1914,6 +2137,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     cbs.on_clipboard = ui_viewer_on_clipboard;
     cbs.on_cursor = ui_viewer_on_cursor;
     cbs.on_cursor_shape = ui_viewer_on_cursor_shape;
+    cbs.on_audio = ui_viewer_on_audio;
 
     MdStatus st = fc_mac_viewer_session_create(&_cfg, &cbs, &_session);
     if (st != MD_OK || !_session) {
@@ -2545,7 +2769,8 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     sc.preset = _cfg.preset;
     sc.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
                 ((_cfg.codec == MD_CODEC_HEVC && _cfg.preset == MD_QUALITY_CRISP_TEXT)
-                     ? MD_STREAM_FLAG_CHROMA_444 : 0u);
+                     ? MD_STREAM_FLAG_CHROMA_444 : 0u) |
+                (_streamAudio.load(std::memory_order_relaxed) ? MD_STREAM_FLAG_AUDIO : 0u);
     if (_hasAppliedStreamCfg &&
         _appliedStreamCfg.target_width == sc.target_width &&
         _appliedStreamCfg.target_height == sc.target_height &&
@@ -2641,6 +2866,12 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     [self applyStreamConfigNow];
 }
 
+- (void)onToggleAudio:(id)sender {
+    (void)sender;
+    bool next = !_streamAudio.load(std::memory_order_acquire);
+    [self setStreamAudioEnabled:next ? YES : NO];
+}
+
 - (void)onToggleSwapCmdCtrl:(id)sender {
     (void)sender;
     bool next = !_swapCmdCtrl.load(std::memory_order_acquire);
@@ -2680,6 +2911,35 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 
 - (void)setSyncClipboardEnabled:(BOOL)enabled {
     _syncClipboard.store(enabled ? true : false, std::memory_order_release);
+}
+
+- (void)setStreamAudioEnabled:(BOOL)enabled {
+    bool want = enabled ? true : false;
+    _streamAudio.store(want, std::memory_order_release);
+    _cfg.stream_audio = want;
+    if (want) {
+        _audioPlayer.start(48000u);
+    } else {
+        _audioPlayer.stop();
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_closing.load(std::memory_order_acquire) && self->_audioBtn) {
+            style_toggle_btn(self->_audioBtn, @"Audio", want ? YES : NO);
+            [self layoutToolbar];
+        }
+    });
+    [self applyStreamConfigNow];
+}
+
+- (void)enqueueAudioBytes:(const uint8_t *)pcm len:(size_t)len sampleRate:(uint32_t)sr {
+    if (_closing.load(std::memory_order_acquire) || !_streamAudio.load(std::memory_order_acquire)) return;
+    _audioPlayer.enqueue(pcm, len, sr);
+}
+
+- (void)focusWindow {
+    if (_closing.load(std::memory_order_acquire) || !_window) return;
+    [_window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
 }
 
 /* NSWindowDelegate */
@@ -2762,6 +3022,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     (void)notification;
     [self unhideCursorIfNeeded];
     [self releaseAllHeldKeys];
+    _audioPlayer.stop();
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -2788,6 +3049,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     }
 
     [self releaseAllHeldKeys];
+    _audioPlayer.stop();
 
     if (_canvasView.displayLayer) {
         [_canvasView.displayLayer.sampleBufferRenderer flush];
@@ -2944,31 +3206,58 @@ static void ui_viewer_on_cursor_shape(void *ctx,
     });
 }
 
+static void ui_viewer_on_audio(void *ctx,
+                               const uint8_t *audio_data,
+                               size_t audio_len,
+                               uint32_t seq,
+                               uint64_t pts_us,
+                               uint32_t sample_rate,
+                               uint8_t channels,
+                               uint8_t format,
+                               uint16_t frame_samples) {
+    (void)seq; (void)pts_us; (void)channels; (void)frame_samples;
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
+    if (!ctrl || !audio_data || audio_len == 0u || format != MD_AUDIO_FMT_PCM16) return;
+    [ctrl enqueueAudioBytes:audio_data len:audio_len sampleRate:sample_rate];
+}
+
 /* =========================================================================
- * Singleton Window Entrypoints Called By md_mac_app.mm
+ * Multi-Window Viewer Registry Called By md_mac_app.mm
  * ========================================================================= */
 
-static FcScreenViewerController *g_active_viewer = nil;
+static NSMutableDictionary<NSString *, FcScreenViewerController *> *fc_active_viewers(void) {
+    static NSMutableDictionary<NSString *, FcScreenViewerController *> *s_map = nil;
+    if (!s_map) {
+        s_map = [NSMutableDictionary dictionary];
+    }
+    return s_map;
+}
 
-struct FcViewerSingletonWrap {
+struct FcViewerWindowWrap {
     FcViewerUiEventFn fn;
     void *ctx;
+    NSString *key;
     __weak FcScreenViewerController *owner;
 };
 
-static void viewer_singleton_ui_cb(void *ctx, bool covered, const char *phase, const char *err) {
-    FcViewerSingletonWrap *w = (FcViewerSingletonWrap *)ctx;
+static void viewer_multi_ui_cb(void *ctx, bool covered, const char *phase, const char *err) {
+    FcViewerWindowWrap *w = (FcViewerWindowWrap *)ctx;
     if (!w) return;
     FcViewerUiEventFn fn = w->fn;
     void *uctx = w->ctx;
     if (!covered && phase && std::strcmp(phase, "closed") == 0) {
+        NSString *key = w->key;
         FcScreenViewerController *owner = w->owner;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (owner != nil && g_active_viewer == owner) {
-                g_active_viewer = nil;
+            NSMutableDictionary<NSString *, FcScreenViewerController *> *map = fc_active_viewers();
+            if (key != nil && owner != nil && map[key] == owner) {
+                [map removeObjectForKey:key];
             }
+            bool any_open = (map.count > 0u);
+            if (fn) fn(uctx, any_open, any_open ? "connected" : "closed", err);
         });
         delete w;
+        return;
     }
     if (fn) fn(uctx, covered, phase, err);
 }
@@ -2978,17 +3267,23 @@ bool fc_mac_viewer_open_window(const FcMacViewerConfig *cfg,
                                void *ui_ctx) {
     if (!cfg) return false;
     @autoreleasepool {
-        if (g_active_viewer != nil) {
-            FcScreenViewerController *old = g_active_viewer;
-            g_active_viewer = nil;
-            [old closeViewer];
+        NSMutableDictionary<NSString *, FcScreenViewerController *> *map = fc_active_viewers();
+        NSString *key = (cfg->server_id[0] != '\0')
+                            ? [NSString stringWithUTF8String:cfg->server_id]
+                            : [NSString stringWithUTF8String:cfg->base_url];
+        if (!key || key.length == 0) key = @"default";
+
+        FcScreenViewerController *existing = map[key];
+        if (existing != nil) {
+            [existing focusWindow];
+            return true;
         }
-        FcViewerSingletonWrap *w = new FcViewerSingletonWrap{on_ui_event, ui_ctx, nil};
+        FcViewerWindowWrap *w = new FcViewerWindowWrap{on_ui_event, ui_ctx, key, nil};
         FcScreenViewerController *ctrl = [[FcScreenViewerController alloc] initWithConfig:cfg
-                                                                               uiCallback:viewer_singleton_ui_cb
+                                                                               uiCallback:viewer_multi_ui_cb
                                                                                     uiCtx:w];
         w->owner = ctrl;
-        g_active_viewer = ctrl;
+        map[key] = ctrl;
         [ctrl openAndConnect];
         return true;
     }
@@ -2996,25 +3291,33 @@ bool fc_mac_viewer_open_window(const FcMacViewerConfig *cfg,
 
 void fc_mac_viewer_close_window(void) {
     @autoreleasepool {
-        if (g_active_viewer != nil) {
-            [g_active_viewer closeViewer];
-            g_active_viewer = nil;
+        NSMutableDictionary<NSString *, FcScreenViewerController *> *map = fc_active_viewers();
+        NSArray<FcScreenViewerController *> *all = [map.allValues copy];
+        [map removeAllObjects];
+        for (FcScreenViewerController *v in all) {
+            [v closeViewer];
         }
     }
 }
 
 bool fc_mac_viewer_is_window_open(void) {
-    return g_active_viewer != nil;
+    return fc_active_viewers().count > 0u;
 }
 
 void fc_mac_viewer_set_cursor_highlight(bool enabled) {
-    if (g_active_viewer != nil) {
-        [g_active_viewer setCursorHighlightEnabled:enabled ? YES : NO];
+    for (FcScreenViewerController *v in fc_active_viewers().allValues) {
+        [v setCursorHighlightEnabled:enabled ? YES : NO];
     }
 }
 
 void fc_mac_viewer_set_sync_clipboard(bool enabled) {
-    if (g_active_viewer != nil) {
-        [g_active_viewer setSyncClipboardEnabled:enabled ? YES : NO];
+    for (FcScreenViewerController *v in fc_active_viewers().allValues) {
+        [v setSyncClipboardEnabled:enabled ? YES : NO];
+    }
+}
+
+void fc_mac_viewer_set_stream_audio(bool enabled) {
+    for (FcScreenViewerController *v in fc_active_viewers().allValues) {
+        [v setStreamAudioEnabled:enabled ? YES : NO];
     }
 }

@@ -124,6 +124,8 @@ cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
     </array>
     <key>NSScreenCaptureUsageDescription</key>
     <string>FastControl Captures Your Display Or Selected Window Using ScreenCaptureKit When You Open Live Screen.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>FastControl Captures System Audio When Stream Audio Is Enabled During Live Screen.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>FastControl Uses Accessibility Permission To Deliver Remote Mouse, Keyboard, And Dictation Input.</string>
     <key>CFBundleURLTypes</key>

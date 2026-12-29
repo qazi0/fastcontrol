@@ -83,6 +83,16 @@ typedef void (*MdWinCursorShapeCallback)(void *ctx,
                                          const uint8_t *bgra,
                                          size_t bgra_len);
 
+typedef void (*MdWinAudioCallback)(void *ctx,
+                                   const uint8_t *audio_data,
+                                   size_t audio_len,
+                                   uint32_t seq,
+                                   uint64_t pts_us,
+                                   uint32_t sample_rate,
+                                   uint8_t channels,
+                                   uint8_t format,
+                                   uint16_t frame_samples);
+
 const char *md_win_capture_get_backend_name(const MdCapturePipeline *pipe);
 bool md_win_capture_has_retained_resources(const MdCapturePipeline *pipe);
 void md_win_capture_set_prefer_nvenc(MdCapturePipeline *pipe, bool prefer_nvenc);
@@ -92,6 +102,10 @@ void md_win_capture_set_client_cursor(MdCapturePipeline *pipe,
                                       bool client_cursor,
                                       MdWinCursorShapeCallback cb,
                                       void *cb_ctx);
+void md_win_capture_set_audio(MdCapturePipeline *pipe,
+                              bool enabled,
+                              MdWinAudioCallback cb,
+                              void *cb_ctx);
 bool md_win_capture_get_output_size(const MdCapturePipeline *pipe,
                                     uint16_t *out_w,
                                     uint16_t *out_h);
@@ -189,6 +203,7 @@ typedef struct FcWinViewerConfig {
     bool open_fullscreen;
     bool cursor_highlight;
     bool sync_clipboard;
+    bool stream_audio;
 } FcWinViewerConfig;
 
 typedef void (*FcWinViewerFrameFn)(void *ctx,
@@ -221,6 +236,15 @@ typedef void (*FcWinViewerCursorShapeFn)(void *ctx,
                                          uint32_t shape_id,
                                          const uint8_t *bgra,
                                          size_t bgra_len);
+typedef void (*FcWinViewerAudioFn)(void *ctx,
+                                   const uint8_t *audio_data,
+                                   size_t audio_len,
+                                   uint32_t seq,
+                                   uint64_t pts_us,
+                                   uint32_t sample_rate,
+                                   uint8_t channels,
+                                   uint8_t format,
+                                   uint16_t frame_samples);
 
 typedef struct FcWinViewerCallbacks {
     void *user_ctx;
@@ -229,6 +253,7 @@ typedef struct FcWinViewerCallbacks {
     FcWinViewerClipboardFn on_clipboard;
     FcWinViewerCursorFn on_cursor;
     FcWinViewerCursorShapeFn on_cursor_shape;
+    FcWinViewerAudioFn on_audio;
 } FcWinViewerCallbacks;
 
 MdStatus fc_win_viewer_session_create(const FcWinViewerConfig *cfg,
@@ -284,6 +309,7 @@ void fc_win_viewer_close_window(void);
 bool fc_win_viewer_is_window_open(void);
 void fc_win_viewer_set_cursor_highlight(bool enabled);
 void fc_win_viewer_set_sync_clipboard(bool enabled);
+void fc_win_viewer_set_stream_audio(bool enabled);
 
 #ifdef __cplusplus
 }

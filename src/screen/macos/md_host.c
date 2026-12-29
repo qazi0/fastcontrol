@@ -728,6 +728,33 @@ static bool host_should_use_macos_444(const MdStreamConfig *cfg) {
     return ((uint64_t)w * (uint64_t)h) <= (1920ULL * 1200ULL);
 }
 
+static void host_on_captured_audio(void *ctx,
+                                   const uint8_t *audio_data,
+                                   size_t audio_len,
+                                   uint32_t seq,
+                                   uint64_t pts_us,
+                                   uint32_t sample_rate,
+                                   uint8_t channels,
+                                   uint8_t format,
+                                   uint16_t frame_samples) {
+    ScreenHost *sh = (ScreenHost *)ctx;
+    if (!sh || !sh->transport || !audio_data || audio_len == 0u) {
+        return;
+    }
+    if (!atomic_load_explicit(&sh->connected, memory_order_acquire)) {
+        return;
+    }
+    (void)md_transport_host_send_audio(sh->transport,
+                                       audio_data,
+                                       audio_len,
+                                       seq,
+                                       pts_us,
+                                       sample_rate,
+                                       channels,
+                                       format,
+                                       frame_samples);
+}
+
 static void host_send_native_client_cursor_mode(ScreenHost *sh) {
     if (!sh || !sh->transport) {
         return;
@@ -799,8 +826,10 @@ static void *host_bg_thread_main(void *arg) {
                                           sh,
                                           &new_cap) == MD_OK) {
                         bool want_client_cursor = (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u;
+                        bool want_audio = (cfg_snap.hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u;
                         md_capture_set_chroma_444(new_cap, host_should_use_macos_444(&cfg_snap));
                         md_capture_set_client_cursor(new_cap, want_client_cursor);
+                        md_capture_set_audio(new_cap, want_audio, host_on_captured_audio, sh);
                         pthread_mutex_lock(&sh->lock);
                         sh->capture = new_cap;
                         pthread_mutex_unlock(&sh->lock);
@@ -849,8 +878,10 @@ static void *host_bg_thread_main(void *arg) {
                     eff_fps = (uint16_t)abr_fps;
                 }
                 bool want_client_cursor = (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u;
+                bool want_audio = (cfg_snap.hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u;
                 md_capture_set_chroma_444(cap, host_should_use_macos_444(&cfg_snap));
                 md_capture_set_client_cursor(cap, want_client_cursor);
+                md_capture_set_audio(cap, want_audio, host_on_captured_audio, sh);
                 MdStatus reconf_st = md_capture_reconfigure(cap,
                                                             cfg_snap.codec,
                                                             cfg_snap.target_width,

@@ -81,6 +81,9 @@ typedef struct MdEndpoint {
 #define MD_STREAM_FLAG_HIDPI         (1u << 0)
 #define MD_STREAM_FLAG_CHROMA_444    (1u << 1)
 #define MD_STREAM_FLAG_CLIENT_CURSOR (1u << 2)
+#define MD_STREAM_FLAG_AUDIO         (1u << 3)
+
+#define MD_AUDIO_FMT_PCM16           1u
 
 typedef struct MdStreamConfig {
     uint16_t target_width;

@@ -222,6 +222,7 @@ data class ScreenOverlayState(
     val errorMessage: String = "",
     val mouseMode: MouseMode = MouseMode.TRACKPAD,
     val cursorHighlight: Boolean = true,
+    val streamAudio: Boolean = false,
     val isZoomed: Boolean = false,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
@@ -254,6 +255,7 @@ interface ScreenOverlayCallbacks {
     fun onTouchMotion(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean
     fun onSetMouseMode(mode: MouseMode)
     fun onSetCursorHighlight(enabled: Boolean)
+    fun onSetStreamAudio(enabled: Boolean)
     fun onSetQuality(preset: Int, targetFps: Int, codec: String)
     fun onFocusWindow(windowId: Long, crop: Boolean)
     fun onWakeDisplay()

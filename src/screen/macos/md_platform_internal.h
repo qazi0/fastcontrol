@@ -37,6 +37,20 @@ bool md_hw_encoder_is_chroma_444(const MdHardwareEncoder *enc);
 void md_capture_set_chroma_444(MdCapturePipeline *pipe, bool chroma_444);
 void md_capture_set_client_cursor(MdCapturePipeline *pipe, bool client_cursor);
 
+typedef void (*MdCapturedAudioCallback)(void *ctx,
+                                        const uint8_t *audio_data,
+                                        size_t audio_len,
+                                        uint32_t seq,
+                                        uint64_t pts_us,
+                                        uint32_t sample_rate,
+                                        uint8_t channels,
+                                        uint8_t format,
+                                        uint16_t frame_samples);
+void md_capture_set_audio(MdCapturePipeline *pipe,
+                          bool enabled,
+                          MdCapturedAudioCallback cb,
+                          void *cb_ctx);
+
 #ifdef __OBJC__
 MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
                                            CVPixelBufferRef pixel_buf,
@@ -188,6 +202,7 @@ typedef struct FcMacViewerConfig {
     bool open_fullscreen;
     bool cursor_highlight;
     bool sync_clipboard;
+    bool stream_audio;
 } FcMacViewerConfig;
 
 typedef void (*FcViewerFrameFn)(void *ctx,
@@ -220,6 +235,15 @@ typedef void (*FcViewerCursorShapeFn)(void *ctx,
                                       uint32_t shape_id,
                                       const uint8_t *bgra,
                                       size_t bgra_len);
+typedef void (*FcViewerAudioFn)(void *ctx,
+                                const uint8_t *audio_data,
+                                size_t audio_len,
+                                uint32_t seq,
+                                uint64_t pts_us,
+                                uint32_t sample_rate,
+                                uint8_t channels,
+                                uint8_t format,
+                                uint16_t frame_samples);
 
 typedef struct FcMacViewerCallbacks {
     void *user_ctx;
@@ -228,6 +252,7 @@ typedef struct FcMacViewerCallbacks {
     FcViewerClipboardFn on_clipboard;
     FcViewerCursorFn on_cursor;
     FcViewerCursorShapeFn on_cursor_shape;
+    FcViewerAudioFn on_audio;
 } FcMacViewerCallbacks;
 
 MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
@@ -271,6 +296,7 @@ void fc_mac_viewer_close_window(void);
 bool fc_mac_viewer_is_window_open(void);
 void fc_mac_viewer_set_cursor_highlight(bool enabled);
 void fc_mac_viewer_set_sync_clipboard(bool enabled);
+void fc_mac_viewer_set_stream_audio(bool enabled);
 
 #ifdef __cplusplus
 }
