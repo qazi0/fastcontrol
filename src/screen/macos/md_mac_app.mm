@@ -1401,7 +1401,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     vcfg.target_width = 2560u;
     vcfg.target_height = 1440u;
     vcfg.target_fps = 120u;
-    vcfg.max_bitrate_kbps = 28000u;
+    vcfg.max_bitrate_kbps = 50000u;
     vcfg.codec = MD_CODEC_HEVC;
     vcfg.preset = MD_QUALITY_CRISP_TEXT;
     vcfg.open_fullscreen = (_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue];

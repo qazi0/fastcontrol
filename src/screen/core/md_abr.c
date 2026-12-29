@@ -16,9 +16,9 @@ static void md_abr_apply_bounds(MdAbrController *abr, uint16_t cfg_max_kbps) {
             floor_kbps = 800u;
         }
     } else {
-        /* LAN or Direct path: allow full crisp Retina text up to 25-28 Mbps while keeping
-         * VideoToolbox above its frame-drop floor (2.5 Mbps for 2048x1328 Crisp Text). */
-        ceil_kbps = 28000u;
+        /* LAN or Direct path: allow full crisp Retina and 4:4:4 text up to 55 Mbps (clamped
+         * by client cfg_max_kbps so mobile clients keep their exact ceiling). */
+        ceil_kbps = 55000u;
         if (abr->preset == MD_QUALITY_CRISP_TEXT) {
             floor_kbps = 2500u;
         } else if (abr->preset == MD_QUALITY_BALANCED) {
@@ -59,9 +59,13 @@ void md_abr_init(MdAbrController *abr,
     abr->configured_max_kbps = max_bitrate_kbps;
     abr->base_fps = (target_fps >= 15u && target_fps <= 144u) ? (uint32_t)target_fps : 60u;
     abr->target_fps = abr->base_fps;
-    abr->target_kbps = (path_kind == MD_PATH_TAILSCALE || path_kind == MD_PATH_UNKNOWN)
-                         ? 6000u
-                         : 10000u;
+    if (path_kind == MD_PATH_TAILSCALE || path_kind == MD_PATH_UNKNOWN) {
+        abr->target_kbps = 6000u;
+    } else if (max_bitrate_kbps >= 24000u) {
+        abr->target_kbps = 24000u;
+    } else {
+        abr->target_kbps = 14000u;
+    }
     md_abr_apply_bounds(abr, abr->configured_max_kbps);
     abr->ceiling_clamped = false;
     abr->last_notified_kbps = abr->target_kbps;
@@ -169,7 +173,7 @@ bool md_abr_on_feedback(MdAbrController *abr,
         }
         uint32_t step = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
                           ? 600u
-                          : 2000u;
+                          : ((rtt_us > 0u && rtt_us < 30000u && loss_permille < 10u) ? 4000u : 2000u);
         uint32_t grown = abr->target_kbps + step;
         if (grown > abr->max_kbps) {
             grown = abr->max_kbps;

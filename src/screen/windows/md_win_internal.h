@@ -29,6 +29,18 @@ typedef enum MdWinEncoderBackend {
 typedef struct MdWinEncoder MdWinEncoder;
 
 /* Hardware encoder (zero-copy DirectX NVENC primary + Media Foundation Hardware MFT fallback). */
+MdStatus md_win_encoder_create_ex(struct ID3D11Device *device,
+                                  struct ID3D11DeviceContext *ctx,
+                                  MdVideoCodec codec,
+                                  uint16_t width,
+                                  uint16_t height,
+                                  uint16_t fps,
+                                  uint32_t bitrate_kbps,
+                                  bool prefer_nvenc,
+                                  bool chroma_444,
+                                  MdEncodedFrameCallback cb,
+                                  void *cb_ctx,
+                                  MdWinEncoder **out_enc);
 MdStatus md_win_encoder_create(struct ID3D11Device *device,
                                struct ID3D11DeviceContext *ctx,
                                MdVideoCodec codec,
@@ -43,6 +55,7 @@ MdStatus md_win_encoder_create(struct ID3D11Device *device,
 
 /* Returns DXGI_FORMAT_NV12 (103) or DXGI_FORMAT_B8G8R8A8_UNORM (87). */
 uint32_t md_win_encoder_preferred_dxgi_format(const MdWinEncoder *enc);
+bool md_win_encoder_is_chroma_444(const MdWinEncoder *enc);
 bool md_win_encoder_supports_bgra(const MdWinEncoder *enc);
 MdWinEncoderBackend md_win_encoder_backend(const MdWinEncoder *enc);
 const char *md_win_encoder_backend_name(const MdWinEncoder *enc);
@@ -59,10 +72,26 @@ MdStatus md_win_encoder_reconfigure(MdWinEncoder *enc, uint32_t bitrate_kbps, ui
 void md_win_encoder_destroy(MdWinEncoder *enc);
 
 /* Capture pipeline introspection and test helpers (src/screen/windows/md_capture_win.cpp). */
+typedef void (*MdWinCursorShapeCallback)(void *ctx,
+                                         bool visible,
+                                         uint8_t format,
+                                         uint16_t width,
+                                         uint16_t height,
+                                         uint16_t hot_x,
+                                         uint16_t hot_y,
+                                         uint32_t shape_id,
+                                         const uint8_t *bgra,
+                                         size_t bgra_len);
+
 const char *md_win_capture_get_backend_name(const MdCapturePipeline *pipe);
 bool md_win_capture_has_retained_resources(const MdCapturePipeline *pipe);
 void md_win_capture_set_prefer_nvenc(MdCapturePipeline *pipe, bool prefer_nvenc);
 void md_win_capture_set_continuous_mode(MdCapturePipeline *pipe, bool continuous);
+void md_win_capture_set_chroma_444(MdCapturePipeline *pipe, bool chroma_444);
+void md_win_capture_set_client_cursor(MdCapturePipeline *pipe,
+                                      bool client_cursor,
+                                      MdWinCursorShapeCallback cb,
+                                      void *cb_ctx);
 bool md_win_capture_get_output_size(const MdCapturePipeline *pipe,
                                     uint16_t *out_w,
                                     uint16_t *out_h);
@@ -182,6 +211,16 @@ typedef void (*FcWinViewerCursorFn)(void *ctx,
                                     uint16_t norm_y,
                                     uint16_t disp_w,
                                     uint16_t disp_h);
+typedef void (*FcWinViewerCursorShapeFn)(void *ctx,
+                                         bool visible,
+                                         uint8_t format,
+                                         uint16_t width,
+                                         uint16_t height,
+                                         uint16_t hot_x,
+                                         uint16_t hot_y,
+                                         uint32_t shape_id,
+                                         const uint8_t *bgra,
+                                         size_t bgra_len);
 
 typedef struct FcWinViewerCallbacks {
     void *user_ctx;
@@ -189,6 +228,7 @@ typedef struct FcWinViewerCallbacks {
     FcWinViewerStateFn on_state;
     FcWinViewerClipboardFn on_clipboard;
     FcWinViewerCursorFn on_cursor;
+    FcWinViewerCursorShapeFn on_cursor_shape;
 } FcWinViewerCallbacks;
 
 MdStatus fc_win_viewer_session_create(const FcWinViewerConfig *cfg,

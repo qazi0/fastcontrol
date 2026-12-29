@@ -54,10 +54,15 @@ static void vt_decode_callback(void *decompression_output_ref_con,
     res->height = (uint32_t)CVPixelBufferGetHeight(image_buffer);
 
     if (CVPixelBufferLockBaseAddress(image_buffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-        const uint8_t *y_plane = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0);
-        size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
-        size_t y_h = CVPixelBufferGetHeightOfPlane(image_buffer, 0);
-        size_t y_w = CVPixelBufferGetWidthOfPlane(image_buffer, 0);
+        size_t plane_cnt = CVPixelBufferGetPlaneCount(image_buffer);
+        const uint8_t *y_plane = (plane_cnt > 0u)
+                                     ? (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0)
+                                     : (const uint8_t *)CVPixelBufferGetBaseAddress(image_buffer);
+        size_t y_stride = (plane_cnt > 0u)
+                              ? CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0)
+                              : CVPixelBufferGetBytesPerRow(image_buffer);
+        size_t y_h = (plane_cnt > 0u) ? CVPixelBufferGetHeightOfPlane(image_buffer, 0) : CVPixelBufferGetHeight(image_buffer);
+        size_t y_w = (plane_cnt > 0u) ? CVPixelBufferGetWidthOfPlane(image_buffer, 0) : CVPixelBufferGetWidth(image_buffer);
         uint64_t sum = 0u;
         if (y_plane && y_h > 0u && y_w > 0u) {
             for (size_t row = 0u; row < y_h; row += 16u) {
@@ -116,18 +121,16 @@ static bool rebuild_decoder_session(MdHardwareDecoder *dec) {
         NSDictionary *decoder_spec = @{
             (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder : @YES
         };
-        NSDictionary *dst_attrs = @{
-            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
-        };
 
         VTDecompressionOutputCallbackRecord cb_rec;
         cb_rec.decompressionOutputCallback = vt_decode_callback;
         cb_rec.decompressionOutputRefCon = dec;
 
+        /* Pass NULL dst_attrs so VideoToolbox outputs native 4:2:0 or 4:4:4 hardware buffers. */
         OSStatus err = VTDecompressionSessionCreate(kCFAllocatorDefault,
                                                     dec->fmt_desc,
                                                     (__bridge CFDictionaryRef)decoder_spec,
-                                                    (__bridge CFDictionaryRef)dst_attrs,
+                                                    NULL,
                                                     &cb_rec,
                                                     &dec->session);
         if (err != noErr || !dec->session) {

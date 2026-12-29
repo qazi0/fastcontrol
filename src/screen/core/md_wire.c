@@ -404,7 +404,7 @@ MdStatus md_wire_encode_hs_init_payload(const MdHandshakeInitPayload *p,
     md_put_u32_le(out + 26u, p->focus_window_id);
     out[30u] = p->hs_flags;
     out[31u] = p->crop_to_window ? 1u : 0u;
-    out[32u] = p->hi_dpi ? 1u : 0u;
+    out[32u] = p->hi_dpi;
     out[33u] = p->path_kind;
     if (pairing) {
         memcpy(out + 34u, p->pair_token, 16u);
@@ -441,7 +441,7 @@ MdStatus md_wire_decode_hs_init_payload(const uint8_t *in,
     p->focus_window_id = md_get_u32_le(in + 26u);
     p->hs_flags = in[30u];
     p->crop_to_window = in[31u] ? 1u : 0u;
-    p->hi_dpi = in[32u] ? 1u : 0u;
+    p->hi_dpi = in[32u];
     p->path_kind = in[33u];
 
     if (!md_valid_codec(p->codec) || !md_valid_preset(p->preset) ||
@@ -535,7 +535,7 @@ MdStatus md_wire_encode_stream_config(const MdStreamConfig *cfg,
     out[9u] = (uint8_t)cfg->preset;
     md_put_u32_le(out + 10u, cfg->focus_window_id);
     out[14u] = cfg->crop_to_window ? 1u : 0u;
-    out[15u] = cfg->hi_dpi ? 1u : 0u;
+    out[15u] = cfg->hi_dpi;
     *out_len = MD_STREAM_CFG_WIRE_LEN;
     return MD_OK;
 }
@@ -562,7 +562,7 @@ MdStatus md_wire_decode_stream_config(const uint8_t *in,
     cfg->preset = (MdQualityPreset)preset;
     cfg->focus_window_id = md_get_u32_le(in + 10u);
     cfg->crop_to_window = in[14u] ? 1u : 0u;
-    cfg->hi_dpi = in[15u] ? 1u : 0u;
+    cfg->hi_dpi = in[15u];
     return MD_OK;
 }
 

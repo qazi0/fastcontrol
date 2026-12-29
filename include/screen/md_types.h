@@ -77,6 +77,11 @@ typedef struct MdEndpoint {
     MdPathKind kind;
 } MdEndpoint;
 
+/* Backward-compatible bit flags carried inside MdStreamConfig.hi_dpi (bit 0 = HiDPI). */
+#define MD_STREAM_FLAG_HIDPI         (1u << 0)
+#define MD_STREAM_FLAG_CHROMA_444    (1u << 1)
+#define MD_STREAM_FLAG_CLIENT_CURSOR (1u << 2)
+
 typedef struct MdStreamConfig {
     uint16_t target_width;
     uint16_t target_height;

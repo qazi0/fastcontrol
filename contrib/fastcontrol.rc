@@ -8,8 +8,8 @@ IDI_APPICON ICON "fastcontrol.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "fastcontrol.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,5,0,0
- PRODUCTVERSION 0,5,0,0
+ FILEVERSION 0,6,0,0
+ PRODUCTVERSION 0,6,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -22,12 +22,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Siraj Qazi\0"
             VALUE "FileDescription",  "FastControl Relay And Remote Desktop Host\0"
-            VALUE "FileVersion",      "0.5.0.0\0"
+            VALUE "FileVersion",      "0.6.0.0\0"
             VALUE "InternalName",     "fastcontrol\0"
             VALUE "LegalCopyright",   "Copyright (c) 2026 Siraj Qazi\0"
             VALUE "OriginalFilename", "fastcontrol.exe\0"
             VALUE "ProductName",      "FastControl\0"
-            VALUE "ProductVersion",   "0.5.0.0\0"
+            VALUE "ProductVersion",   "0.6.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

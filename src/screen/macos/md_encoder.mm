@@ -31,6 +31,7 @@ struct MdHardwareEncoder {
     std::atomic<bool> force_idr;
     std::atomic<bool> destroyed;
     bool using_hardware;
+    bool chroma_444;
 
     pthread_mutex_t output_mutex;
     uint8_t *annexb_buf;
@@ -297,8 +298,8 @@ static void apply_rate_properties(VTCompressionSessionRef session,
     if (bitrate_kbps < 500u) {
         bitrate_kbps = 500u;
     }
-    if (bitrate_kbps > 50000u) {
-        bitrate_kbps = 50000u;
+    if (bitrate_kbps > 65000u) {
+        bitrate_kbps = 65000u;
     }
     if (fps < 10u) {
         fps = 10u;
@@ -362,6 +363,18 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
                               MdEncodedFrameCallback cb,
                               void *cb_ctx,
                               MdHardwareEncoder **out_enc) {
+    return md_hw_encoder_create_ex(codec, width, height, fps, bitrate_kbps, false, cb, cb_ctx, out_enc);
+}
+
+MdStatus md_hw_encoder_create_ex(MdVideoCodec codec,
+                                 uint16_t width,
+                                 uint16_t height,
+                                 uint16_t fps,
+                                 uint32_t bitrate_kbps,
+                                 bool chroma_444,
+                                 MdEncodedFrameCallback cb,
+                                 void *cb_ctx,
+                                 MdHardwareEncoder **out_enc) {
     if (!out_enc || !cb) {
         return MD_ERR_INVALID_ARG;
     }
@@ -382,6 +395,7 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
         enc->force_idr.store(true, std::memory_order_relaxed);
         enc->destroyed.store(false, std::memory_order_relaxed);
         enc->using_hardware = false;
+        enc->chroma_444 = (chroma_444 && codec == MD_CODEC_HEVC);
         enc->annexb_buf = NULL;
         enc->annexb_cap = 0u;
         enc->contig_buf = NULL;
@@ -393,13 +407,17 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
                                         ? kCMVideoCodecType_HEVC
                                         : kCMVideoCodecType_H264;
 
+        OSType src_pix_fmt = enc->chroma_444
+                                 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+                                 : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+
         NSMutableDictionary *encoder_spec = [NSMutableDictionary dictionary];
         encoder_spec[(id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @YES;
         encoder_spec[(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
         encoder_spec[(id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
 
         NSDictionary *src_attrs = @{
-            (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+            (id)kCVPixelBufferPixelFormatTypeKey : @(src_pix_fmt),
             (id)kCVPixelBufferWidthKey : @(enc->width),
             (id)kCVPixelBufferHeightKey : @(enc->height),
             (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
@@ -448,9 +466,15 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
         }
 
         CFStringRef profile = (codec == MD_CODEC_HEVC)
-                                  ? kVTProfileLevel_HEVC_Main_AutoLevel
+                                  ? (enc->chroma_444 ? CFSTR("HEVC_Main444_AutoLevel")
+                                                     : kVTProfileLevel_HEVC_Main_AutoLevel)
                                   : kVTProfileLevel_H264_High_AutoLevel;
-        VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, profile);
+        OSStatus prof_err = VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel, profile);
+        if (prof_err != noErr && enc->chroma_444) {
+            enc->chroma_444 = false;
+            VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel,
+                                 kVTProfileLevel_HEVC_Main_AutoLevel);
+        }
 
         VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ColorPrimaries,
                              kCVImageBufferColorPrimaries_ITU_R_709_2);
@@ -468,6 +492,13 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
 
         apply_rate_properties(enc->session, enc->bitrate_kbps, enc->fps);
         OSStatus prep_err = VTCompressionSessionPrepareToEncodeFrames(enc->session);
+        if (prep_err != noErr && enc->chroma_444) {
+            /* Fall back cleanly to standard HEVC Main 4:2:0 if 4:4:4 prepare fails on this Mac. */
+            enc->chroma_444 = false;
+            VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_ProfileLevel,
+                                 kVTProfileLevel_HEVC_Main_AutoLevel);
+            prep_err = VTCompressionSessionPrepareToEncodeFrames(enc->session);
+        }
         if (prep_err != noErr) {
             VTCompressionSessionInvalidate(enc->session);
             CFRelease(enc->session);
@@ -509,6 +540,10 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
         *out_enc = enc;
         return MD_OK;
     }
+}
+
+bool md_hw_encoder_is_chroma_444(const MdHardwareEncoder *enc) {
+    return enc != NULL && enc->chroma_444;
 }
 
 bool md_hw_encoder_is_hardware_accelerated(const MdHardwareEncoder *enc) {

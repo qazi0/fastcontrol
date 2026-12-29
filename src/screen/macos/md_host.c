@@ -771,6 +771,9 @@ static void *host_bg_thread_main(void *arg) {
                                           host_on_encoded_frame,
                                           sh,
                                           &new_cap) == MD_OK) {
+                        md_capture_set_chroma_444(new_cap,
+                            (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
+                            cfg_snap.codec == MD_CODEC_HEVC);
                         pthread_mutex_lock(&sh->lock);
                         sh->capture = new_cap;
                         pthread_mutex_unlock(&sh->lock);
@@ -815,6 +818,9 @@ static void *host_bg_thread_main(void *arg) {
                 if (abr_fps >= 15u && abr_fps < eff_fps) {
                     eff_fps = (uint16_t)abr_fps;
                 }
+                md_capture_set_chroma_444(cap,
+                    (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
+                    cfg_snap.codec == MD_CODEC_HEVC);
                 MdStatus reconf_st = md_capture_reconfigure(cap,
                                                             cfg_snap.codec,
                                                             cfg_snap.target_width,

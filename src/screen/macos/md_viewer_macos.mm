@@ -673,6 +673,25 @@ static void viewer_on_ctrl_msg(void *user_ctx,
     if (!s || s->stopping.load(std::memory_order_acquire)) return;
     if (kind == MD_CTRL_CLIPBOARD_TEXT && payload && payload_len > 0u && s->cbs.on_clipboard) {
         s->cbs.on_clipboard(s->cbs.user_ctx, (const char *)payload, payload_len);
+    } else if (kind == MD_CTRL_CURSOR_SHAPE && payload && payload_len >= 14u && s->cbs.on_cursor_shape) {
+        bool visible = (payload[0] != 0u);
+        uint8_t fmt = payload[1];
+        uint16_t w = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8u);
+        uint16_t h = (uint16_t)payload[4] | ((uint16_t)payload[5] << 8u);
+        uint16_t hx = (uint16_t)payload[6] | ((uint16_t)payload[7] << 8u);
+        uint16_t hy = (uint16_t)payload[8] | ((uint16_t)payload[9] << 8u);
+        uint32_t sid = (uint32_t)payload[10] | ((uint32_t)payload[11] << 8u) |
+                       ((uint32_t)payload[12] << 16u) | ((uint32_t)payload[13] << 24u);
+        const uint8_t *bgra = NULL;
+        size_t bgra_len = 0u;
+        if (visible && fmt == 1u && w > 0u && h > 0u && w <= 128u && h <= 128u) {
+            size_t expected = (size_t)w * (size_t)h * 4u;
+            if (payload_len >= 14u + expected) {
+                bgra = payload + 14u;
+                bgra_len = expected;
+            }
+        }
+        s->cbs.on_cursor_shape(s->cbs.user_ctx, visible, fmt, w, h, hx, hy, sid, bgra, bgra_len);
     }
 }
 
@@ -736,7 +755,7 @@ MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
     if (s->cfg.target_width == 0u) s->cfg.target_width = 2560u;
     if (s->cfg.target_height == 0u) s->cfg.target_height = 1440u;
     if (s->cfg.target_fps == 0u) s->cfg.target_fps = 120u;
-    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 24000u;
+    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 50000u;
     if (s->cfg.codec != MD_CODEC_H264 && s->cfg.codec != MD_CODEC_HEVC) {
         s->cfg.codec = MD_CODEC_HEVC;
     }
@@ -1061,7 +1080,11 @@ MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
     tcfg.initial_stream.max_bitrate_kbps = sess->cfg.max_bitrate_kbps;
     tcfg.initial_stream.codec = sess->cfg.codec;
     tcfg.initial_stream.preset = sess->cfg.preset;
-    tcfg.initial_stream.hi_dpi = 1u;
+    uint8_t sflags = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR;
+    if (sess->cfg.codec == MD_CODEC_HEVC && sess->cfg.preset == MD_QUALITY_CRISP_TEXT) {
+        sflags |= MD_STREAM_FLAG_CHROMA_444;
+    }
+    tcfg.initial_stream.hi_dpi = sflags;
     tcfg.initial_handshake_seq = seq_floor + 1u;
     tcfg.callbacks.user_ctx = sess;
     tcfg.callbacks.on_video_frame = viewer_on_video_frame;
@@ -1309,6 +1332,11 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
     NSTimer *_resizeTimer;
     BOOL _toolbarVisible;
     BOOL _cursorHidden;
+    BOOL _hasClientCursor;
+    BOOL _remoteCursorVisible;
+    BOOL _pointerInsideVideo;
+    uint32_t _remoteCursorShapeId;
+    NSCursor *_remoteCursor;
     BOOL _enteredInitialFullScreen;
     BOOL _enteringFullScreen;
     BOOL _exitingFullScreen;
@@ -1335,11 +1363,21 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
 - (void)handleKeyEvent:(NSEvent *)event isDown:(BOOL)isDown;
 - (void)handleFlagsChanged:(NSEvent *)event;
 - (void)handlePointerPositionInView:(NSPoint)pt;
+- (void)handlePointerExited;
+- (void)applyActiveCursor;
 - (void)unhideCursorIfNeeded;
 - (void)revealToolbarAutoHide:(BOOL)autoHide;
 - (void)escapeShortcutCapture;
 - (void)reenableEventTap;
 - (void)updateVideoCursorFromHostX:(uint16_t)nx y:(uint16_t)ny;
+- (void)handleRemoteCursorShapeVisible:(BOOL)visible
+                                format:(uint8_t)fmt
+                                 width:(uint16_t)w
+                                height:(uint16_t)h
+                                  hotX:(uint16_t)hx
+                                  hotY:(uint16_t)hy
+                               shapeId:(uint32_t)sid
+                                  bgra:(NSData *)bgraData;
 @end
 
 static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
@@ -1400,6 +1438,7 @@ static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     }
     NSTrackingAreaOptions opts = NSTrackingMouseMoved |
                                  NSTrackingMouseEnteredAndExited |
+                                 NSTrackingCursorUpdate |
                                  NSTrackingActiveInKeyWindow |
                                  NSTrackingInVisibleRect;
     _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
@@ -1415,16 +1454,20 @@ static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_NONE];
 }
 - (void)mouseDragged:(NSEvent *)event {
+    [self.controller applyActiveCursor];
     [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_LEFT];
 }
 - (void)rightMouseDragged:(NSEvent *)event {
+    [self.controller applyActiveCursor];
     [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_RIGHT];
 }
 - (void)otherMouseDragged:(NSEvent *)event {
+    [self.controller applyActiveCursor];
     [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_MIDDLE];
 }
 - (void)mouseDown:(NSEvent *)event {
     [self.window makeFirstResponder:self];
+    [self.controller applyActiveCursor];
     [self.controller handleMouseEvent:event kind:MD_MOUSE_DOWN button:MD_BTN_LEFT];
 }
 - (void)mouseUp:(NSEvent *)event {
@@ -1446,7 +1489,11 @@ static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 }
 - (void)mouseExited:(NSEvent *)event {
     (void)event;
-    [self.controller unhideCursorIfNeeded];
+    [self.controller handlePointerExited];
+}
+- (void)cursorUpdate:(NSEvent *)event {
+    (void)event;
+    [self.controller applyActiveCursor];
 }
 - (void)scrollWheel:(NSEvent *)event {
     [self.controller handleScrollEvent:event];
@@ -1571,6 +1618,16 @@ static void ui_viewer_on_state(void *ctx,
                                const char *error_msg);
 static void ui_viewer_on_clipboard(void *ctx, const char *utf8, size_t len);
 static void ui_viewer_on_cursor(void *ctx, uint16_t nx, uint16_t ny, uint16_t dw, uint16_t dh);
+static void ui_viewer_on_cursor_shape(void *ctx,
+                                      bool visible,
+                                      uint8_t fmt,
+                                      uint16_t w,
+                                      uint16_t h,
+                                      uint16_t hx,
+                                      uint16_t hy,
+                                      uint32_t sid,
+                                      const uint8_t *bgra,
+                                      size_t bgra_len);
 
 static NSButton *make_toolbar_btn(NSString *title, id target, SEL action, BOOL danger) {
     NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
@@ -1637,6 +1694,11 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _syncClipboard.store(cfg->sync_clipboard, std::memory_order_relaxed);
         _toolbarVisible = YES;
         _cursorHidden = NO;
+        _hasClientCursor = NO;
+        _remoteCursorVisible = YES;
+        _pointerInsideVideo = NO;
+        _remoteCursorShapeId = 0u;
+        _remoteCursor = nil;
         _enteredInitialFullScreen = NO;
         _enteringFullScreen = NO;
         _exitingFullScreen = NO;
@@ -1819,7 +1881,9 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _appliedStreamCfg.max_bitrate_kbps = _cfg.max_bitrate_kbps;
     _appliedStreamCfg.codec = _cfg.codec;
     _appliedStreamCfg.preset = _cfg.preset;
-    _appliedStreamCfg.hi_dpi = 1u;
+    _appliedStreamCfg.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
+                               ((_cfg.codec == MD_CODEC_HEVC && _cfg.preset == MD_QUALITY_CRISP_TEXT)
+                                    ? MD_STREAM_FLAG_CHROMA_444 : 0u);
     _hasAppliedStreamCfg = YES;
 
     [_window makeKeyAndOrderFront:nil];
@@ -1849,6 +1913,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     cbs.on_state = ui_viewer_on_state;
     cbs.on_clipboard = ui_viewer_on_clipboard;
     cbs.on_cursor = ui_viewer_on_cursor;
+    cbs.on_cursor_shape = ui_viewer_on_cursor_shape;
 
     MdStatus st = fc_mac_viewer_session_create(&_cfg, &cbs, &_session);
     if (st != MD_OK || !_session) {
@@ -2101,17 +2166,127 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     }
 }
 
+- (void)applyActiveCursor {
+    if (!_window || !_window.isKeyWindow || ![NSApp isActive]) return;
+    if (!_pointerInsideVideo || !_centerStatusLabel.hidden) {
+        [self unhideCursorIfNeeded];
+        [[NSCursor arrowCursor] set];
+        return;
+    }
+    if (_hasClientCursor) {
+        if (_remoteCursorVisible && _remoteCursor != nil) {
+            [self unhideCursorIfNeeded];
+            [_remoteCursor set];
+        } else if (!_remoteCursorVisible) {
+            [self hideCursorIfNeeded];
+        } else {
+            [self unhideCursorIfNeeded];
+            [[NSCursor arrowCursor] set];
+        }
+    } else {
+        [self hideCursorIfNeeded];
+    }
+}
+
+- (void)handlePointerExited {
+    _pointerInsideVideo = NO;
+    [self unhideCursorIfNeeded];
+    [[NSCursor arrowCursor] set];
+}
+
+- (void)handleRemoteCursorShapeVisible:(BOOL)visible
+                                format:(uint8_t)fmt
+                                 width:(uint16_t)w
+                                height:(uint16_t)h
+                                  hotX:(uint16_t)hx
+                                  hotY:(uint16_t)hy
+                               shapeId:(uint32_t)sid
+                                  bgra:(NSData *)bgraData {
+    if (_closing.load(std::memory_order_acquire)) return;
+    if (!visible) {
+        _hasClientCursor = YES;
+        _remoteCursorVisible = NO;
+        [self applyActiveCursor];
+        return;
+    }
+    if (fmt == 1u && w > 0u && h > 0u && w <= 128u && h <= 128u &&
+        bgraData != nil && bgraData.length >= (NSUInteger)w * (NSUInteger)h * 4u) {
+        if (sid != 0u && sid == _remoteCursorShapeId && _remoteCursor != nil) {
+            _hasClientCursor = YES;
+            _remoteCursorVisible = YES;
+            [self applyActiveCursor];
+            return;
+        }
+        size_t px_count = (size_t)w * (size_t)h;
+        const uint8_t *src = (const uint8_t *)bgraData.bytes;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (cs) {
+            CGContextRef ctx = CGBitmapContextCreate(
+                NULL, w, h, 8, (size_t)w * 4u, cs,
+                (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst));
+            CGColorSpaceRelease(cs);
+            if (ctx) {
+                uint8_t *dst = (uint8_t *)CGBitmapContextGetData(ctx);
+                if (dst) {
+                    for (size_t i = 0u; i < px_count; ++i) {
+                        uint8_t b = src[i * 4u + 0u];
+                        uint8_t g = src[i * 4u + 1u];
+                        uint8_t r = src[i * 4u + 2u];
+                        uint8_t a = src[i * 4u + 3u];
+                        dst[i * 4u + 0u] = (uint8_t)(((uint32_t)b * a + 127u) / 255u);
+                        dst[i * 4u + 1u] = (uint8_t)(((uint32_t)g * a + 127u) / 255u);
+                        dst[i * 4u + 2u] = (uint8_t)(((uint32_t)r * a + 127u) / 255u);
+                        dst[i * 4u + 3u] = a;
+                    }
+                    CGImageRef cgImg = CGBitmapContextCreateImage(ctx);
+                    if (cgImg) {
+                        double scale = 1.0;
+                        uint16_t vw = _videoW.load(std::memory_order_relaxed);
+                        uint16_t vh = _videoH.load(std::memory_order_relaxed);
+                        if (_canvasView && vw > 0u && vh > 0u) {
+                            NSRect b = _canvasView.bounds;
+                            double rx = 0, ry = 0, rw = 0, rh = 0;
+                            fc_macos_viewer_compute_video_rect(b.size.width, b.size.height, vw, vh, &rx, &ry, &rw, &rh);
+                            if (rw > 1.0) {
+                                scale = std::max(0.5, std::min(1.5, rw / (double)vw));
+                            }
+                        }
+                        CGFloat ptW = (CGFloat)std::max(12.0, std::min(64.0, (double)w * scale));
+                        CGFloat ptH = (CGFloat)std::max(12.0, std::min(64.0, (double)h * scale));
+                        CGFloat hsX = (CGFloat)std::min<double>(ptW - 1.0, ((double)hx * ptW) / (double)w);
+                        CGFloat hsY = (CGFloat)std::min<double>(ptH - 1.0, ((double)hy * ptH) / (double)h);
+                        NSImage *img = [[NSImage alloc] initWithCGImage:cgImg size:NSMakeSize(ptW, ptH)];
+                        CGImageRelease(cgImg);
+                        if (img) {
+                            _remoteCursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hsX, hsY)];
+                            _remoteCursorShapeId = sid;
+                            _hasClientCursor = YES;
+                            _remoteCursorVisible = YES;
+                        }
+                    }
+                }
+                CGContextRelease(ctx);
+            }
+        }
+        [self applyActiveCursor];
+    }
+}
+
 - (void)handlePointerPositionInView:(NSPoint)pt {
     if (!_window || !_canvasView) return;
     NSRect bounds = _canvasView.bounds;
     BOOL nearTop = (pt.y >= bounds.size.height - 8.0);
     BOOL overToolbar = _toolbarVisible && NSPointInRect(pt, NSInsetRect(_toolbarPill.frame, -8.0, -8.0));
     if (nearTop) {
+        _pointerInsideVideo = NO;
         [self revealToolbarAutoHide:YES];
+        [[NSCursor arrowCursor] set];
         return;
     }
     if (overToolbar) {
+        _pointerInsideVideo = NO;
         [self unhideCursorIfNeeded];
+        [[NSCursor arrowCursor] set];
         return;
     }
     double rx = 0, ry = 0, rw = 0, rh = 0;
@@ -2121,11 +2296,8 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                                        &rx, &ry, &rw, &rh);
     int32_t nx = 0, ny = 0;
     bool inside = fc_macos_viewer_map_point(pt.x, pt.y, rx, ry, rw, rh, &nx, &ny);
-    if (inside && _centerStatusLabel.hidden) {
-        [self hideCursorIfNeeded];
-    } else {
-        [self unhideCursorIfNeeded];
-    }
+    _pointerInsideVideo = inside ? YES : NO;
+    [self applyActiveCursor];
 }
 
 - (void)handleMouseEvent:(NSEvent *)event kind:(MdMouseAction)action button:(MdMouseButton)btn {
@@ -2340,21 +2512,26 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     sc.target_width = (uint16_t)(std::min<double>(maxW, std::max<double>(960.0, std::round(content.size.width * scale)))) & (uint16_t)~1u;
     sc.target_height = (uint16_t)(std::min<double>(maxH, std::max<double>(540.0, std::round(content.size.height * scale)))) & (uint16_t)~1u;
     sc.target_fps = _cfg.target_fps;
-    sc.max_bitrate_kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 8000u :
-                          (_cfg.preset == MD_QUALITY_BALANCED) ? 16000u : 28000u;
+    sc.max_bitrate_kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 10000u :
+                          (_cfg.preset == MD_QUALITY_BALANCED) ? 28000u : 50000u;
     sc.codec = _cfg.codec;
     sc.preset = _cfg.preset;
-    sc.hi_dpi = 1u;
+    sc.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
+                ((_cfg.codec == MD_CODEC_HEVC && _cfg.preset == MD_QUALITY_CRISP_TEXT)
+                     ? MD_STREAM_FLAG_CHROMA_444 : 0u);
     if (_hasAppliedStreamCfg &&
         _appliedStreamCfg.target_width == sc.target_width &&
         _appliedStreamCfg.target_height == sc.target_height &&
         _appliedStreamCfg.target_fps == sc.target_fps &&
         _appliedStreamCfg.max_bitrate_kbps == sc.max_bitrate_kbps &&
         _appliedStreamCfg.codec == sc.codec &&
-        _appliedStreamCfg.preset == sc.preset) {
+        _appliedStreamCfg.preset == sc.preset &&
+        _appliedStreamCfg.hi_dpi == sc.hi_dpi) {
         return;
     }
-    bool codecChanged = (!_hasAppliedStreamCfg || _appliedStreamCfg.codec != sc.codec);
+    bool codecChanged = (!_hasAppliedStreamCfg ||
+                         _appliedStreamCfg.codec != sc.codec ||
+                         ((_appliedStreamCfg.hi_dpi ^ sc.hi_dpi) & MD_STREAM_FLAG_CHROMA_444) != 0u);
     _appliedStreamCfg = sc;
     _hasAppliedStreamCfg = YES;
     if (codecChanged) {
@@ -2568,7 +2745,11 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 - (void)teardownResources {
     if (_closing.exchange(true, std::memory_order_acq_rel)) return;
 
+    _hasClientCursor = NO;
+    _remoteCursor = nil;
+    _pointerInsideVideo = NO;
     [self unhideCursorIfNeeded];
+    [[NSCursor arrowCursor] set];
     [self removeEventTap];
     [_statsTimer invalidate]; _statsTimer = nil;
     [_hideBarTimer invalidate]; _hideBarTimer = nil;
@@ -2708,6 +2889,31 @@ static void ui_viewer_on_cursor(void *ctx, uint16_t nx, uint16_t ny, uint16_t dw
     if (!ctrl) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         [ctrl updateVideoCursorFromHostX:nx y:ny];
+    });
+}
+
+static void ui_viewer_on_cursor_shape(void *ctx,
+                                      bool visible,
+                                      uint8_t fmt,
+                                      uint16_t w,
+                                      uint16_t h,
+                                      uint16_t hx,
+                                      uint16_t hy,
+                                      uint32_t sid,
+                                      const uint8_t *bgra,
+                                      size_t bgra_len) {
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
+    if (!ctrl) return;
+    NSData *copy = (bgra && bgra_len > 0u) ? [NSData dataWithBytes:bgra length:bgra_len] : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [ctrl handleRemoteCursorShapeVisible:visible ? YES : NO
+                                      format:fmt
+                                       width:w
+                                      height:h
+                                        hotX:hx
+                                        hotY:hy
+                                     shapeId:sid
+                                        bgra:copy];
     });
 }
 

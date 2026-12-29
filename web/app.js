@@ -2498,14 +2498,14 @@ function diffLines(text) {
 function imageSrc(path, server = S.sid) {
   if (/^https?:\/\//i.test(path)) return path;
   const c = conns.get(server);
-  if (!c || !/^\//.test(path)) return "";
+  if (!c || !/^(\/|[a-z]:[\\/])/i.test(path)) return "";
   return c.base + "/image?path=" + encodeURIComponent(path);
 }
 function imageHTML(path, alt = "Image", server = S.sid) {
   path = audioPath(path);
   const src = imageSrc(path, server);
   if (!src) return esc(alt);
-  if (path.startsWith("/")) return `<button type="button" class="image-preview" disabled aria-label="Open Image"><img data-relay-image="${esc(path)}" data-server="${esc(server)}" alt="${esc(alt)}" decoding="async"></button>`;
+  if (/^(\/|[a-z]:[\\/])/i.test(path)) return `<button type="button" class="image-preview" disabled aria-label="Open Image"><img data-relay-image="${esc(path)}" data-server="${esc(server)}" alt="${esc(alt)}" decoding="async"></button>`;
   return `<button type="button" class="image-preview" data-image="${esc(src)}" aria-label="Open Image"><img src="${esc(src)}" alt="${esc(alt)}" loading="lazy" decoding="async" referrerpolicy="no-referrer"></button>`;
 }
 function imagesHTML(paths) { return paths?.length ? `<div class="chat-images">${paths.map((p) => imageHTML(p)).join("")}</div>` : ""; }
@@ -2607,7 +2607,82 @@ function clearImageCache() {
   for (const entry of imageCache.values()) { entry.controller.abort(); if (entry.url) URL.revokeObjectURL(entry.url); }
   imageCache.clear();
 }
+function eagerLoadCarouselSlides(carousel, index) {
+  const slides = carousel.querySelectorAll(":scope > .md-carousel-track > .md-carousel-slide");
+  for (let i = Math.max(0, index - 1); i <= Math.min(slides.length - 1, index + 1); i++) {
+    for (const img of slides[i].querySelectorAll("img[data-relay-image]")) {
+      if (!img.getAttribute("src") && !img.imageLoading) {
+        imageObserver.unobserve(img);
+        observedImages.delete(img);
+        loadRelayImage(img);
+      }
+    }
+  }
+}
+function updateCarouselState(carousel, index) {
+  const count = Number(carousel.dataset.carouselCount || 0);
+  if (count <= 0) return;
+  const clamped = Math.max(0, Math.min(count - 1, index));
+  carousel.dataset.carouselIndex = String(clamped);
+  const counter = carousel.querySelector(".md-carousel-count");
+  if (counter) counter.textContent = `${clamped + 1} / ${count}`;
+  const prevBtn = carousel.querySelector('[data-carousel-dir="-1"]');
+  const nextBtn = carousel.querySelector('[data-carousel-dir="1"]');
+  if (prevBtn) prevBtn.disabled = clamped <= 0;
+  if (nextBtn) nextBtn.disabled = clamped >= count - 1;
+  eagerLoadCarouselSlides(carousel, clamped);
+}
+function initCarousels(root) {
+  for (const carousel of root.querySelectorAll(".md-carousel:not([data-carousel-init])")) {
+    carousel.dataset.carouselInit = "1";
+    const track = carousel.querySelector(".md-carousel-track");
+    if (!track) continue;
+    let rafId = 0;
+    track.addEventListener("scroll", () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const w = track.clientWidth;
+        if (w <= 0) return;
+        const idx = Math.round(track.scrollLeft / w);
+        if (idx !== Number(carousel.dataset.carouselIndex || 0)) {
+          updateCarouselState(carousel, idx);
+        }
+      });
+    }, { passive: true });
+    track.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const count = Number(carousel.dataset.carouselCount || 0);
+      if (count <= 1) return;
+      event.preventDefault();
+      const cur = Number(carousel.dataset.carouselIndex || 0);
+      const next = Math.max(0, Math.min(count - 1, cur + (event.key === "ArrowRight" ? 1 : -1)));
+      const slide = track.children[next];
+      if (slide) {
+        track.scrollTo({ left: slide.offsetLeft, behavior: reducedMotion.matches ? "auto" : "smooth" });
+        updateCarouselState(carousel, next);
+      }
+    });
+  }
+}
+document.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-carousel-dir]");
+  if (!btn) return;
+  const carousel = btn.closest(".md-carousel");
+  const track = carousel?.querySelector(".md-carousel-track");
+  const count = Number(carousel?.dataset.carouselCount || 0);
+  if (!track || count <= 1) return;
+  const cur = Number(carousel.dataset.carouselIndex || 0);
+  const dir = Number(btn.dataset.carouselDir || 0);
+  const next = Math.max(0, Math.min(count - 1, cur + dir));
+  const slide = track.children[next];
+  if (slide) {
+    track.scrollTo({ left: slide.offsetLeft, behavior: reducedMotion.matches ? "auto" : "smooth" });
+    updateCarouselState(carousel, next);
+  }
+});
 function queueImages(root) {
+  if (typeof initCarousels === "function") initCarousels(root);
   for (const img of observedImages) if (!img.isConnected) { imageObserver.unobserve(img); observedImages.delete(img); delete img.dataset.queued; }
   for (const img of root.querySelectorAll("img[data-relay-image]:not([data-queued])")) {
     if(!img.isConnected)continue;
@@ -2648,11 +2723,27 @@ async function loadRelayImage(img) {
   try {
     const url = await entry.promise;
     if (generation !== imageGeneration || !img.isConnected) return;
-    img.src = url;
-    await img.decode();
+    await new Promise((resolve, reject) => {
+      const onLoad = () => { cleanup(); resolve(); };
+      const onErr = () => { cleanup(); reject(new Error("Image Decode Failed")); };
+      const cleanup = () => { img.removeEventListener("load", onLoad); img.removeEventListener("error", onErr); };
+      img.addEventListener("load", onLoad, { once: true });
+      img.addEventListener("error", onErr, { once: true });
+      img.src = url;
+      if (img.complete && img.naturalWidth > 0) { cleanup(); resolve(); }
+    });
+    if (typeof img.decode === "function") {
+      await img.decode().catch(() => {});
+    }
     if (generation !== imageGeneration || !img.isConnected) return;
     const button = img.closest(".image-preview");button.classList.remove('image-error');button.querySelector('.image-state')?.remove();
     img.hidden=false;button.dataset.image = url; button.disabled = false;button.setAttribute('aria-label','Open Image');
+    const carousel = img.closest(".md-carousel");
+    if (carousel) {
+      const slideIdx = Number(img.closest(".md-carousel-slide")?.dataset.slideIndex || 0);
+      const curIdx = Number(carousel.dataset.carouselIndex || 0);
+      if (slideIdx === curIdx) eagerLoadCarouselSlides(carousel, curIdx);
+    }
   } catch {
     if (generation !== imageGeneration || !img.isConnected) return;
     imageFailed(img);
@@ -2670,12 +2761,51 @@ feed.addEventListener("error", (e) => {
   if (e.target.tagName === "IMG") { const button = e.target.closest(".image-preview"); if (button) { button.textContent = "Image Unavailable"; button.removeAttribute("data-image"); button.disabled = true; } }
 }, true);
 
-// Markdown: fenced code, inline code, bold, italics, links, headings, lists, quotes, tables.
+// Markdown: CommonMark variable-length fences, carousels, alerts, inline code, bold, italics, links, headings, lists, quotes, tables.
 function md(src, context = {}) {
   const server=context.server || S.sid;
   const resolve=path=>context.directory && window.resolveDocumentPath ? resolveDocumentPath(context.directory,path) : path;
+  const rawLines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
   const blocks = [];
-  src = src.replace(/```[^\n]*\n([\s\S]*?)(```|$)/g, (_, code) => { blocks.push(code.replace(/\n$/, "")); return `\u0000${blocks.length - 1}\u0000`; });
+  const lines = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const fence = rawLines[i].match(/^ {0,3}(`{3,}|~{3,})([^\n]*)$/);
+    if (fence) {
+      const fChar = fence[1][0], fLen = fence[1].length, info = fence[2].trim();
+      if (!(fChar === "`" && info.includes("`"))) {
+        const inner = [];
+        const closeRe = new RegExp(`^ {0,3}${fChar}{${fLen},}\\s*$`);
+        i++;
+        while (i < rawLines.length && !closeRe.test(rawLines[i])) {
+          inner.push(rawLines[i]);
+          i++;
+        }
+        const lang = (info.split(/\s+/)[0] || "").toLowerCase();
+        blocks.push({ type: lang === "carousel" ? "carousel" : "code", lang, content: inner.join("\n") });
+        lines.push(`\u0000${blocks.length - 1}\u0000`);
+        continue;
+      }
+    }
+    lines.push(rawLines[i]);
+  }
+  const renderCarousel = (content) => {
+    const slides = content.split(/<!--\s*slide\s*-->/i).map((s) => s.trim()).filter(Boolean);
+    if (!slides.length) return "";
+    const slideHTML = slides.map((slideText, idx) => {
+      const singleImg = slideText.match(/^!\[([^\]]*)\]\(([^)\n]+)\)$/);
+      if (singleImg) {
+        const alt = singleImg[1].trim();
+        const imgPath = resolve(singleImg[2].trim());
+        const media = isAudioPath(imgPath) ? audioHTML(imgPath, alt, server) : imageHTML(imgPath, alt || `Slide ${idx + 1}`, server);
+        return `<div class="md-carousel-slide" data-slide-index="${idx}"><figure class="md-carousel-figure">${media}${alt ? `<figcaption class="md-carousel-cap">${esc(alt)}</figcaption>` : ""}</figure></div>`;
+      }
+      return `<div class="md-carousel-slide md-carousel-rich" data-slide-index="${idx}">${md(slideText, context)}</div>`;
+    }).join("");
+    const bar = slides.length > 1
+      ? `<div class="md-carousel-bar"><span class="md-carousel-count">1 / ${slides.length}</span><div class="md-carousel-nav"><button type="button" class="md-carousel-btn" data-carousel-dir="-1" aria-label="Previous Slide" disabled>${svg('<path d="M15 5l-7 7 7 7"/>')}</button><button type="button" class="md-carousel-btn" data-carousel-dir="1" aria-label="Next Slide">${svg('<path d="M9 5l7 7-7 7"/>')}</button></div></div>`
+      : "";
+    return `<div class="md-carousel" role="region" aria-roledescription="carousel" aria-label="Media Carousel" data-carousel-count="${slides.length}" data-carousel-index="0">${bar}<div class="md-carousel-track" tabindex="0">${slideHTML}</div></div>`;
+  };
   const inline = (s) => {
     const images = [];
     s = MessageContent.renderFileCitations(s, ({path, label}) => {
@@ -2699,14 +2829,19 @@ function md(src, context = {}) {
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<code title="$2">$1</code>')
     .replace(/\u0001(\d+)\u0001/g, (_, n) => images[+n] || "");
   };
-  const lines = src.split("\n");
   let out = "", list = null, para = [];
   const endPara = () => { if (para.length) { out += `<p>${para.map(line=>`<span class="prose-line">${line}</span>`).join("")}</p>`; para = []; } };
   const endList = () => { if (list) { out += `</${list}>`; list = null; } };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const code = line.match(/^\u0000(\d+)\u0000$/);
-    if (code) { endPara(); endList(); out += `<pre><button class="copy">Copy</button><code>${esc(blocks[+code[1]])}</code></pre>`; continue; }
+    const blockMatch = line.match(/^\u0000(\d+)\u0000$/);
+    if (blockMatch) {
+      endPara(); endList();
+      const blk = blocks[+blockMatch[1]];
+      if (blk.type === "carousel") out += renderCarousel(blk.content);
+      else out += `<pre><button class="copy">Copy</button><code>${esc(blk.content)}</code></pre>`;
+      continue;
+    }
     if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
       endPara(); endList();
       const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
@@ -2729,7 +2864,24 @@ function md(src, context = {}) {
     const hd = line.match(/^(#{1,4})\s+(.*)$/);
     if (hd) { endPara(); out += `<h${hd[1].length}>${inline(hd[2])}</h${hd[1].length}>`; continue; }
     const bq = line.match(/^>\s?(.*)$/);
-    if (bq) { endPara(); out += `<blockquote>${inline(bq[1])}</blockquote>`; continue; }
+    if (bq) {
+      endPara();
+      const bqLines = [bq[1]];
+      while (i + 1 < lines.length && /^>\s?/.test(lines[i + 1])) {
+        i++;
+        bqLines.push(lines[i].replace(/^>\s?/, ""));
+      }
+      const alertMatch = bqLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
+      if (alertMatch) {
+        const kind = alertMatch[1].toLowerCase();
+        const title = kind.charAt(0).toUpperCase() + kind.slice(1);
+        const bodyLines = bqLines.slice(1).filter((l) => l.trim() !== "");
+        out += `<blockquote class="md-alert md-alert-${kind}"><div class="md-alert-title">${title}</div><div class="md-alert-body">${bodyLines.map((l) => `<span class="prose-line">${inline(l)}</span>`).join("")}</div></blockquote>`;
+      } else {
+        out += `<blockquote>${bqLines.map((l) => `<span class="prose-line">${inline(l)}</span>`).join("")}</blockquote>`;
+      }
+      continue;
+    }
     if (line.trim() === "") { endPara(); continue; }
     para.push(inline(line));
   }
@@ -3903,6 +4055,7 @@ const NESTED_SHEETS = {
   macs: new Set(["update"]),
   agents: new Set(["agent"]),
   menu: new Set(["rename", "diff"]),
+  document: new Set(["image"]),
 };
 function currentViewEntry() {
   if (S.view === "swarm") return { view: "swarm", sid: S.sid, id: S.id, provider: S.provider, tab: S.swarmTab || "overview" };
@@ -4345,7 +4498,14 @@ const SHEETS = {
     sh.onclick = (e) => {
       const button = e.target.closest("[data-x]"); if (!button) return;
       const action = button.dataset.x;
-      if (action === "close") closeSheet();
+      if (action === "close") {
+        if (sheetStack.length > 0) {
+          const parent = sheetStack.pop();
+          openSheet(parent.name, parent.opts || {}, true);
+        } else {
+          closeSheet();
+        }
+      }
       else if (action === "plus") zoom(scale * 1.5);
       else if (action === "minus") zoom(scale / 1.5);
       else if (action === "fit") { x = y = 0; zoom(1); }

@@ -165,6 +165,45 @@ static void host_sync_effective_telemetry_meta(ScreenHost *sh,
     if (out_cropped) *out_cropped = is_cropped && (cropped_wid != 0u);
 }
 
+static void host_on_cursor_shape(void *ctx,
+                                 bool visible,
+                                 uint8_t format,
+                                 uint16_t width,
+                                 uint16_t height,
+                                 uint16_t hot_x,
+                                 uint16_t hot_y,
+                                 uint32_t shape_id,
+                                 const uint8_t *bgra,
+                                 size_t bgra_len) {
+    ScreenHost *sh = (ScreenHost *)ctx;
+    if (!sh || !sh->transport || !atomic_load_explicit(&sh->connected, memory_order_acquire)) {
+        return;
+    }
+    if (bgra_len > 128u * 128u * 4u) return;
+    size_t total = 14u + ((visible && format == 1u && bgra) ? bgra_len : 0u);
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return;
+    buf[0] = visible ? 1u : 0u;
+    buf[1] = format;
+    buf[2] = (uint8_t)(width & 0xFFu);
+    buf[3] = (uint8_t)((width >> 8u) & 0xFFu);
+    buf[4] = (uint8_t)(height & 0xFFu);
+    buf[5] = (uint8_t)((height >> 8u) & 0xFFu);
+    buf[6] = (uint8_t)(hot_x & 0xFFu);
+    buf[7] = (uint8_t)((hot_x >> 8u) & 0xFFu);
+    buf[8] = (uint8_t)(hot_y & 0xFFu);
+    buf[9] = (uint8_t)((hot_y >> 8u) & 0xFFu);
+    buf[10] = (uint8_t)(shape_id & 0xFFu);
+    buf[11] = (uint8_t)((shape_id >> 8u) & 0xFFu);
+    buf[12] = (uint8_t)((shape_id >> 16u) & 0xFFu);
+    buf[13] = (uint8_t)((shape_id >> 24u) & 0xFFu);
+    if (total > 14u) {
+        memcpy(buf + 14u, bgra, bgra_len);
+    }
+    (void)md_transport_host_send_ctrl(sh->transport, MD_CTRL_CURSOR_SHAPE, buf, total);
+    free(buf);
+}
+
 static void host_on_encoded_frame(void *ctx,
                                   const uint8_t *annexb_data,
                                   size_t len,
@@ -696,6 +735,12 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                                           host_on_encoded_frame,
                                           sh,
                                           &new_cap) == MD_OK) {
+                        md_win_capture_set_chroma_444(new_cap,
+                            (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
+                            cfg_snap.codec == MD_CODEC_HEVC);
+                        md_win_capture_set_client_cursor(new_cap,
+                            (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u,
+                            host_on_cursor_shape, sh);
                         if (cfg_snap.crop_to_window != 0u && cfg_snap.focus_window_id != 0u) {
                             (void)md_capture_set_focus_window(new_cap, cfg_snap.focus_window_id, true);
                         }
@@ -746,6 +791,12 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                 if (abr_fps >= 15u && abr_fps < eff_fps) {
                     eff_fps = (uint16_t)abr_fps;
                 }
+                md_win_capture_set_chroma_444(cap,
+                    (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
+                    cfg_snap.codec == MD_CODEC_HEVC);
+                md_win_capture_set_client_cursor(cap,
+                    (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u,
+                    host_on_cursor_shape, sh);
                 MdStatus reconf_st = md_capture_reconfigure(cap,
                                                             cfg_snap.codec,
                                                             cfg_snap.target_width,

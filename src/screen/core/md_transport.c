@@ -676,8 +676,14 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
         }
     }
     /* Light ABR-scaled micro-pacing on large frames (> 24 shards) capped at 1200 us/frame so
-     * Wi-Fi bursts stay smooth without blocking tx_mu or the VideoToolbox callback thread. */
-    if (st == MD_OK && hdr->data_shards > 24u) {
+     * Wi-Fi bursts stay smooth without blocking tx_mu or the VideoToolbox callback thread.
+     * On clean sub-2.5 ms gigabit LAN with <0.5% loss, bypass artificial sleep to shave ~1 ms. */
+    uint32_t cur_rtt = atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
+    uint32_t cur_loss = atomic_load_explicit(&tr->t_packet_loss_permille, memory_order_relaxed);
+    uint32_t cur_path = atomic_load_explicit(&tr->t_active_path, memory_order_relaxed);
+    bool fast_clean_lan = (cur_path == (uint32_t)MD_PATH_LAN &&
+                           cur_rtt > 0u && cur_rtt < 2500u && cur_loss < 5u);
+    if (st == MD_OK && hdr->data_shards > 24u && !fast_clean_lan) {
         tr->shard_pace_counter += 1u;
         uint32_t cur_kbps = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
         uint32_t burst_shards = (cur_kbps == 0u || cur_kbps >= 10000u) ? 8u : 6u;
@@ -834,7 +840,7 @@ static MdStatus md_client_prepare_hs_msg1_locked(MdTransport *tr,
     init_p.focus_window_id = tr->stream_cfg.focus_window_id;
     init_p.hs_flags = (uint8_t)(MD_HS_FLAG_WANT_IDR | (is_pairing ? MD_HS_FLAG_PAIRING : 0u));
     init_p.crop_to_window = tr->stream_cfg.crop_to_window ? 1u : 0u;
-    init_p.hi_dpi = tr->stream_cfg.hi_dpi ? 1u : 0u;
+    init_p.hi_dpi = tr->stream_cfg.hi_dpi;
     init_p.path_kind = (resolved_count == 1u) ? (uint8_t)single_kind : (uint8_t)MD_PATH_UNKNOWN;
 
     if (is_pairing) {

@@ -1170,6 +1170,25 @@ static void win_viewer_on_ctrl_msg(void *user_ctx,
     if (!s || s->stopping.load(std::memory_order_acquire)) return;
     if (kind == MD_CTRL_CLIPBOARD_TEXT && payload && payload_len > 0u && s->cbs.on_clipboard) {
         s->cbs.on_clipboard(s->cbs.user_ctx, (const char *)payload, payload_len);
+    } else if (kind == MD_CTRL_CURSOR_SHAPE && payload && payload_len >= 14u && s->cbs.on_cursor_shape) {
+        bool visible = (payload[0] != 0u);
+        uint8_t fmt = payload[1];
+        uint16_t w = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8u);
+        uint16_t h = (uint16_t)payload[4] | ((uint16_t)payload[5] << 8u);
+        uint16_t hx = (uint16_t)payload[6] | ((uint16_t)payload[7] << 8u);
+        uint16_t hy = (uint16_t)payload[8] | ((uint16_t)payload[9] << 8u);
+        uint32_t sid = (uint32_t)payload[10] | ((uint32_t)payload[11] << 8u) |
+                       ((uint32_t)payload[12] << 16u) | ((uint32_t)payload[13] << 24u);
+        const uint8_t *bgra = nullptr;
+        size_t bgra_len = 0u;
+        if (visible && fmt == 1u && w > 0u && h > 0u && w <= 128u && h <= 128u) {
+            size_t expected = (size_t)w * (size_t)h * 4u;
+            if (payload_len >= 14u + expected) {
+                bgra = payload + 14u;
+                bgra_len = expected;
+            }
+        }
+        s->cbs.on_cursor_shape(s->cbs.user_ctx, visible, fmt, w, h, hx, hy, sid, bgra, bgra_len);
     }
 }
 
@@ -1231,7 +1250,7 @@ MdStatus fc_win_viewer_session_create(const FcWinViewerConfig *cfg,
     if (s->cfg.target_width == 0u) s->cfg.target_width = 1920u;
     if (s->cfg.target_height == 0u) s->cfg.target_height = 1080u;
     if (s->cfg.target_fps == 0u) s->cfg.target_fps = 120u;
-    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 24000u;
+    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 50000u;
     if (s->cfg.codec != MD_CODEC_H264 && s->cfg.codec != MD_CODEC_HEVC) {
         s->cfg.codec = fc_win_decoder_supports_codec(MD_CODEC_HEVC) ? MD_CODEC_HEVC : MD_CODEC_H264;
     }
@@ -1428,7 +1447,7 @@ MdStatus fc_win_viewer_session_connect(FcWinViewerSession *sess) {
     tcfg.initial_stream.max_bitrate_kbps = sess->cfg.max_bitrate_kbps;
     tcfg.initial_stream.codec = sess->cfg.codec;
     tcfg.initial_stream.preset = sess->cfg.preset;
-    tcfg.initial_stream.hi_dpi = 1u;
+    tcfg.initial_stream.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR;
     tcfg.initial_handshake_seq = seq_floor + 1u;
     tcfg.callbacks.user_ctx = sess;
     tcfg.callbacks.on_video_frame = win_viewer_on_video_frame;
@@ -1586,8 +1605,20 @@ namespace {
 
 static const UINT kWmViewerState = WM_APP + 201;
 static const UINT kWmViewerClipboard = WM_APP + 202;
+static const UINT kWmViewerCursorShape = WM_APP + 203;
 static const UINT kTimerStats = 1;
 static const UINT kTimerHideBar = 2;
+
+struct WinCursorShapePayload {
+    bool visible;
+    uint8_t fmt;
+    uint16_t width;
+    uint16_t height;
+    uint16_t hot_x;
+    uint16_t hot_y;
+    uint32_t shape_id;
+    std::vector<uint8_t> bgra;
+};
 
 static const int kCmdToggleSwap = 1001;
 static const int kCmdToggleFullScreen = 1002;
@@ -1641,6 +1672,11 @@ struct FcWinViewerWindow {
     DWORD saved_style = 0u;
     bool toolbar_visible = true;
     bool cursor_hidden = false;
+    bool has_client_cursor = false;
+    bool remote_cursor_visible = true;
+    bool pointer_in_video = false;
+    uint32_t remote_cursor_shape_id = 0u;
+    HCURSOR remote_cursor = nullptr;
     bool tracking_mouse = false;
     std::set<uint16_t> held_keys;
     std::string host_display_name;
@@ -1657,6 +1693,73 @@ struct FcWinViewerWindow {
             ShowCursor(TRUE);
             cursor_hidden = false;
         }
+    }
+
+    void updateRemoteCursor(const WinCursorShapePayload &p) {
+        if (!p.visible) {
+            has_client_cursor = true;
+            remote_cursor_visible = false;
+            setCursorHidden(false);
+            if (pointer_in_video && !toolbar_visible) SetCursor(nullptr);
+            return;
+        }
+        if (p.fmt != 1u || p.width == 0u || p.height == 0u || p.width > 128u || p.height > 128u ||
+            p.bgra.size() < (size_t)p.width * (size_t)p.height * 4u) {
+            return;
+        }
+        if (p.shape_id != 0u && p.shape_id == remote_cursor_shape_id && remote_cursor != nullptr) {
+            has_client_cursor = true;
+            remote_cursor_visible = true;
+            setCursorHidden(false);
+            if (pointer_in_video && !toolbar_visible) SetCursor(remote_cursor);
+            return;
+        }
+        BITMAPV5HEADER bi{};
+        bi.bV5Size = sizeof(bi);
+        bi.bV5Width = (LONG)p.width;
+        bi.bV5Height = -(LONG)p.height; /* top-down DIB */
+        bi.bV5Planes = 1u;
+        bi.bV5BitCount = 32u;
+        bi.bV5Compression = BI_BITFIELDS;
+        bi.bV5RedMask = 0x00FF0000u;
+        bi.bV5GreenMask = 0x0000FF00u;
+        bi.bV5BlueMask = 0x000000FFu;
+        bi.bV5AlphaMask = 0xFF000000u;
+
+        void *bits = nullptr;
+        HDC hdc = GetDC(nullptr);
+        HBITMAP hbm_color = CreateDIBSection(hdc, reinterpret_cast<const BITMAPINFO *>(&bi),
+                                             DIB_RGB_COLORS, &bits, nullptr, 0u);
+        if (hdc) ReleaseDC(nullptr, hdc);
+        if (!hbm_color || !bits) {
+            if (hbm_color) DeleteObject(hbm_color);
+            return;
+        }
+        std::memcpy(bits, p.bgra.data(), (size_t)p.width * (size_t)p.height * 4u);
+
+        HBITMAP hbm_mask = CreateBitmap((int)p.width, (int)p.height, 1u, 1u, nullptr);
+        if (!hbm_mask) {
+            DeleteObject(hbm_color);
+            return;
+        }
+        ICONINFO ii{};
+        ii.fIcon = FALSE;
+        ii.xHotspot = p.hot_x;
+        ii.yHotspot = p.hot_y;
+        ii.hbmMask = hbm_mask;
+        ii.hbmColor = hbm_color;
+        HCURSOR cur = (HCURSOR)CreateIconIndirect(&ii);
+        DeleteObject(hbm_mask);
+        DeleteObject(hbm_color);
+        if (!cur) return;
+
+        if (remote_cursor) DestroyIcon((HICON)remote_cursor);
+        remote_cursor = cur;
+        remote_cursor_shape_id = p.shape_id;
+        has_client_cursor = true;
+        remote_cursor_visible = true;
+        setCursorHidden(false);
+        if (pointer_in_video && !toolbar_visible) SetCursor(remote_cursor);
     }
 
     void releaseHeldKeys() {
@@ -2022,6 +2125,8 @@ struct FcWinViewerWindow {
             if (device) { device->Release(); device = nullptr; }
         }
         if (mmcss_handle) { AvRevertMmThreadCharacteristics(mmcss_handle); mmcss_handle = nullptr; }
+        if (remote_cursor) { DestroyIcon((HICON)remote_cursor); remote_cursor = nullptr; }
+        has_client_cursor = false;
         if (ui_font) { DeleteObject(ui_font); ui_font = nullptr; }
         if (mono_font) { DeleteObject(mono_font); mono_font = nullptr; }
         if (pill_brush) { DeleteObject(pill_brush); pill_brush = nullptr; }
@@ -2062,6 +2167,34 @@ static void win_ui_on_clipboard(void *ctx, const char *utf8, size_t len) {
     std::string *copy = new std::string(utf8, len);
     if (!win->hwnd || !PostMessageW(win->hwnd, kWmViewerClipboard, 0u, reinterpret_cast<LPARAM>(copy))) {
         delete copy;
+    }
+}
+
+static void win_ui_on_cursor_shape(void *ctx,
+                                   bool visible,
+                                   uint8_t fmt,
+                                   uint16_t w,
+                                   uint16_t h,
+                                   uint16_t hx,
+                                   uint16_t hy,
+                                   uint32_t sid,
+                                   const uint8_t *bgra,
+                                   size_t bgra_len) {
+    FcWinViewerWindow *win = (FcWinViewerWindow *)ctx;
+    if (!win || win->closing.load(std::memory_order_acquire) || !win->hwnd) return;
+    WinCursorShapePayload *p = new WinCursorShapePayload();
+    p->visible = visible;
+    p->fmt = fmt;
+    p->width = w;
+    p->height = h;
+    p->hot_x = hx;
+    p->hot_y = hy;
+    p->shape_id = sid;
+    if (bgra && bgra_len > 0u) {
+        p->bgra.assign(bgra, bgra + bgra_len);
+    }
+    if (!PostMessageW(win->hwnd, kWmViewerCursorShape, 0u, reinterpret_cast<LPARAM>(p))) {
+        delete p;
     }
 }
 
@@ -2159,6 +2292,26 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             return 0;
         }
+        case kWmViewerCursorShape: {
+            WinCursorShapePayload *p = reinterpret_cast<WinCursorShapePayload *>(lParam);
+            if (p) {
+                win->updateRemoteCursor(*p);
+                delete p;
+            }
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT && win->has_client_cursor &&
+                win->pointer_in_video && !win->toolbar_visible && win->first_frame.load()) {
+                if (win->remote_cursor_visible && win->remote_cursor) {
+                    SetCursor(win->remote_cursor);
+                } else {
+                    SetCursor(nullptr);
+                }
+                return TRUE;
+            }
+            break;
+        }
         case WM_CLIPBOARDUPDATE: {
             if (win->sync_clipboard.load(std::memory_order_acquire) && win->session && GetForegroundWindow() == hwnd) {
                 DWORD seq = GetClipboardSequenceNumber();
@@ -2193,7 +2346,17 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                                              win->video_w.load(), win->video_h.load(), &rx, &ry, &rw, &rh);
             int32_t nx = 0, ny = 0;
             bool inside = fc_win_viewer_map_point((double)x, (double)y, rx, ry, rw, rh, &nx, &ny);
-            win->setCursorHidden(inside && !win->toolbar_visible && win->first_frame.load());
+            win->pointer_in_video = inside;
+            if (win->has_client_cursor) {
+                win->setCursorHidden(false);
+                if (inside && !win->toolbar_visible && win->first_frame.load()) {
+                    SetCursor(win->remote_cursor_visible ? win->remote_cursor : nullptr);
+                } else {
+                    SetCursor(LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW)));
+                }
+            } else {
+                win->setCursorHidden(inside && !win->toolbar_visible && win->first_frame.load());
+            }
 
             if (win->session) {
                 MdMouseEvent ev{};
@@ -2209,6 +2372,7 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         }
         case WM_MOUSELEAVE: {
             win->tracking_mouse = false;
+            win->pointer_in_video = false;
             win->setCursorHidden(false);
             return 0;
         }
@@ -2401,6 +2565,7 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
     cbs.on_frame = win_ui_on_frame;
     cbs.on_state = win_ui_on_state;
     cbs.on_clipboard = win_ui_on_clipboard;
+    cbs.on_cursor_shape = win_ui_on_cursor_shape;
 
     MdStatus st = fc_win_viewer_session_create(&win->cfg, &cbs, &win->session);
     if (st != MD_OK || !win->session) {

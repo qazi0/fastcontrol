@@ -1272,7 +1272,7 @@ struct FcWinApp {
         vcfg.target_width = (uint16_t)std::max(1280, std::min(2560, scr_w > 0 ? scr_w : 1920));
         vcfg.target_height = (uint16_t)std::max(720, std::min(1440, scr_h > 0 ? scr_h : 1080));
         vcfg.target_fps = 120u;
-        vcfg.max_bitrate_kbps = 28000u;
+        vcfg.max_bitrate_kbps = 50000u;
         vcfg.codec = fc_win_decoder_supports_codec(MD_CODEC_HEVC) ? MD_CODEC_HEVC : MD_CODEC_H264;
         vcfg.preset = MD_QUALITY_CRISP_TEXT;
         vcfg.open_fullscreen = open_fs;

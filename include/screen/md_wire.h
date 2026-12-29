@@ -69,7 +69,8 @@ typedef enum MdCtrlKind {
     MD_CTRL_FREEFALL_STOP     = 0x32,
     MD_CTRL_FREEFALL_CONFIG   = 0x33,
     MD_CTRL_VOICE_AUDIO       = 0x34,
-    MD_CTRL_FREEFALL_EVENT    = 0x35
+    MD_CTRL_FREEFALL_EVENT    = 0x35,
+    MD_CTRL_CURSOR_SHAPE      = 0x36
 } MdCtrlKind;
 
 /* 24-byte outer UDP header (always authenticated as AAD on encrypted packets). */

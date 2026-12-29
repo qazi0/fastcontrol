@@ -70,6 +70,9 @@ static const GUID kH264ProfileHighGuid = {
 static const GUID kHevcProfileMainGuid = {
     0xb514c39au, 0xb55bu, 0x40fau, {0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec}
 };
+static const GUID kHevcProfileFrextGuid = {
+    0x51ec32b5u, 0x1b4cu, 0x453cu, {0x9c, 0xbd, 0xb6, 0x16, 0xbd, 0x62, 0x13, 0x41}
+};
 static const GUID kPresetP1Guid = {
     0xfc0a8d3eu, 0x45f8u, 0x4cf8u, {0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf}
 };
@@ -935,7 +938,7 @@ static uint16_t align_even_dim(uint16_t v, uint16_t min_v, uint16_t max_v) {
 
 static uint32_t clamp_bitrate_kbps(uint32_t kbps) {
     if (kbps < 500u) return 500u;
-    if (kbps > 50000u) return 50000u;
+    if (kbps > 65000u) return 65000u;
     return kbps;
 }
 
@@ -983,6 +986,7 @@ struct MdWinEncoder {
     uint16_t height = 0u;
     uint16_t fps = 60u;
     uint32_t bitrate_kbps = 14000u;
+    bool chroma_444 = false;
     uint32_t preferred_dxgi_fmt = (uint32_t)DXGI_FORMAT_NV12;
     MdEncodedFrameCallback cb = nullptr;
     void *cb_ctx = nullptr;
@@ -1186,10 +1190,11 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
         return false;
     }
 
+    bool want_444 = (enc->chroma_444 && enc->codec == MD_CODEC_HEVC);
     enc->nv_cfg = preset_cfg.presetCfg;
     enc->nv_cfg.version = nvenc::kConfigVer;
     enc->nv_cfg.profileGUID = (enc->codec == MD_CODEC_HEVC)
-                                  ? nvenc::kHevcProfileMainGuid
+                                  ? (want_444 ? nvenc::kHevcProfileFrextGuid : nvenc::kHevcProfileMainGuid)
                                   : nvenc::kH264ProfileHighGuid;
     enc->nv_cfg.gopLength = nvenc::kInfiniteGopLength;
     enc->nv_cfg.frameIntervalP = 1; /* IPPP, zero B-frames */
@@ -1222,7 +1227,7 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
         hc.tier = nvenc::NV_ENC_TIER_HEVC_MAIN;
         hc.idrPeriod = nvenc::kInfiniteGopLength;
         hc.maxNumRefFramesInDPB = 1u;
-        hc.chromaFormatIDC = 1u;
+        hc.chromaFormatIDC = want_444 ? 3u : 1u;
         hc.pixelBitDepthMinus8 = 0u;
         hc.disableSPSPPS = 0u;
         hc.repeatSPSPPS = 1u;
@@ -1281,12 +1286,27 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
 
     nvenc::NVENCSTATUS st = enc->nv_fn.nvEncInitializeEncoder(enc->nv_enc, &enc->nv_init);
     if (st != nvenc::NV_ENC_SUCCESS) {
-        /* Retry with optional AQ/QP clamps cleared before ever falling back to MFT. */
+        /* Retry with optional AQ/QP clamps cleared before ever falling back. */
         enc->nv_cfg.rcParams.enableAQ = 0u;
         enc->nv_cfg.rcParams.aqStrength = 0u;
         enc->nv_cfg.rcParams.enableMinQP = 0u;
         enc->nv_cfg.rcParams.enableMaxQP = 0u;
         st = enc->nv_fn.nvEncInitializeEncoder(enc->nv_enc, &enc->nv_init);
+    }
+    if (st != nvenc::NV_ENC_SUCCESS && want_444) {
+        /* Fall back cleanly to standard HEVC 4:2:0 if GPU does not support FRExt 4:4:4. */
+        want_444 = false;
+        enc->chroma_444 = false;
+        enc->nv_cfg.profileGUID = nvenc::kHevcProfileMainGuid;
+        enc->nv_cfg.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1u;
+        enc->nv_cfg.rcParams.enableMinQP = 1u;
+        enc->nv_cfg.rcParams.enableMaxQP = 1u;
+        st = enc->nv_fn.nvEncInitializeEncoder(enc->nv_enc, &enc->nv_init);
+        if (st != nvenc::NV_ENC_SUCCESS) {
+            enc->nv_cfg.rcParams.enableMinQP = 0u;
+            enc->nv_cfg.rcParams.enableMaxQP = 0u;
+            st = enc->nv_fn.nvEncInitializeEncoder(enc->nv_enc, &enc->nv_init);
+        }
     }
     if (st != nvenc::NV_ENC_SUCCESS) {
         nvenc_cleanup(enc);
@@ -1302,7 +1322,8 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
     }
     enc->nv_bs = bs_p.bitstreamBuffer;
     enc->backend = MD_WIN_ENC_NVENC;
-    enc->preferred_dxgi_fmt = (uint32_t)DXGI_FORMAT_NV12;
+    enc->chroma_444 = want_444;
+    enc->preferred_dxgi_fmt = want_444 ? (uint32_t)DXGI_FORMAT_B8G8R8A8_UNORM : (uint32_t)DXGI_FORMAT_NV12;
     return true;
 }
 
@@ -1982,17 +2003,18 @@ static MdStatus mft_encode_texture(MdWinEncoder *enc,
 
 extern "C" {
 
-MdStatus md_win_encoder_create(ID3D11Device *device,
-                               ID3D11DeviceContext *ctx,
-                               MdVideoCodec codec,
-                               uint16_t width,
-                               uint16_t height,
-                               uint16_t fps,
-                               uint32_t bitrate_kbps,
-                               bool prefer_nvenc,
-                               MdEncodedFrameCallback cb,
-                               void *cb_ctx,
-                               MdWinEncoder **out_enc) {
+MdStatus md_win_encoder_create_ex(ID3D11Device *device,
+                                  ID3D11DeviceContext *ctx,
+                                  MdVideoCodec codec,
+                                  uint16_t width,
+                                  uint16_t height,
+                                  uint16_t fps,
+                                  uint32_t bitrate_kbps,
+                                  bool prefer_nvenc,
+                                  bool chroma_444,
+                                  MdEncodedFrameCallback cb,
+                                  void *cb_ctx,
+                                  MdWinEncoder **out_enc) {
     if (!device || !ctx || !cb || !out_enc) {
         return MD_ERR_INVALID_ARG;
     }
@@ -2009,6 +2031,7 @@ MdStatus md_win_encoder_create(ID3D11Device *device,
     enc->height = align_even_dim(height, 64u, 2160u);
     enc->fps = clamp_fps(fps);
     enc->bitrate_kbps = clamp_bitrate_kbps(bitrate_kbps);
+    enc->chroma_444 = (chroma_444 && codec == MD_CODEC_HEVC);
     enc->cb = cb;
     enc->cb_ctx = cb_ctx;
     enc->device = device;
@@ -2023,6 +2046,7 @@ MdStatus md_win_encoder_create(ID3D11Device *device,
         init_ok = nvenc_try_init(enc);
     }
     if (!init_ok) {
+        enc->chroma_444 = false;
         init_ok = mft_try_init(enc);
     }
     if (!init_ok) {
@@ -2036,8 +2060,27 @@ MdStatus md_win_encoder_create(ID3D11Device *device,
     return MD_OK;
 }
 
+MdStatus md_win_encoder_create(ID3D11Device *device,
+                               ID3D11DeviceContext *ctx,
+                               MdVideoCodec codec,
+                               uint16_t width,
+                               uint16_t height,
+                               uint16_t fps,
+                               uint32_t bitrate_kbps,
+                               bool prefer_nvenc,
+                               MdEncodedFrameCallback cb,
+                               void *cb_ctx,
+                               MdWinEncoder **out_enc) {
+    return md_win_encoder_create_ex(device, ctx, codec, width, height, fps, bitrate_kbps,
+                                    prefer_nvenc, false, cb, cb_ctx, out_enc);
+}
+
 uint32_t md_win_encoder_preferred_dxgi_format(const MdWinEncoder *enc) {
     return enc ? enc->preferred_dxgi_fmt : (uint32_t)DXGI_FORMAT_NV12;
+}
+
+bool md_win_encoder_is_chroma_444(const MdWinEncoder *enc) {
+    return enc != nullptr && enc->chroma_444;
 }
 
 bool md_win_encoder_supports_bgra(const MdWinEncoder *enc) {

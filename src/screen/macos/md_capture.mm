@@ -7,6 +7,7 @@
 
 #include "md_platform_internal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <pthread.h>
 
@@ -141,6 +142,7 @@ struct CaptureConfigSnapshot {
     uint16_t fps;
     uint32_t focus_window_id;
     bool crop_to_window;
+    bool chroma_444;
 };
 
 struct MdCapturePipeline {
@@ -152,6 +154,8 @@ struct MdCapturePipeline {
     uint32_t bitrate_kbps;
     uint32_t focus_window_id;
     bool crop_to_window;
+    bool chroma_444;
+    bool enc_chroma_444;
 
     MdEncodedFrameCallback cb;
     void *cb_ctx;
@@ -313,14 +317,24 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
             return MD_ERR_IO;
         }
         filter = [[SCContentFilter alloc] initWithDisplay:main_disp excludingWindows:@[]];
+        double phys_w = (double)main_disp.width;
+        double phys_h = (double)main_disp.height;
+        CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(main_disp.displayID);
+        if (dmode) {
+            size_t pw = CGDisplayModeGetPixelWidth(dmode);
+            size_t ph = CGDisplayModeGetPixelHeight(dmode);
+            if (pw >= 640u && ph >= 400u) {
+                phys_w = (double)pw;
+                phys_h = (double)ph;
+            }
+            CGDisplayModeRelease(dmode);
+        }
         if (snap.target_width == 0u || snap.target_height == 0u) {
-            out_w = even_clamp((double)main_disp.width, 640u, 3840u);
-            out_h = even_clamp((double)main_disp.height, 480u, 2160u);
+            out_w = even_clamp(phys_w, 640u, 3840u);
+            out_h = even_clamp(phys_h, 480u, 2160u);
         } else {
-            double disp_aspect = (main_disp.height > 0)
-                                     ? ((double)main_disp.width / (double)main_disp.height)
-                                     : (16.0 / 9.0);
-            double desired_w = (double)snap.target_width;
+            double disp_aspect = (phys_h > 0.0) ? (phys_w / phys_h) : (16.0 / 9.0);
+            double desired_w = std::min(phys_w, (double)snap.target_width);
             double desired_h = desired_w / disp_aspect;
             if (desired_h > (double)snap.target_height) {
                 desired_h = (double)snap.target_height;
@@ -334,10 +348,15 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
     cfg.width = (size_t)out_w;
     cfg.height = (size_t)out_h;
-    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    cfg.pixelFormat = snap.chroma_444
+                          ? kCVPixelFormatType_32BGRA
+                          : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     cfg.colorSpaceName = kCGColorSpaceSRGB;
     cfg.showsCursor = YES;
     cfg.scalesToFit = YES;
+    if (@available(macOS 14.0, *)) {
+        cfg.captureResolution = SCCaptureResolutionBest;
+    }
     uint16_t safe_fps = (snap.fps >= 10u && snap.fps <= 120u) ? snap.fps : 120u;
     cfg.queueDepth = (safe_fps > 60u) ? 5 : 3;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)safe_fps);
@@ -451,6 +470,7 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
         MdHardwareEncoder *old_enc = NULL;
         bool need_replace = false;
         MdVideoCodec req_codec = MD_CODEC_HEVC;
+        bool req_444 = false;
         uint16_t req_fps = 60u;
         uint32_t req_kbps = 14000u;
 
@@ -466,12 +486,14 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
         }
         pipe->last_pixel_buffer = (CVPixelBufferRef)CFRetain(img_buf);
 
+        bool want_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
         if (!pipe->encoder || pipe->enc_width != pb_w || pipe->enc_height != pb_h ||
-            pipe->enc_codec != pipe->codec) {
+            pipe->enc_codec != pipe->codec || pipe->enc_chroma_444 != want_444) {
             old_enc = pipe->encoder;
             pipe->encoder = NULL;
             need_replace = true;
             req_codec = pipe->codec;
+            req_444 = want_444;
             req_fps = pipe->fps;
             req_kbps = pipe->bitrate_kbps;
         }
@@ -483,20 +505,22 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
 
         if (need_replace) {
             MdHardwareEncoder *next_enc = NULL;
-            if (md_hw_encoder_create(req_codec,
-                                     pb_w,
-                                     pb_h,
-                                     req_fps,
-                                     req_kbps,
-                                     pipe->cb,
-                                     pipe->cb_ctx,
-                                     &next_enc) == MD_OK) {
+            if (md_hw_encoder_create_ex(req_codec,
+                                        pb_w,
+                                        pb_h,
+                                        req_fps,
+                                        req_kbps,
+                                        req_444,
+                                        pipe->cb,
+                                        pipe->cb_ctx,
+                                        &next_enc) == MD_OK) {
                 MdHardwareEncoder *discard_enc = NULL;
                 pthread_mutex_lock(&pipe->lock);
                 if (pipe->running.load(std::memory_order_acquire) && !pipe->reconfiguring) {
                     discard_enc = pipe->encoder;
                     pipe->encoder = next_enc;
                     pipe->enc_codec = req_codec;
+                    pipe->enc_chroma_444 = req_444;
                     pipe->enc_width = pb_w;
                     pipe->enc_height = pb_h;
                     pipe->force_next_idr = true;
@@ -661,6 +685,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
         snap.fps = pipe->fps;
         snap.focus_window_id = pipe->focus_window_id;
         snap.crop_to_window = pipe->crop_to_window;
+        snap.chroma_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
         pthread_mutex_unlock(&pipe->lock);
 
         if (has_stale) {
@@ -809,6 +834,8 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->bitrate_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : 14000u;
         pipe->focus_window_id = 0u;
         pipe->crop_to_window = false;
+        pipe->chroma_444 = false;
+        pipe->enc_chroma_444 = false;
         pipe->cb = cb;
         pipe->cb_ctx = cb_ctx;
         pipe->next_frame_id.store(1u, std::memory_order_relaxed);
@@ -836,6 +863,13 @@ MdStatus md_capture_create(MdVideoCodec codec,
         *out_pipe = pipe;
         return MD_OK;
     }
+}
+
+void md_capture_set_chroma_444(MdCapturePipeline *pipe, bool chroma_444) {
+    if (!pipe) return;
+    pthread_mutex_lock(&pipe->lock);
+    pipe->chroma_444 = chroma_444;
+    pthread_mutex_unlock(&pipe->lock);
 }
 
 bool md_capture_is_running(const MdCapturePipeline *pipe) {
@@ -930,6 +964,7 @@ MdStatus md_capture_set_focus_window(MdCapturePipeline *pipe, uint32_t window_id
                 prev_snap.fps = pipe->fps;
                 prev_snap.focus_window_id = pipe->focus_window_id;
                 prev_snap.crop_to_window = pipe->crop_to_window;
+                prev_snap.chroma_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
 
                 candidate = prev_snap;
                 candidate.focus_window_id = (crop && window_id != 0u) ? window_id : 0u;
@@ -1048,9 +1083,10 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 new_fps = (fps >= 10u && fps <= 120u) ? fps : pipe->fps;
                 new_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : pipe->bitrate_kbps;
 
-                codec_changed = (pipe->codec != codec);
+                bool req_444 = (pipe->chroma_444 && codec == MD_CODEC_HEVC);
+                codec_changed = (pipe->codec != codec || pipe->enc_chroma_444 != req_444);
                 dims_changed = (new_w != pipe->target_width || new_h != pipe->target_height);
-                stream_cfg_changed = dims_changed || (new_fps != pipe->fps);
+                stream_cfg_changed = dims_changed || (new_fps != pipe->fps) || (pipe->enc_chroma_444 != req_444);
                 val_w = (pipe->encoder != NULL && pipe->enc_width >= 64u && !dims_changed)
                             ? pipe->enc_width
                             : new_w;
@@ -1063,20 +1099,22 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 candidate.fps = new_fps;
                 candidate.focus_window_id = pipe->focus_window_id;
                 candidate.crop_to_window = pipe->crop_to_window;
+                candidate.chroma_444 = req_444;
                 active_stream = pipe->stream;
                 is_running = pipe->running.load(std::memory_order_acquire);
                 pthread_mutex_unlock(&pipe->lock);
 
                 MdHardwareEncoder *validated_enc = NULL;
                 if (codec_changed) {
-                    MdStatus enc_st = md_hw_encoder_create(codec,
-                                                           val_w,
-                                                           val_h,
-                                                           new_fps,
-                                                           new_kbps,
-                                                           pipe->cb,
-                                                           pipe->cb_ctx,
-                                                           &validated_enc);
+                    MdStatus enc_st = md_hw_encoder_create_ex(codec,
+                                                              val_w,
+                                                              val_h,
+                                                              new_fps,
+                                                              new_kbps,
+                                                              req_444,
+                                                              pipe->cb,
+                                                              pipe->cb_ctx,
+                                                              &validated_enc);
                     if (enc_st != MD_OK || validated_enc == NULL) {
                         st = (enc_st != MD_OK) ? enc_st : MD_ERR_UNSUPPORTED;
                         return;
@@ -1331,6 +1369,7 @@ MdStatus md_capture_set_bitrate(MdCapturePipeline *pipe, uint32_t bitrate_kbps, 
                                     snap.fps = target_fps;
                                     snap.focus_window_id = p->focus_window_id;
                                     snap.crop_to_window = p->crop_to_window;
+                                    snap.chroma_444 = (p->chroma_444 && p->codec == MD_CODEC_HEVC);
                                     active_stream = p->stream;
                                     ok_to_update = true;
                                 } else {

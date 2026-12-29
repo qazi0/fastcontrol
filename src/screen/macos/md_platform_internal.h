@@ -16,6 +16,15 @@ extern "C" {
 /* Internal hardware VideoToolbox encoder wrapper (src/screen/macos/md_encoder.mm). */
 typedef struct MdHardwareEncoder MdHardwareEncoder;
 
+MdStatus md_hw_encoder_create_ex(MdVideoCodec codec,
+                                 uint16_t width,
+                                 uint16_t height,
+                                 uint16_t fps,
+                                 uint32_t bitrate_kbps,
+                                 bool chroma_444,
+                                 MdEncodedFrameCallback cb,
+                                 void *cb_ctx,
+                                 MdHardwareEncoder **out_enc);
 MdStatus md_hw_encoder_create(MdVideoCodec codec,
                               uint16_t width,
                               uint16_t height,
@@ -24,6 +33,8 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
                               MdEncodedFrameCallback cb,
                               void *cb_ctx,
                               MdHardwareEncoder **out_enc);
+bool md_hw_encoder_is_chroma_444(const MdHardwareEncoder *enc);
+void md_capture_set_chroma_444(MdCapturePipeline *pipe, bool chroma_444);
 
 #ifdef __OBJC__
 MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
@@ -198,6 +209,16 @@ typedef void (*FcViewerCursorFn)(void *ctx,
                                  uint16_t norm_y,
                                  uint16_t disp_w,
                                  uint16_t disp_h);
+typedef void (*FcViewerCursorShapeFn)(void *ctx,
+                                      bool visible,
+                                      uint8_t format,
+                                      uint16_t width,
+                                      uint16_t height,
+                                      uint16_t hot_x,
+                                      uint16_t hot_y,
+                                      uint32_t shape_id,
+                                      const uint8_t *bgra,
+                                      size_t bgra_len);
 
 typedef struct FcMacViewerCallbacks {
     void *user_ctx;
@@ -205,6 +226,7 @@ typedef struct FcMacViewerCallbacks {
     FcViewerStateFn on_state;
     FcViewerClipboardFn on_clipboard;
     FcViewerCursorFn on_cursor;
+    FcViewerCursorShapeFn on_cursor_shape;
 } FcMacViewerCallbacks;
 
 MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
