@@ -1300,6 +1300,8 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
     CFRunLoopSourceRef _eventTapSource;
     id _wakeObserver;
     dispatch_group_t _connectGroup;
+    MdStreamConfig _appliedStreamCfg;
+    BOOL _hasAppliedStreamCfg;
 }
 - (instancetype)initWithConfig:(const FcMacViewerConfig *)cfg
                     uiCallback:(FcViewerUiEventFn)cb
@@ -1619,6 +1621,8 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _eventTap = NULL;
         _eventTapSource = NULL;
         _connectGroup = dispatch_group_create();
+        std::memset(&_appliedStreamCfg, 0, sizeof(_appliedStreamCfg));
+        _hasAppliedStreamCfg = NO;
     }
     return self;
 }
@@ -2292,6 +2296,17 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     sc.codec = _cfg.codec;
     sc.preset = _cfg.preset;
     sc.hi_dpi = 1u;
+    if (_hasAppliedStreamCfg &&
+        _appliedStreamCfg.target_width == sc.target_width &&
+        _appliedStreamCfg.target_height == sc.target_height &&
+        _appliedStreamCfg.target_fps == sc.target_fps &&
+        _appliedStreamCfg.max_bitrate_kbps == sc.max_bitrate_kbps &&
+        _appliedStreamCfg.codec == sc.codec &&
+        _appliedStreamCfg.preset == sc.preset) {
+        return;
+    }
+    _appliedStreamCfg = sc;
+    _hasAppliedStreamCfg = YES;
     _awaitingKeyframe.store(true, std::memory_order_release);
     (void)fc_mac_viewer_session_set_stream_config(_session, &sc);
 }
@@ -2568,18 +2583,23 @@ static void ui_viewer_on_cursor(void *ctx, uint16_t nx, uint16_t ny, uint16_t dw
 
 static FcScreenViewerController *g_active_viewer = nil;
 
+struct FcViewerSingletonWrap {
+    FcViewerUiEventFn fn;
+    void *ctx;
+    __weak FcScreenViewerController *owner;
+};
+
 static void viewer_singleton_ui_cb(void *ctx, bool covered, const char *phase, const char *err) {
-    struct Wrap {
-        FcViewerUiEventFn fn;
-        void *ctx;
-    };
-    Wrap *w = (Wrap *)ctx;
+    FcViewerSingletonWrap *w = (FcViewerSingletonWrap *)ctx;
     if (!w) return;
     FcViewerUiEventFn fn = w->fn;
     void *uctx = w->ctx;
     if (!covered && phase && std::strcmp(phase, "closed") == 0) {
+        FcScreenViewerController *owner = w->owner;
         dispatch_async(dispatch_get_main_queue(), ^{
-            g_active_viewer = nil;
+            if (owner != nil && g_active_viewer == owner) {
+                g_active_viewer = nil;
+            }
         });
         delete w;
     }
@@ -2592,18 +2612,17 @@ bool fc_mac_viewer_open_window(const FcMacViewerConfig *cfg,
     if (!cfg) return false;
     @autoreleasepool {
         if (g_active_viewer != nil) {
-            [g_active_viewer closeViewer];
+            FcScreenViewerController *old = g_active_viewer;
             g_active_viewer = nil;
+            [old closeViewer];
         }
-        struct Wrap {
-            FcViewerUiEventFn fn;
-            void *ctx;
-        };
-        Wrap *w = new Wrap{on_ui_event, ui_ctx};
-        g_active_viewer = [[FcScreenViewerController alloc] initWithConfig:cfg
-                                                                uiCallback:viewer_singleton_ui_cb
-                                                                     uiCtx:w];
-        [g_active_viewer openAndConnect];
+        FcViewerSingletonWrap *w = new FcViewerSingletonWrap{on_ui_event, ui_ctx, nil};
+        FcScreenViewerController *ctrl = [[FcScreenViewerController alloc] initWithConfig:cfg
+                                                                               uiCallback:viewer_singleton_ui_cb
+                                                                                    uiCtx:w];
+        w->owner = ctrl;
+        g_active_viewer = ctrl;
+        [ctrl openAndConnect];
         return true;
     }
 }

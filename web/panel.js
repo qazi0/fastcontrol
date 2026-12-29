@@ -23,6 +23,13 @@ let screenPrefs = null, coveredPlace = null;
 
 const nativeScreen = () => { try { return !!Native?.openScreen && (Native.screenVersion?.() || 0) >= 1; } catch { return false; } };
 const isDesktopClient = () => { try { return Native?.clientPlatform?.() === "macos"; } catch { return false; } };
+const isLocalSelfServer = (id) => {
+  if (!isDesktopClient() || !id) return false;
+  try { if (Native?.localServerId?.() === id) return true; } catch {}
+  if (id === "this-mac") return true;
+  const s = S.servers.find((x) => x.id === id);
+  return !!(s && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(s.url || "")));
+};
 const hostCan = (id, capability) => !!conns.get(id)?.ok && !!conns.get(id).hostCaps?.[capability];
 const isMacHost = (id) => {
   const platform = panelState.data.get(id)?.platform || S.servers.find((s) => s.id === id)?.platform || "";
@@ -41,7 +48,7 @@ const canFreefall = (id) => {
   if (data?.capabilities && data.capabilities.freefall === false) return false;
   return true;
 };
-const canOpenScreen = (id) => nativeScreen() && hostCan(id, "screen");
+const canOpenScreen = (id) => nativeScreen() && !isLocalSelfServer(id) && hostCan(id, "screen");
 function readScreenPrefs() {
   if (screenPrefs || !Native?.getScreenPrefs) return screenPrefs || {};
   try { screenPrefs = JSON.parse(Native.getScreenPrefs()) || {}; } catch { screenPrefs = {}; }
@@ -192,8 +199,8 @@ function controlsHTML(id) {
   }
   if (phone && !desktop) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
   if (desktop && canOpenScreen(id)) html += switchHTML("openFullScreen", "Open In Full Screen", prefs.openFullScreen !== false, "Opens Live Screen In A Native Full Screen Space");
-  if (hostCan(id, "clipboard")) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? "This Mac" : "the Phone"} and the ${hostNoun(id)}`);
-  if (phone) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
+  if (hostCan(id, "clipboard") && !isLocalSelfServer(id)) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? "This Mac" : "the Phone"} and the ${hostNoun(id)}`);
+  if (phone && !isLocalSelfServer(id)) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
   const providers = data.freefall?.providers || [];
   if (canFreefall(id) && data.freefall?.available && providers.length) {
     const value = settings.freefallProvider || data.freefall.provider, current = providers.find((p) => p.id === value);
@@ -350,7 +357,7 @@ window.renderHomeChrome = () => {
     const perms = data?.screen?.permissions || {};
     const permMissing = !!(data?.screen && (perms.screenRecording === false || perms.accessibility === false));
     let showBtn = false, btnHtml = "", btnAct = "", btnLabel = "Open Live Screen", btnDisabled = false;
-    if (nativeScreen() && id && c) {
+    if (nativeScreen() && id && c && !isLocalSelfServer(id)) {
       if (!c.ok) {
         showBtn = true;
         const waiting = c.state === "wait";

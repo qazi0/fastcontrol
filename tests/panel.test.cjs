@@ -411,4 +411,19 @@ test("macOS desktop client exposes Open Live Screen on right rail, Open In Full 
   assert.match(sideHtml, /class="btn primary" data-do="screen"[^>]*>.*Open Live Screen/);
   assert.match(sideHtml, /class="btn" data-do="new-chat"[^>]*>.*New Chat/);
   assert.equal((sideHtml.match(/class="btn primary"/g) || []).length, 1);
+
+  // Viewing the local Mac itself ("this-mac") hides Open Live Screen, top screen icon, and remote-only controls.
+  const selfH = harness({ platform: "darwin", name: "Siraj's MacBook Pro", caps: CAPS, report: REPORT });
+  selfH.c.Native.clientPlatform = () => "macos";
+  selfH.c.Native.localServerId = () => "m1";
+  selfH.c.Native.screenVersion = () => 2;
+  selfH.S.view = "home";
+  selfH.c.renderHomeChrome();
+  assert.equal(selfH.get("home-screen-btn").classList.contains("hidden"), true);
+  assert.doesNotMatch(selfH.get("home-side").innerHTML, /Open Live Screen/);
+  assert.match(selfH.get("home-side").innerHTML, /class="btn primary" data-do="new-chat"/);
+  selfH.c.openPanel("m1", true);
+  await selfH.settle();
+  assert.doesNotMatch(selfH.part("act"), /Open Live Screen/);
+  assert.doesNotMatch(selfH.part("ctl"), /Open In Full Screen|Cursor Highlight|Sync Clipboard/);
 });

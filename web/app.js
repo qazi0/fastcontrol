@@ -121,8 +121,16 @@ const S = {
   pinnedClosed: store.get("pinnedClosed", false),
   recentLimit: 6,
 };
-if (!S.servers.length && Native?.getServers) {
-  try { S.servers = JSON.parse(Native.getServers()); } catch {}
+if (Native?.getServers) {
+  try {
+    const nativeList = JSON.parse(Native.getServers());
+    if (Array.isArray(nativeList) && nativeList.length) {
+      if (Native.clientPlatform?.() === "macos" || !S.servers.length) {
+        S.servers = nativeList;
+        store.set("servers", S.servers);
+      }
+    }
+  } catch {}
 }
 if (!S.machine || (S.machine !== "all" && !S.servers.some((s) => s.id === S.machine))) {
   S.machine = S.servers[0]?.id || "all";

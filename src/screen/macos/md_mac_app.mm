@@ -362,6 +362,7 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "  function post(msg) { try { window.webkit.messageHandlers.fcNative.postMessage(msg); } catch {} }\n"
 "  window.CodexAndroid = {\n"
 "    clientPlatform: () => 'macos',\n"
+"    localServerId: () => init.localServerId || 'this-mac',\n"
 "    screenVersion: () => 2,\n"
 "    appVersion: () => init.appVersion || '1.0.0',\n"
 "    getServers: () => serversJson,\n"
@@ -718,6 +719,48 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     [NSApp setWindowsMenu:winMenu];
 }
 
+- (NSString *)detectLocalServerId {
+    NSString *localToken = nil;
+    if (_cfg.token[0] != '\0') {
+        localToken = [NSString stringWithUTF8String:_cfg.token];
+    } else {
+        NSString *tokFile = read_file_string_bounded(_cfg.token_file, 4096u);
+        if (tokFile.length > 0) {
+            localToken = [tokFile stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+    }
+    for (NSDictionary *entry in _servers) {
+        NSString *eid = [entry[@"id"] isKindOfClass:[NSString class]] ? entry[@"id"] : @"";
+        NSString *eu = [entry[@"url"] isKindOfClass:[NSString class]] ? entry[@"url"] : @"";
+        NSString *et = [entry[@"token"] isKindOfClass:[NSString class]] ? entry[@"token"] : @"";
+        if ([eid isEqualToString:@"this-mac"] ||
+            (localToken.length >= 32 && [et isEqualToString:localToken]) ||
+            [eu hasPrefix:@"http://127.0.0.1:"] ||
+            [eu hasPrefix:@"http://localhost:"]) {
+            return eid.length > 0 ? eid : @"this-mac";
+        }
+    }
+    return @"this-mac";
+}
+
+- (WKUserScript *)makeFreshBridgeUserScript {
+    NSDictionary *initPayload = @{
+        @"appVersion" : [NSString stringWithUTF8String:RELAY_VERSION_STR],
+        @"localServerId" : [self detectLocalServerId],
+        @"servers" : _servers ?: @[],
+        @"screenPrefs" : _screenPrefs ?: @{},
+        @"notifyPrefs" : _notifyPrefs ?: @{},
+        @"discovered" : [self buildDiscoveredArraySnapshot],
+        @"pendingIntent" : _pendingIntent ?: [NSNull null],
+        @"screenState" : _screenState ?: @{ @"covered" : @NO, @"phase" : @"idle" }
+    };
+    _pendingIntent = nil;
+    NSString *bridgeJs = build_bridge_user_script(json_encode_ns(initPayload, @"{}"));
+    return [[WKUserScript alloc] initWithSource:bridgeJs
+                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                               forMainFrameOnly:YES];
+}
+
 - (void)buildMainWindow {
     if (_mainWindow) {
         [_mainWindow makeKeyAndOrderFront:nil];
@@ -751,22 +794,8 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     [wcfg setURLSchemeHandler:[[FcWebSchemeHandler alloc] init]
                  forURLScheme:[NSString stringWithUTF8String:kFcAppScheme]];
 
-    NSDictionary *initPayload = @{
-        @"appVersion" : [NSString stringWithUTF8String:RELAY_VERSION_STR],
-        @"servers" : _servers ?: @[],
-        @"screenPrefs" : _screenPrefs ?: @{},
-        @"notifyPrefs" : _notifyPrefs ?: @{},
-        @"discovered" : [self buildDiscoveredArraySnapshot],
-        @"pendingIntent" : _pendingIntent ?: [NSNull null],
-        @"screenState" : _screenState ?: @{ @"covered" : @NO, @"phase" : @"idle" }
-    };
-    _pendingIntent = nil;
-    NSString *bridgeJs = build_bridge_user_script(json_encode_ns(initPayload, @"{}"));
-    WKUserScript *script = [[WKUserScript alloc] initWithSource:bridgeJs
-                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                               forMainFrameOnly:YES];
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
-    [ucc addUserScript:script];
+    [ucc addUserScript:[self makeFreshBridgeUserScript]];
     [ucc addScriptMessageHandler:self name:@"fcNative"];
     [ucc addScriptMessageHandler:self name:@"fcFetch"];
     wcfg.userContentController = ucc;
@@ -885,7 +914,14 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 
 - (void)onMenuReload:(id)sender {
     (void)sender;
-    [_webView reload];
+    [self loadPersistedState];
+    [self rebuildPinIndex];
+    if (_webView) {
+        WKUserContentController *ucc = _webView.configuration.userContentController;
+        [ucc removeAllUserScripts];
+        [ucc addUserScript:[self makeFreshBridgeUserScript]];
+        [_webView reload];
+    }
 }
 
 - (void)onMenuCopyLocalPairLink:(id)sender {
