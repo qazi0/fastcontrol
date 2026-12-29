@@ -12,29 +12,30 @@
 
 #include "antigravity_internal.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <netinet/in.h>
 #include <openssl/evp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <strings.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
-
 extern char **environ;
+#endif
 
 /* --- Secure memory handling --- */
 
@@ -42,7 +43,9 @@ void agy_secure_zero(void *ptr, size_t len) {
     if (!ptr || len == 0u) {
         return;
     }
-#if defined(__STDC_LIB_EXT1__) || defined(__APPLE__)
+#if defined(_WIN32)
+    SecureZeroMemory(ptr, len);
+#elif defined(__STDC_LIB_EXT1__) || defined(__APPLE__)
     (void)memset_s(ptr, len, 0, len);
 #else
     volatile unsigned char *p = (volatile unsigned char *)ptr;
@@ -418,13 +421,7 @@ bool agy_discover_daemon_dir(
         memset(&cand, 0, sizeof(cand));
         cand.pid = pid;
         cand.http_port = port;
-#ifdef __APPLE__
-        cand.mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL +
-                        (int64_t)st.st_mtimespec.tv_nsec;
-#else
-        cand.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL +
-                        (int64_t)st.st_mtim.tv_nsec;
-#endif
+        cand.mtime_ns = STAT_MTIME_SEC(st) * 1000000000LL + STAT_MTIME_NSEC(st);
         const char *sub_str = yyjson_is_str(v_sub) ? yyjson_get_str(v_sub) : NULL;
         if (sub_str && sub_str[0] != '\0') {
             (void)snprintf(cand.subclient_type, sizeof(cand.subclient_type), "%s", sub_str);
@@ -1827,11 +1824,33 @@ static const char *agy_detect_attachment_mime(const char *path, const uint8_t *b
     return NULL;
 }
 
+static bool agy_is_abs_path(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    if (path[0] == '/') {
+        return true;
+    }
+#ifdef _WIN32
+    if (isalpha((unsigned char)path[0]) && path[1] == ':' &&
+        (path[2] == '/' || path[2] == '\\')) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 static const char *agy_clean_upload_name(const char *path) {
     if (!path) {
         return "";
     }
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+    }
+#endif
     const char *base = slash ? slash + 1 : path;
     if (strlen(base) > 37u && base[36] == '-') {
         return base + 37;
@@ -1840,19 +1859,33 @@ static const char *agy_clean_upload_name(const char *path) {
 }
 
 static bool agy_path_to_file_uri(const char *path, char *out, size_t out_cap) {
-    if (!path || path[0] != '/' || !out || out_cap < 10u) {
+    if (!agy_is_abs_path(path) || !out || out_cap < 12u) {
         return false;
     }
     static const char kHex[] = "0123456789ABCDEF";
     size_t pos = 0u;
     memcpy(out, "file://", 7u);
     pos = 7u;
-    for (const unsigned char *p = (const unsigned char *)path; *p != '\0'; p++) {
-        unsigned char c = *p;
+#ifdef _WIN32
+    if (path[0] != '/') {
+        out[pos++] = '/';
+    }
+#endif
+    for (size_t idx = 0u; path[idx] != '\0'; idx++) {
+        unsigned char c = (unsigned char)path[idx];
+#ifdef _WIN32
+        if (c == '\\') {
+            c = '/';
+        }
+        bool is_drive_colon = (idx == 1u && c == ':' && isalpha((unsigned char)path[0]));
+#else
+        bool is_drive_colon = false;
+#endif
         bool safe = (c >= 'A' && c <= 'Z') ||
                     (c >= 'a' && c <= 'z') ||
                     (c >= '0' && c <= '9') ||
-                    c == '-' || c == '_' || c == '.' || c == '~' || c == '/';
+                    c == '-' || c == '_' || c == '.' || c == '~' || c == '/' ||
+                    is_drive_colon;
         if (safe) {
             if (pos + 2u > out_cap) {
                 return false;
@@ -1872,14 +1905,23 @@ static bool agy_path_to_file_uri(const char *path, char *out, size_t out_cap) {
 }
 
 static bool agy_valid_upload_file_max(const char *home_dir, const char *path, size_t max_bytes) {
-    if (!home_dir || !path || path[0] != '/') {
+    if (!home_dir || !agy_is_abs_path(path)) {
         return false;
     }
-    if (strstr(path, "/../") != NULL) {
+    if (strstr(path, "/../") != NULL
+#ifdef _WIN32
+        || strstr(path, "\\..\\") != NULL || strstr(path, "\\../") != NULL ||
+        strstr(path, "/..\\") != NULL
+#endif
+    ) {
         return false;
     }
     size_t plen = strlen(path);
-    if (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0) {
+    if (plen >= 3u && (strcmp(path + plen - 3u, "/..") == 0
+#ifdef _WIN32
+                       || strcmp(path + plen - 3u, "\\..") == 0
+#endif
+    )) {
         return false;
     }
     char upload_dir[PATH_MAX];
@@ -1887,11 +1929,28 @@ static bool agy_valid_upload_file_max(const char *home_dir, const char *path, si
     if (dn < 0 || (size_t)dn >= sizeof(upload_dir)) {
         return false;
     }
+#ifdef _WIN32
+    if (plen <= (size_t)dn) {
+        return false;
+    }
+    for (size_t i = 0u; i < (size_t)dn; i++) {
+        char ca = (path[i] == '\\') ? '/' : (char)tolower((unsigned char)path[i]);
+        char cb = (upload_dir[i] == '\\') ? '/' : (char)tolower((unsigned char)upload_dir[i]);
+        if (ca != cb) {
+            return false;
+        }
+    }
+#else
     if (strncmp(path, upload_dir, (size_t)dn) != 0) {
         return false;
     }
+#endif
     const char *base = path + dn;
-    if (base[0] == '\0' || base[0] == '.' || strchr(base, '/') != NULL) {
+    if (base[0] == '\0' || base[0] == '.' || strchr(base, '/') != NULL
+#ifdef _WIN32
+        || strchr(base, '\\') != NULL
+#endif
+    ) {
         return false;
     }
     struct stat st;
@@ -2163,6 +2222,30 @@ static bool agy_search_path_for(const char *name, char *out_path, size_t out_cap
         return false;
     }
     const char *p = path_env;
+#ifdef _WIN32
+    static const char *const kExts[] = { "", ".exe", ".cmd", ".bat" };
+    while (*p != '\0') {
+        const char *sep = strchr(p, ';');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        while (dlen > 0u && (p[dlen - 1u] == '\\' || p[dlen - 1u] == '/')) {
+            dlen--;
+        }
+        if (dlen > 0u && dlen < PATH_MAX - 16u) {
+            for (size_t ei = 0u; ei < sizeof(kExts) / sizeof(kExts[0]); ei++) {
+                char cand[PATH_MAX];
+                int n = snprintf(cand, sizeof(cand), "%.*s\\%s%s", (int)dlen, p, name, kExts[ei]);
+                if (n > 0 && (size_t)n < sizeof(cand) && agy_is_executable_file(cand)) {
+                    (void)snprintf(out_path, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+        if (!sep) {
+            break;
+        }
+        p = sep + 1;
+    }
+#else
     while (*p != '\0') {
         const char *colon = strchr(p, ':');
         size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
@@ -2179,6 +2262,7 @@ static bool agy_search_path_for(const char *name, char *out_path, size_t out_cap
         }
         p = colon + 1;
     }
+#endif
     return false;
 }
 
@@ -2211,7 +2295,11 @@ bool agy_find_cli_binary(const char *home_dir, char *out_path, size_t out_cap) {
         if (!val || val[0] == '\0') {
             continue;
         }
-        if (strchr(val, '/') != NULL) {
+        if (strchr(val, '/') != NULL
+#ifdef _WIN32
+            || strchr(val, '\\') != NULL
+#endif
+        ) {
             if (agy_is_executable_file(val)) {
                 (void)snprintf(out_path, out_cap, "%s", val);
                 return true;
@@ -3058,7 +3146,11 @@ AgyAcpClient *agy_acp_start(const AgyAcpConfig *cfg, char *err_buf, size_t err_c
     int out_p[2] = { -1, -1 };
     int err_p[2] = { -1, -1 };
     int wake_p[2] = { -1, -1 };
+#ifdef _WIN32
+    if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0 || fc_wakeup_pipe(wake_p) != 0) {
+#else
     if (pipe(in_p) != 0 || pipe(out_p) != 0 || pipe(err_p) != 0 || pipe(wake_p) != 0) {
+#endif
         if (in_p[0] >= 0) close(in_p[0]);
         if (in_p[1] >= 0) close(in_p[1]);
         if (out_p[0] >= 0) close(out_p[0]);

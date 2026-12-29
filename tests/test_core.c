@@ -14,16 +14,33 @@
 #include <openssl/pem.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
+#ifndef _WIN32
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+#endif
+
+static const char *test_tmp_root(void) {
+#ifdef _WIN32
+    const char *t = getenv("TEMP");
+    if (!t || !t[0]) t = getenv("TMP");
+    return (t && t[0]) ? t : ".";
+#else
+    return "/tmp";
+#endif
+}
+
+static char *test_make_tmpdir(const char *prefix, char out_buf[256]) {
+    snprintf(out_buf, 256, "%s/%s_XXXXXX", test_tmp_root(), prefix);
+    return mkdtemp(out_buf);
+}
 
 extern bool ws_negotiate_deflate(const char *sec_ws_extensions, char *out_header, size_t out_cap);
 extern bool ws_deflate_compress(const uint8_t *in, size_t in_len, uint8_t **out, size_t *out_len);
@@ -176,8 +193,8 @@ static void test_util_and_yyjson(void) {
     CHECK(strcmp(u1, u2) != 0, "two random UUIDs collided");
 
     /* Atomic write + bounded read */
-    char dir_tmpl[] = "/tmp/relay_test_util_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = test_make_tmpdir("relay_test_util", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp failed");
     char fpath[512];
     snprintf(fpath, sizeof(fpath), "%s/sample.bin", dir);
@@ -347,8 +364,8 @@ static void test_immer_patches(void) {
 
 /* 5. TLS ECDSA P-256 generation, SPKI SHA-256 pin verification, persistence & lost-key safety */
 static void test_tls_spki_pin(void) {
-    char dir_tmpl[] = "/tmp/relay_test_tls_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = test_make_tmpdir("relay_test_tls", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp tls failed");
 
     const char *sans[] = {"127.0.0.1", "192.168.1.50", "localhost"};
@@ -427,8 +444,8 @@ static void test_pairing_and_webfs(void) {
 
 /* 7. Codex rollout JSONL parsing */
 static void test_codex_rollout_parser(void) {
-    char dir_tmpl[] = "/tmp/relay_test_codex_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = test_make_tmpdir("relay_test_codex", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp codex failed");
     char path[512];
     snprintf(path, sizeof(path), "%s/rollout.jsonl", dir);
@@ -476,8 +493,8 @@ static void test_codex_rollout_parser(void) {
 
 /* 8. Claude transcript JSONL parsing */
 static void test_claude_transcript_parser(void) {
-    char dir_tmpl[] = "/tmp/relay_test_claude_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = test_make_tmpdir("relay_test_claude", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp claude failed");
     char path[512];
     snprintf(path, sizeof(path), "%s/11111111-2222-3333-4444-555555555555.jsonl", dir);
@@ -607,7 +624,7 @@ static void test_concurrency_tsan(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = 8799;
     snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1");
-    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "/tmp/relay_test_nohome");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
     snprintf(cfg.host_name, sizeof(cfg.host_name), "test-host");
     snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef");
 
@@ -944,7 +961,7 @@ static void test_ws_permessage_deflate(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = 8799;
     snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1");
-    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "/tmp/relay_test_nohome");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
     snprintf(cfg.host_name, sizeof(cfg.host_name), "test-ws");
     snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef");
 
@@ -1121,7 +1138,7 @@ static void test_activity_gate(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.port = 8799;
     snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1");
-    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "/tmp/relay_test_nohome");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
     snprintf(cfg.host_name, sizeof(cfg.host_name), "test-activity");
     snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef");
 
@@ -1266,6 +1283,9 @@ static int bench_jsonl_file(const char *path) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    fc_win32_net_init();
+#endif
     if (argc == 3 && strcmp(argv[1], "--bench-jsonl") == 0) {
         return bench_jsonl_file(argv[2]);
     }

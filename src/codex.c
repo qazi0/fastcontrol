@@ -5,26 +5,27 @@
 #include "codex_internal.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <limits.h>
 #include <openssl/evp.h>
-#include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <glob.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
-
 extern char **environ;
+#endif
 
 #define WINDOW_TURNS 15u
 #define MORE_TURNS 15u
@@ -910,6 +911,57 @@ static bool find_codex_bin(const char *home_dir, char *out, size_t cap) {
         }
     }
     char local_bin[768];
+#ifdef _WIN32
+    static const char *const kWinNames[] = {"codex.exe", "codex.cmd", "codex.bat"};
+    const char *appdata = getenv("APPDATA");
+    if (appdata && appdata[0] != '\0') {
+        for (size_t ni = 0; ni < sizeof(kWinNames) / sizeof(kWinNames[0]); ni++) {
+            snprintf(local_bin, sizeof(local_bin), "%s\\npm\\%s", appdata, kWinNames[ni]);
+            if (is_exec_file(local_bin)) {
+                snprintf(out, cap, "%s", local_bin);
+                return true;
+            }
+        }
+    }
+    if (home_dir && home_dir[0] != '\0') {
+        for (size_t ni = 0; ni < sizeof(kWinNames) / sizeof(kWinNames[0]); ni++) {
+            snprintf(local_bin, sizeof(local_bin), "%s\\AppData\\Roaming\\npm\\%s", home_dir, kWinNames[ni]);
+            if (is_exec_file(local_bin)) {
+                snprintf(out, cap, "%s", local_bin);
+                return true;
+            }
+            snprintf(local_bin, sizeof(local_bin), "%s\\.local\\bin\\%s", home_dir, kWinNames[ni]);
+            if (is_exec_file(local_bin)) {
+                snprintf(out, cap, "%s", local_bin);
+                return true;
+            }
+        }
+    }
+    const char *path_env = getenv("PATH");
+    if (path_env) {
+        const char *p = path_env;
+        while (*p != '\0') {
+            const char *sep = strchr(p, ';');
+            size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+            while (dlen > 0 && (p[dlen - 1] == '\\' || p[dlen - 1] == '/')) {
+                dlen--;
+            }
+            if (dlen > 0 && dlen + 16 < sizeof(local_bin)) {
+                for (size_t ni = 0; ni < sizeof(kWinNames) / sizeof(kWinNames[0]); ni++) {
+                    snprintf(local_bin, sizeof(local_bin), "%.*s\\%s", (int)dlen, p, kWinNames[ni]);
+                    if (is_exec_file(local_bin)) {
+                        snprintf(out, cap, "%s", local_bin);
+                        return true;
+                    }
+                }
+            }
+            if (!sep) {
+                break;
+            }
+            p = sep + 1;
+        }
+    }
+#else
     snprintf(local_bin, sizeof(local_bin), "%s/.local/bin/codex", home_dir);
     if (is_exec_file(local_bin)) {
         snprintf(out, cap, "%s", local_bin);
@@ -935,6 +987,7 @@ static bool find_codex_bin(const char *home_dir, char *out, size_t cap) {
             p = colon + 1;
         }
     }
+#endif
     return false;
 }
 
@@ -1068,6 +1121,10 @@ static int spawn_capture_output(const char *exe,
 }
 
 static bool open_desktop_thread(const char *thread_id) {
+#ifdef _WIN32
+    (void)thread_id;
+    return false;
+#else
     if (!thread_id || thread_id[0] == '\0') {
         return false;
     }
@@ -1078,6 +1135,7 @@ static bool open_desktop_thread(const char *thread_id) {
     int rc = spawn_capture_output("/usr/bin/open", argv, NULL, 5000, true, 4096, &out);
     strbuf_free(&out);
     return rc == 0;
+#endif
 }
 
 /* ============================================================================
@@ -1098,6 +1156,10 @@ static sqlite3 *open_codex_db_ro(const char *db_path) {
             strbuf_append_str(&uri, "%23");
         } else if (*p == '%') {
             strbuf_append_str(&uri, "%25");
+#ifdef _WIN32
+        } else if (*p == '\\') {
+            strbuf_append(&uri, "/", 1);
+#endif
         } else {
             strbuf_append(&uri, p, 1);
         }
@@ -1130,6 +1192,41 @@ static sqlite3 *open_codex_db_ro(const char *db_path) {
 
 static bool find_state_db_path(const char *codex_home, char *out, size_t cap) {
     out[0] = '\0';
+#ifdef _WIN32
+    if (!codex_home || codex_home[0] == '\0') {
+        return false;
+    }
+    DIR *d = opendir(codex_home);
+    if (!d) {
+        return false;
+    }
+    char best[PATH_MAX];
+    best[0] = '\0';
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        size_t nlen = strlen(name);
+        if (nlen <= 13u || strncmp(name, "state_", 6u) != 0) {
+            continue;
+        }
+        if (strcmp(name + nlen - 7u, ".sqlite") != 0) {
+            continue;
+        }
+        char cand[PATH_MAX];
+        if (snprintf(cand, sizeof(cand), "%s/%s", codex_home, name) >= (int)sizeof(cand)) {
+            continue;
+        }
+        if (best[0] == '\0' || strcmp(cand, best) > 0) {
+            snprintf(best, sizeof(best), "%s", cand);
+        }
+    }
+    closedir(d);
+    if (best[0] == '\0') {
+        return false;
+    }
+    snprintf(out, cap, "%s", best);
+    return true;
+#else
     char pattern[768];
     snprintf(pattern, sizeof(pattern), "%s/state_*.sqlite", codex_home);
     glob_t g;
@@ -1147,6 +1244,7 @@ static bool find_state_db_path(const char *codex_home, char *out, size_t cap) {
     snprintf(out, cap, "%s", best);
     globfree(&g);
     return true;
+#endif
 }
 
 static const char *col_str(sqlite3_stmt *stmt, int col) {
@@ -1267,6 +1365,7 @@ static void owner_probe_paths(CodexEngine *cx,
     /* Try native macOS kernel proc_pidinfo first (zero subprocess spawn) */
     bool probe_known = codex_probe_open_writers(need_paths, need_stats, need_count, alive);
 
+#ifndef _WIN32
     if (!probe_known) {
         char **canon = (char **)calloc(need_count, sizeof(char *));
         char **argv = (char **)calloc(need_count + 6, sizeof(char *));
@@ -1335,6 +1434,7 @@ static void owner_probe_paths(CodexEngine *cx,
         string_list_free(canon, need_count);
         free(argv);
     }
+#endif
 
     uint64_t checked = monotonic_ms();
     pthread_mutex_lock(&cx->owner_mu);

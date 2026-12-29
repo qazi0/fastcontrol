@@ -6,15 +6,17 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifndef _WIN32
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #define IPC_MAX_FRAME_BYTES (256u * 1024u * 1024u)
 #define IPC_INIT_TIMEOUT_MS 5000
@@ -73,6 +75,10 @@ struct IpcClient {
     Hub *hub;
 
     int wake_pipe[2];
+#ifdef _WIN32
+    HANDLE win_pipe;
+    HANDLE win_wake_event;
+#endif
     atomic_bool connected_flag;
 
     pthread_mutex_t write_mu;
@@ -118,6 +124,7 @@ static uint32_t get_le32(const uint8_t in[4]) {
            ((uint32_t)in[3] << 24);
 }
 
+#ifndef _WIN32
 static bool set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0) {
@@ -133,16 +140,36 @@ static bool set_nonblock(int fd) {
     }
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
+#endif
 
 static void wake_pipe_signal(IpcClient *ipc) {
+#ifdef _WIN32
+    if (ipc->win_wake_event != NULL) {
+        (void)SetEvent(ipc->win_wake_event);
+    }
+#else
     if (ipc->wake_pipe[1] >= 0) {
         uint8_t b = 1;
         ssize_t wr = write(ipc->wake_pipe[1], &b, 1);
         (void)wr;
     }
+#endif
 }
 
 static bool sleep_interruptible_ms(IpcClient *ipc, int ms) {
+#ifdef _WIN32
+    if (ipc->win_wake_event != NULL) {
+        DWORD wait_ms = (ms < 0) ? INFINITE : (DWORD)ms;
+        DWORD wr = WaitForSingleObject(ipc->win_wake_event, wait_ms);
+        if (wr == WAIT_OBJECT_0) {
+            return false;
+        }
+    }
+    pthread_mutex_lock(&ipc->mu);
+    bool stop = ipc->stop_requested;
+    pthread_mutex_unlock(&ipc->mu);
+    return !stop;
+#else
     struct pollfd pfd;
     pfd.fd = ipc->wake_pipe[0];
     pfd.events = POLLIN;
@@ -155,6 +182,7 @@ static bool sleep_interruptible_ms(IpcClient *ipc, int ms) {
     bool stop = ipc->stop_requested;
     pthread_mutex_unlock(&ipc->mu);
     return !stop;
+#endif
 }
 
 int ipc_method_version(const char *method) {
@@ -180,6 +208,52 @@ void ipc_response_free(IpcResponse *resp) {
     memset(resp, 0, sizeof(*resp));
 }
 
+#ifdef _WIN32
+static RelayStatus win_pipe_write_all(IpcClient *ipc, HANDLE h, const uint8_t *buf, size_t len) {
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ev) {
+        return STATUS_ERR_IO;
+    }
+    size_t off = 0;
+    RelayStatus st = STATUS_OK;
+    while (off < len) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = ev;
+        (void)ResetEvent(ev);
+        DWORD chunk = (len - off > 65536u) ? 65536u : (DWORD)(len - off);
+        DWORD written = 0;
+        BOOL ok = WriteFile(h, buf + off, chunk, &written, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                st = STATUS_ERR_IO;
+                break;
+            }
+            HANDLE handles[2] = { ev, ipc->win_wake_event };
+            DWORD wcount = ipc->win_wake_event ? 2u : 1u;
+            DWORD wr = WaitForMultipleObjects(wcount, handles, FALSE, 5000u);
+            if (wr != WAIT_OBJECT_0) {
+                (void)CancelIoEx(h, &ov);
+                (void)GetOverlappedResult(h, &ov, &written, TRUE);
+                st = (wr == WAIT_TIMEOUT) ? STATUS_ERR_TIMEOUT : STATUS_ERR_IO;
+                break;
+            }
+            if (!GetOverlappedResult(h, &ov, &written, FALSE)) {
+                st = STATUS_ERR_IO;
+                break;
+            }
+        }
+        if (written == 0) {
+            st = STATUS_ERR_IO;
+            break;
+        }
+        off += (size_t)written;
+    }
+    CloseHandle(ev);
+    return st;
+}
+#else
 static RelayStatus write_all_fd(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -197,6 +271,7 @@ static RelayStatus write_all_fd(int fd, const uint8_t *buf, size_t len) {
     }
     return STATUS_OK;
 }
+#endif
 
 static RelayStatus ipc_write_doc(IpcClient *ipc, yyjson_mut_doc *doc) {
     size_t json_len = 0;
@@ -211,17 +286,30 @@ static RelayStatus ipc_write_doc(IpcClient *ipc, yyjson_mut_doc *doc) {
 
     pthread_mutex_lock(&ipc->write_mu);
     pthread_mutex_lock(&ipc->mu);
+#ifdef _WIN32
+    HANDLE h = ipc->win_pipe;
+#else
     int fd = ipc->sock_fd;
+#endif
     bool stopping = ipc->stop_requested;
     pthread_mutex_unlock(&ipc->mu);
 
     RelayStatus st = STATUS_ERR_IO;
+#ifdef _WIN32
+    if (h != INVALID_HANDLE_VALUE && !stopping) {
+        st = win_pipe_write_all(ipc, h, hdr, sizeof(hdr));
+        if (st == STATUS_OK) {
+            st = win_pipe_write_all(ipc, h, (const uint8_t *)json, json_len);
+        }
+    }
+#else
     if (fd >= 0 && !stopping) {
         st = write_all_fd(fd, hdr, sizeof(hdr));
         if (st == STATUS_OK) {
             st = write_all_fd(fd, (const uint8_t *)json, json_len);
         }
     }
+#endif
     pthread_mutex_unlock(&ipc->write_mu);
     free(json);
     return st;
@@ -232,6 +320,67 @@ static RelayStatus ipc_read_exact(IpcClient *ipc,
                                uint8_t *buf,
                                size_t len,
                                int64_t deadline_ms) {
+#ifdef _WIN32
+    (void)fd;
+    pthread_mutex_lock(&ipc->mu);
+    HANDLE h = ipc->win_pipe;
+    pthread_mutex_unlock(&ipc->mu);
+    if (h == INVALID_HANDLE_VALUE) {
+        return STATUS_ERR_IO;
+    }
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ev) {
+        return STATUS_ERR_IO;
+    }
+    size_t off = 0;
+    RelayStatus st = STATUS_OK;
+    while (off < len) {
+        DWORD wait_ms = INFINITE;
+        if (deadline_ms > 0) {
+            int64_t now = (int64_t)monotonic_ms();
+            if (now >= deadline_ms) {
+                st = STATUS_ERR_TIMEOUT;
+                break;
+            }
+            int64_t rem = deadline_ms - now;
+            wait_ms = (rem > 60000) ? 60000u : (DWORD)rem;
+        }
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        ov.hEvent = ev;
+        (void)ResetEvent(ev);
+        DWORD chunk = (len - off > 65536u) ? 65536u : (DWORD)(len - off);
+        DWORD got = 0;
+        BOOL ok = ReadFile(h, buf + off, chunk, &got, &ov);
+        if (!ok) {
+            DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                st = STATUS_ERR_IO;
+                break;
+            }
+            HANDLE handles[2] = { ev, ipc->win_wake_event };
+            DWORD wcount = ipc->win_wake_event ? 2u : 1u;
+            DWORD wr = WaitForMultipleObjects(wcount, handles, FALSE, wait_ms);
+            if (wr != WAIT_OBJECT_0) {
+                (void)CancelIoEx(h, &ov);
+                (void)GetOverlappedResult(h, &ov, &got, TRUE);
+                st = (wr == WAIT_TIMEOUT) ? STATUS_ERR_TIMEOUT : STATUS_ERR_IO;
+                break;
+            }
+            if (!GetOverlappedResult(h, &ov, &got, FALSE)) {
+                st = STATUS_ERR_IO;
+                break;
+            }
+        }
+        if (got == 0) {
+            st = STATUS_ERR_IO;
+            break;
+        }
+        off += (size_t)got;
+    }
+    CloseHandle(ev);
+    return st;
+#else
     size_t off = 0;
     while (off < len) {
         int timeout_ms = -1;
@@ -283,6 +432,7 @@ static RelayStatus ipc_read_exact(IpcClient *ipc,
         }
     }
     return STATUS_OK;
+#endif
 }
 
 static RelayStatus ipc_read_frame(IpcClient *ipc,
@@ -353,6 +503,23 @@ static void ipc_reply_no_handler(IpcClient *ipc, const char *req_id) {
     yyjson_mut_doc_free(doc);
 }
 
+#ifdef _WIN32
+static HANDLE ipc_dial_named_pipe(const char *path) {
+    if (!path || strncmp(path, "\\\\.\\pipe\\", 9) != 0) {
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE h = CreateFileA(
+        path,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED,
+        NULL
+    );
+    return h;
+}
+#else
 static int ipc_dial_unix(const char *path) {
     if (!path || path[0] == '\0') {
         return -1;
@@ -381,6 +548,7 @@ static int ipc_dial_unix(const char *path) {
     }
     return fd;
 }
+#endif
 
 static void ipc_fail_all_pending_locked(IpcClient *ipc) {
     IpcPending *cur = ipc->pending_head;
@@ -420,6 +588,25 @@ static bool ipc_deliver_response(IpcClient *ipc, const char *req_id, yyjson_doc 
 }
 
 static void ipc_run_session(IpcClient *ipc, bool *out_ever_connected) {
+#ifdef _WIN32
+    HANDLE hpipe = ipc_dial_named_pipe(ipc->sock_path);
+    if (hpipe == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    int fd = -1;
+
+    pthread_mutex_lock(&ipc->write_mu);
+    pthread_mutex_lock(&ipc->mu);
+    if (ipc->stop_requested) {
+        pthread_mutex_unlock(&ipc->mu);
+        pthread_mutex_unlock(&ipc->write_mu);
+        CloseHandle(hpipe);
+        return;
+    }
+    ipc->win_pipe = hpipe;
+    pthread_mutex_unlock(&ipc->mu);
+    pthread_mutex_unlock(&ipc->write_mu);
+#else
     int fd = ipc_dial_unix(ipc->sock_path);
     if (fd < 0) {
         return;
@@ -436,6 +623,7 @@ static void ipc_run_session(IpcClient *ipc, bool *out_ever_connected) {
     ipc->sock_fd = fd;
     pthread_mutex_unlock(&ipc->mu);
     pthread_mutex_unlock(&ipc->write_mu);
+#endif
 
     char init_id[37];
     random_uuid(init_id);
@@ -556,17 +744,28 @@ static void ipc_run_session(IpcClient *ipc, bool *out_ever_connected) {
 cleanup:
     pthread_mutex_lock(&ipc->write_mu);
     pthread_mutex_lock(&ipc->mu);
+#ifdef _WIN32
+    HANDLE close_h = ipc->win_pipe;
+    ipc->win_pipe = INVALID_HANDLE_VALUE;
+#else
     int close_fd = ipc->sock_fd;
     ipc->sock_fd = -1;
+#endif
     ipc->ready = false;
     ipc->client_id[0] = '\0';
     atomic_store(&ipc->connected_flag, false);
     ipc_fail_all_pending_locked(ipc);
     pthread_cond_broadcast(&ipc->ready_cond);
     pthread_mutex_unlock(&ipc->mu);
+#ifdef _WIN32
+    if (close_h != INVALID_HANDLE_VALUE) {
+        CloseHandle(close_h);
+    }
+#else
     if (close_fd >= 0) {
         close(close_fd);
     }
+#endif
     pthread_mutex_unlock(&ipc->write_mu);
 }
 
@@ -650,8 +849,17 @@ IpcClient *ipc_create(const char *sock_path,
     ipc->sock_fd = -1;
     ipc->wake_pipe[0] = -1;
     ipc->wake_pipe[1] = -1;
+#ifdef _WIN32
+    ipc->win_pipe = INVALID_HANDLE_VALUE;
+    ipc->win_wake_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!ipc->win_wake_event) {
+        free(ipc);
+        return NULL;
+    }
+#endif
     atomic_init(&ipc->connected_flag, false);
 
+#ifndef _WIN32
     if (pipe(ipc->wake_pipe) != 0) {
         free(ipc);
         return NULL;
@@ -660,6 +868,7 @@ IpcClient *ipc_create(const char *sock_path,
     (void)set_cloexec(ipc->wake_pipe[1]);
     (void)set_nonblock(ipc->wake_pipe[0]);
     (void)set_nonblock(ipc->wake_pipe[1]);
+#endif
 
     pthread_mutex_init(&ipc->write_mu, NULL);
     pthread_mutex_init(&ipc->mu, NULL);
@@ -686,6 +895,11 @@ void ipc_start(IpcClient *ipc) {
         return;
     }
     ipc->stop_requested = false;
+#ifdef _WIN32
+    if (ipc->win_wake_event != NULL) {
+        (void)ResetEvent(ipc->win_wake_event);
+    }
+#endif
     ipc->running = true;
     if (pthread_create(&ipc->thread, NULL, ipc_thread_main, ipc) != 0) {
         ipc->running = false;
@@ -700,10 +914,16 @@ void ipc_stop(IpcClient *ipc) {
     pthread_mutex_lock(&ipc->mu);
     bool was_running = ipc->running;
     ipc->stop_requested = true;
+#ifdef _WIN32
+    if (ipc->win_pipe != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(ipc->win_pipe, NULL);
+    }
+#else
     int fd = ipc->sock_fd;
     if (fd >= 0) {
         (void)shutdown(fd, SHUT_RDWR);
     }
+#endif
     ipc_fail_all_pending_locked(ipc);
     pthread_cond_broadcast(&ipc->ready_cond);
     pthread_mutex_unlock(&ipc->mu);
@@ -726,12 +946,19 @@ void ipc_destroy(IpcClient *ipc) {
         return;
     }
     ipc_stop(ipc);
+#ifdef _WIN32
+    if (ipc->win_wake_event != NULL) {
+        CloseHandle(ipc->win_wake_event);
+        ipc->win_wake_event = NULL;
+    }
+#else
     if (ipc->wake_pipe[0] >= 0) {
         close(ipc->wake_pipe[0]);
     }
     if (ipc->wake_pipe[1] >= 0) {
         close(ipc->wake_pipe[1]);
     }
+#endif
     pthread_cond_destroy(&ipc->ready_cond);
     pthread_mutex_destroy(&ipc->mu);
     pthread_mutex_destroy(&ipc->write_mu);

@@ -16,7 +16,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <openssl/evp.h>
 
@@ -2756,11 +2758,19 @@ bool ct_fork_file(const char *path, const char *source_id, const char *title,
 
     char final_path[PATH_MAX];
     snprintf(final_path, sizeof(final_path), "%s/%s.jsonl", dir, out_child);
+#ifdef _WIN32
+    if (!write_ok || !MoveFileExA(tmp_path, final_path, 0)) {
+        unlink(tmp_path);
+        snprintf(err_buf, err_cap, "Could not save forked transcript");
+        return false;
+    }
+#else
     if (!write_ok || link(tmp_path, final_path) != 0) {
         unlink(tmp_path);
         snprintf(err_buf, err_cap, "Could not save forked transcript");
         return false;
     }
     unlink(tmp_path);
+#endif
     return true;
 }

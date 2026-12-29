@@ -2,7 +2,7 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
-#else
+#elif !defined(_WIN32)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif
@@ -17,10 +17,19 @@
 #include "monocypher.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN 1
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/random.h>
@@ -237,7 +246,18 @@ MdStatus md_random_bytes(uint8_t *buf, size_t len) {
     if (!buf) {
         return MD_ERR_INVALID_ARG;
     }
-#if defined(__APPLE__) || defined(__ANDROID__)
+#if defined(_WIN32)
+    size_t off = 0u;
+    while (off < len) {
+        ULONG chunk = (len - off > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (ULONG)(len - off);
+        NTSTATUS status = BCryptGenRandom(NULL, buf + off, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if (status != 0) {
+            return MD_ERR_IO;
+        }
+        off += (size_t)chunk;
+    }
+    return MD_OK;
+#elif defined(__APPLE__) || defined(__ANDROID__)
     arc4random_buf(buf, len);
     return MD_OK;
 #else

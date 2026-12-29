@@ -11,19 +11,29 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/sha.h>
+#ifndef _WIN32
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#else
+#include <signal.h>
+#endif
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 #define MAX_ADDRS 32u
 #define MAX_RECOVERY_PEERS 16u
@@ -487,7 +497,15 @@ static int run_ssh_cmd(
 #endif
 
     pid_t pid = 0;
+#ifdef _WIN32
+    const char *ssh_bin = "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+    if (access(ssh_bin, F_OK) != 0) {
+        ssh_bin = "ssh.exe";
+    }
+    int rc = posix_spawn(&pid, ssh_bin, &actions, &attr, argv, environ);
+#else
     int rc = posix_spawn(&pid, "/usr/bin/ssh", &actions, &attr, argv, environ);
+#endif
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&actions);
     if (rc != 0) {
@@ -707,13 +725,58 @@ static void *recover_thread_main(void *arg) {
 
 /* --- Upload path normalization (matching uploads.go + ops.go checkUploads) --- */
 
+#ifdef _WIN32
+static bool hub_path_is_sep(char c) {
+    return c == '/' || c == '\\';
+}
+#endif
+
+static bool hub_path_is_abs(const char *p) {
+    if (!p || p[0] == '\0') {
+        return false;
+    }
+    if (p[0] == '/') {
+        return true;
+    }
+#ifdef _WIN32
+    if (isalpha((unsigned char)p[0]) && p[1] == ':' && hub_path_is_sep(p[2])) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+static bool hub_dir_eq(const char *a, size_t alen, const char *b) {
+    size_t blen = strlen(b);
+    if (alen != blen) {
+        return false;
+    }
+#ifdef _WIN32
+    for (size_t i = 0u; i < alen; i++) {
+        char ca = (a[i] == '\\') ? '/' : (char)tolower((unsigned char)a[i]);
+        char cb = (b[i] == '\\') ? '/' : (char)tolower((unsigned char)b[i]);
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return memcmp(a, b, alen) == 0;
+#endif
+}
+
 static bool check_upload_path(const char *home_dir, const char *path, char *err_buf, size_t err_cap) {
-    if (!path || path[0] != '/') {
+    if (!hub_path_is_abs(path)) {
         (void)snprintf(err_buf, err_cap, "File Is Not An Upload");
         return false;
     }
     size_t plen = strlen(path);
-    if (strstr(path, "/../") != NULL || (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0)) {
+    if (strstr(path, "/../") != NULL || (plen >= 3u && strcmp(path + plen - 3u, "/..") == 0)
+#ifdef _WIN32
+        || strstr(path, "\\..\\") != NULL || strstr(path, "\\../") != NULL || strstr(path, "/..\\") != NULL ||
+        (plen >= 3u && strcmp(path + plen - 3u, "\\..") == 0)
+#endif
+    ) {
         (void)snprintf(err_buf, err_cap, "File Is Not An Upload");
         return false;
     }
@@ -724,13 +787,19 @@ static bool check_upload_path(const char *home_dir, const char *path, char *err_
         return false;
     }
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+    }
+#endif
     if (!slash || slash == path) {
         (void)snprintf(err_buf, err_cap, "File Is Not An Upload");
         return false;
     }
     size_t dir_len = (size_t)(slash - path);
     const char *base = slash + 1;
-    if (dir_len != strlen(upload_dir) || memcmp(path, upload_dir, dir_len) != 0) {
+    if (!hub_dir_eq(path, dir_len, upload_dir)) {
         (void)snprintf(err_buf, err_cap, "File Is Not An Upload");
         return false;
     }
@@ -1403,6 +1472,9 @@ static char *build_hello_locked(
     yyjson_mut_obj_add_bool(doc, root, "heartbeat", true);
 #ifdef __APPLE__
     yyjson_mut_obj_add_str(doc, root, "platform", "darwin");
+    bool has_clipboard = true;
+#elif defined(_WIN32)
+    yyjson_mut_obj_add_str(doc, root, "platform", "windows");
     bool has_clipboard = true;
 #else
     yyjson_mut_obj_add_str(doc, root, "platform", "linux");

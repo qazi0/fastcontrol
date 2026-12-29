@@ -6,25 +6,30 @@
 
 #include "types.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/rand.h>
-#include <poll.h>
-#include <pwd.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <poll.h>
+#include <pwd.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
-
 extern char **environ;
+#endif
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static int g_sig_pipe[2] = {-1, -1};
@@ -39,7 +44,40 @@ static void handle_signal(int sig) {
     }
 }
 
+#ifdef _WIN32
+static BOOL WINAPI win32_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            handle_signal(SIGINT);
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+#endif
+
 static void detect_home_dir(char *out, size_t cap) {
+#ifdef _WIN32
+    const char *env_home = getenv("USERPROFILE");
+    if (!env_home || env_home[0] == '\0') {
+        env_home = getenv("HOME");
+    }
+    if (env_home && env_home[0] != '\0') {
+        (void)snprintf(out, cap, "%s", env_home);
+        return;
+    }
+    const char *hd = getenv("HOMEDRIVE");
+    const char *hp = getenv("HOMEPATH");
+    if (hd && hd[0] != '\0' && hp && hp[0] != '\0') {
+        (void)snprintf(out, cap, "%s%s", hd, hp);
+        return;
+    }
+    const char *tmp = getenv("TEMP");
+    (void)snprintf(out, cap, "%s", (tmp && tmp[0] != '\0') ? tmp : ".");
+#else
     const char *env_home = getenv("HOME");
     if (env_home && env_home[0] != '\0') {
         (void)snprintf(out, cap, "%s", env_home);
@@ -51,6 +89,7 @@ static void detect_home_dir(char *out, size_t cap) {
         return;
     }
     (void)snprintf(out, cap, "/tmp");
+#endif
 }
 
 static void trim_str_inplace(char *s) {
@@ -136,6 +175,23 @@ static void detect_host_name(char *out, size_t cap) {
             return;
         }
     }
+#elif defined(_WIN32)
+    DWORD comp_len = (DWORD)(cap > 1u ? cap - 1u : 0u);
+    if (comp_len > 0u && GetComputerNameExA(ComputerNameDnsHostname, out, &comp_len)) {
+        out[comp_len] = '\0';
+        trim_str_inplace(out);
+        if (out[0] != '\0') {
+            return;
+        }
+    }
+    const char *cname = getenv("COMPUTERNAME");
+    if (cname && cname[0] != '\0') {
+        (void)snprintf(out, cap, "%s", cname);
+        trim_str_inplace(out);
+        if (out[0] != '\0') {
+            return;
+        }
+    }
 #endif
     if (gethostname(out, cap) == 0) {
         out[cap - 1u] = '\0';
@@ -154,7 +210,7 @@ static bool load_or_create_token(const char *path, char *out_tok, size_t out_cap
         return false;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd >= 0) {
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
@@ -299,7 +355,11 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
     detect_home_dir(cfg->home_dir, sizeof(cfg->home_dir));
     detect_host_name(cfg->host_name, sizeof(cfg->host_name));
     (void)snprintf(cfg->token_file, sizeof(cfg->token_file), "%s/.fastcontrol/token", cfg->home_dir);
+#ifdef _WIN32
+    (void)snprintf(cfg->ipc_path, sizeof(cfg->ipc_path), "\\\\.\\pipe\\codex-ipc");
+#else
     (void)snprintf(cfg->ipc_path, sizeof(cfg->ipc_path), "%s/.codex/ipc/ipc.sock", cfg->home_dir);
+#endif
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -504,6 +564,18 @@ static size_t split_bind_spec(const char *spec, char out_ips[][64], size_t max_i
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    {
+        HANDLE self_proc = GetCurrentProcess();
+        (void)SetPriorityClass(self_proc, PROCESS_MODE_BACKGROUND_END);
+        DWORD cur_prio = GetPriorityClass(self_proc);
+        if (cur_prio == BELOW_NORMAL_PRIORITY_CLASS || cur_prio == IDLE_PRIORITY_CLASS) {
+            (void)SetPriorityClass(self_proc, NORMAL_PRIORITY_CLASS);
+        }
+    }
+    (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    fc_win32_net_init();
+#endif
     RelayConfig cfg;
     bool show_help = false;
     if (!parse_cli(argc, argv, &cfg, &show_help)) {
@@ -515,7 +587,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef SIGPIPE
     (void)signal(SIGPIPE, SIG_IGN);
+#endif
 
     /* One-shot CLI modes */
     if (cfg.mode_pair) {
@@ -594,6 +668,19 @@ int main(int argc, char **argv) {
     }
 
     /* Server mode */
+#ifdef _WIN32
+    if (fc_wakeup_pipe(g_sig_pipe) == 0) {
+        (void)fcntl(g_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(g_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+        int fl0 = fcntl(g_sig_pipe[0], F_GETFL, 0);
+        int fl1 = fcntl(g_sig_pipe[1], F_GETFL, 0);
+        if (fl0 >= 0) (void)fcntl(g_sig_pipe[0], F_SETFL, fl0 | O_NONBLOCK);
+        if (fl1 >= 0) (void)fcntl(g_sig_pipe[1], F_SETFL, fl1 | O_NONBLOCK);
+    }
+    (void)SetConsoleCtrlHandler(win32_ctrl_handler, TRUE);
+    (void)signal(SIGINT, handle_signal);
+    (void)signal(SIGTERM, handle_signal);
+#else
     if (pipe(g_sig_pipe) == 0) {
         (void)fcntl(g_sig_pipe[0], F_SETFD, FD_CLOEXEC);
         (void)fcntl(g_sig_pipe[1], F_SETFD, FD_CLOEXEC);
@@ -609,6 +696,7 @@ int main(int argc, char **argv) {
     sigemptyset(&sa.sa_mask);
     (void)sigaction(SIGINT, &sa, NULL);
     (void)sigaction(SIGTERM, &sa, NULL);
+#endif
 
     if (!load_or_create_token(cfg.token_file, cfg.token, sizeof(cfg.token))) {
         fprintf(stderr, "fastcontrol: failed to load or write token file %s\n", cfg.token_file);
@@ -826,7 +914,11 @@ int main(int argc, char **argv) {
                     (void)r;
                 }
             } else {
+#ifdef _WIN32
+                Sleep(100);
+#else
                 pause();
+#endif
             }
         }
     }

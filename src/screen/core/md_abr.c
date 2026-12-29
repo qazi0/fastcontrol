@@ -57,7 +57,7 @@ void md_abr_init(MdAbrController *abr,
     abr->path_kind = path_kind;
     abr->preset = preset;
     abr->configured_max_kbps = max_bitrate_kbps;
-    abr->base_fps = (target_fps >= 15u && target_fps <= 120u) ? (uint32_t)target_fps : 60u;
+    abr->base_fps = (target_fps >= 15u && target_fps <= 144u) ? (uint32_t)target_fps : 60u;
     abr->target_fps = abr->base_fps;
     abr->target_kbps = (path_kind == MD_PATH_TAILSCALE || path_kind == MD_PATH_UNKNOWN)
                          ? 6000u
@@ -94,7 +94,7 @@ void md_abr_set_stream_config(MdAbrController *abr, const MdStreamConfig *cfg) {
     }
     abr->preset = cfg->preset;
     abr->configured_max_kbps = cfg->max_bitrate_kbps;
-    if (cfg->target_fps >= 15u && cfg->target_fps <= 120u) {
+    if (cfg->target_fps >= 15u && cfg->target_fps <= 144u) {
         abr->base_fps = cfg->target_fps;
         if (abr->target_fps > abr->base_fps) {
             abr->target_fps = abr->base_fps;

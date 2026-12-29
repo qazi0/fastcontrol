@@ -10,26 +10,32 @@
 
 #include "types.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <openssl/sha.h>
 #include <openssl/ssl.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
+#endif
+
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 extern bool net_is_loopback_ip(const char *ip);
 extern void ws_serve_connection_ex(
@@ -529,7 +535,7 @@ static void handle_pairing_get(Hub *hub, const HttpRequest *req, HttpResponse *r
     yyjson_mut_obj_add_bool(doc, caps, "agents", true);
     yyjson_mut_obj_add_bool(doc, caps, "screen", has_screen);
     yyjson_mut_obj_add_bool(doc, caps, "voice", speech_available(sp) || host_freefall_available());
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     yyjson_mut_obj_add_bool(doc, caps, "clipboard", true);
 #else
     yyjson_mut_obj_add_bool(doc, caps, "clipboard", false);
@@ -725,8 +731,16 @@ static bool write_all_http_fd(int fd, const void *buf, size_t len) {
 static int open_voice_upload_temp_file(Hub *hub, char out_path[768]) {
     out_path[0] = '\0';
     const RelayConfig *cfg = hub ? hub_config(hub) : NULL;
-    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : getenv("HOME");
+    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : NULL;
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+    if (!home || !home[0]) home = getenv("HOME");
+    if (!home || !home[0]) home = getenv("TEMP");
+    if (!home || !home[0]) home = ".";
+#else
+    if (!home || !home[0]) home = getenv("HOME");
     if (!home || !home[0]) home = "/tmp";
+#endif
 
     char fc_dir[640];
     snprintf(fc_dir, sizeof(fc_dir), "%s/.fastcontrol", home);
@@ -742,7 +756,7 @@ static int open_voice_upload_temp_file(Hub *hub, char out_path[768]) {
         out_path[0] = '\0';
         return -1;
     }
-    int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY, 0600);
     if (fd < 0) {
         out_path[0] = '\0';
         return -1;
@@ -990,7 +1004,11 @@ static void *conn_worker_main(void *arg) {
         if (!ssl) {
             goto done;
         }
+#ifdef _WIN32
+        SSL_set_fd(ssl, (int)fc_win_fd_to_socket(fd));
+#else
         SSL_set_fd(ssl, fd);
+#endif
         uint64_t hs_deadline = monotonic_ms() + HEADER_READ_DEADLINE_MS;
         for (;;) {
             int ar = SSL_accept(ssl);
@@ -2151,7 +2169,9 @@ RelayStatus http_server_start(
         return STATUS_ERR_INVALID;
     }
     *out_srv = NULL;
+#ifdef SIGPIPE
     (void)signal(SIGPIPE, SIG_IGN);
+#endif
 
     HttpServer *srv = (HttpServer *)calloc(1, sizeof(*srv));
     if (!srv) {
@@ -2170,7 +2190,11 @@ RelayStatus http_server_start(
         srv->slots[s].fd = -1;
     }
 
+#ifdef _WIN32
+    if (fc_wakeup_pipe(srv->stop_pipe) != 0) {
+#else
     if (pipe(srv->stop_pipe) != 0) {
+#endif
         pthread_cond_destroy(&srv->conn_cv);
         pthread_mutex_destroy(&srv->conn_mu);
         free(srv);

@@ -6,27 +6,29 @@
 #include "antigravity_internal.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <malloc/malloc.h>
@@ -34,7 +36,9 @@
 
 #include <openssl/evp.h>
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 /* --- Constants --- */
 
@@ -1024,14 +1028,23 @@ static bool u_line_may_match(const char *line, size_t len, uint8_t provider) {
 
 static void *u_mmap_alloc(size_t sz) {
     if (sz == 0) sz = 4096u;
+#ifdef _WIN32
+    return VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
     void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return (p == MAP_FAILED) ? NULL : p;
+#endif
 }
 
 static void u_mmap_free(void *p, size_t sz) {
     if (!p) return;
+#ifdef _WIN32
+    (void)sz;
+    (void)VirtualFree(p, 0, MEM_RELEASE);
+#else
     if (sz == 0) sz = 4096u;
     (void)munmap(p, sz);
+#endif
 }
 
 typedef struct UMmapLineBuf {
@@ -2122,7 +2135,13 @@ static void u_init_empty_report(UsageReport *r, const char *host_name, time_t no
     snprintf(r->host, sizeof(r->host), "%s", host_name ? host_name : "");
     snprintf(r->day, sizeof(r->day), "%04d-%02d-%02d",
              lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+#ifdef _WIN32
+    if (strftime(r->zone, sizeof(r->zone), "%Z", &lt) == 0) {
+        snprintf(r->zone, sizeof(r->zone), "UTC");
+    }
+#else
     snprintf(r->zone, sizeof(r->zone), "%s", lt.tm_zone ? lt.tm_zone : "UTC");
+#endif
     r->updated_at = (int64_t)now;
     r->provider_count = USAGE_PROVIDER_COUNT;
     r->providers[0].provider = "codex";
@@ -2583,7 +2602,13 @@ static yyjson_doc *u_fetch_quota_json(UsageManager *um, const char *url,
     };
     StrBuf resp;
     strbuf_init(&resp);
+#ifdef _WIN32
+    const char *curl_bin = "C:\\Windows\\System32\\curl.exe";
+    if (access(curl_bin, F_OK) != 0) curl_bin = "curl.exe";
+    bool ok = u_spawn_capture(um, curl_bin, argv, headers, strlen(headers), 22000, &resp);
+#else
     bool ok = u_spawn_capture(um, "/usr/bin/curl", argv, headers, strlen(headers), 22000, &resp);
+#endif
     if (!ok) {
         strbuf_free(&resp);
         snprintf(err_buf, err_cap,
@@ -2601,6 +2626,10 @@ static yyjson_doc *u_fetch_quota_json(UsageManager *um, const char *url,
 }
 
 static yyjson_doc *u_read_claude_keychain(UsageManager *um) {
+#ifndef __APPLE__
+    (void)um;
+    return NULL;
+#else
     char *argv[] = {
         (char *)"security",
         (char *)"find-generic-password",
@@ -2623,6 +2652,7 @@ static yyjson_doc *u_read_claude_keychain(UsageManager *um) {
         return NULL;
     }
     return doc;
+#endif
 }
 
 static bool u_parse_quota_window(const char *label, yyjson_val *val, int64_t minutes,
@@ -3022,6 +3052,26 @@ static bool u_find_in_path(const char *name, char *out_path, size_t out_cap) {
     const char *path_env = getenv("PATH");
     if (!path_env || path_env[0] == '\0') return false;
     const char *p = path_env;
+#ifdef _WIN32
+    static const char *const kExts[] = {"", ".exe", ".cmd", ".bat"};
+    while (*p != '\0') {
+        const char *sep = strchr(p, ';');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        while (dlen > 0u && (p[dlen - 1u] == '\\' || p[dlen - 1u] == '/')) dlen--;
+        if (dlen > 0u && dlen + strlen(name) + 8u < out_cap) {
+            for (size_t ei = 0u; ei < sizeof(kExts) / sizeof(kExts[0]); ei++) {
+                char cand[PATH_MAX];
+                int n = snprintf(cand, sizeof(cand), "%.*s\\%s%s", (int)dlen, p, name, kExts[ei]);
+                if (n > 0 && (size_t)n < sizeof(cand) && u_is_regular_exec(cand)) {
+                    snprintf(out_path, out_cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+#else
     while (*p != '\0') {
         const char *colon = strchr(p, ':');
         size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
@@ -3036,6 +3086,7 @@ static bool u_find_in_path(const char *name, char *out_path, size_t out_cap) {
         if (!colon) break;
         p = colon + 1;
     }
+#endif
     return false;
 }
 
@@ -3046,7 +3097,11 @@ static bool u_find_grok_binary(const char *home_dir, const char *grok_root,
 
     const char *env_bin = getenv("GROK_BIN");
     if (u_str_has_non_ws(env_bin)) {
-        if (strchr(env_bin, '/') != NULL) {
+        if (strchr(env_bin, '/') != NULL
+#ifdef _WIN32
+            || strchr(env_bin, '\\') != NULL
+#endif
+        ) {
             if (u_is_regular_exec(env_bin)) {
                 snprintf(out_path, out_cap, "%s", env_bin);
                 return true;
@@ -3059,10 +3114,17 @@ static bool u_find_grok_binary(const char *home_dir, const char *grok_root,
         return true;
     }
     if (home_dir && home_dir[0] != '\0') {
+#ifdef _WIN32
+        snprintf(out_path, out_cap, "%s\\.local\\bin\\grok.exe", home_dir);
+        if (u_is_regular_exec(out_path)) return true;
+        snprintf(out_path, out_cap, "%s\\.grok\\bin\\grok.exe", home_dir);
+        if (u_is_regular_exec(out_path)) return true;
+#else
         snprintf(out_path, out_cap, "%s/.local/bin/grok", home_dir);
         if (u_is_regular_exec(out_path)) return true;
         snprintf(out_path, out_cap, "%s/.grok/bin/grok", home_dir);
         if (u_is_regular_exec(out_path)) return true;
+#endif
     }
     if (grok_root && grok_root[0] != '\0') {
         snprintf(out_path, out_cap, "%s/bin/grok", grok_root);

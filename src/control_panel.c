@@ -72,10 +72,24 @@ static bool normalize_stt_provider(const char *in, char out[24]) {
     return false;
 }
 
+static const char *cp_fallback_home(void) {
+#ifdef _WIN32
+    const char *h = getenv("USERPROFILE");
+    if (h && h[0]) return h;
+    h = getenv("HOME");
+    if (h && h[0]) return h;
+    h = getenv("TEMP");
+    if (h && h[0]) return h;
+    return ".";
+#else
+    const char *h = getenv("HOME");
+    return (h && h[0]) ? h : "/tmp";
+#endif
+}
+
 static void settings_file_path(Hub *hub, char *out, size_t cap) {
     const RelayConfig *cfg = hub ? hub_config(hub) : NULL;
-    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : getenv("HOME");
-    if (!home || !home[0]) home = "/tmp";
+    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : cp_fallback_home();
     snprintf(out, cap, "%s/.fastcontrol/host-settings.json", home);
 }
 
@@ -127,7 +141,7 @@ static void save_host_settings(Hub *hub, const HostSettings *s) {
     settings_file_path(hub, path, sizeof(path));
 
     const RelayConfig *cfg = hub_config(hub);
-    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : getenv("HOME");
+    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : cp_fallback_home();
     if (home && home[0]) {
         char dir[640];
         snprintf(dir, sizeof(dir), "%s/.fastcontrol", home);
@@ -236,7 +250,7 @@ char *control_panel_build_json(Hub *hub, size_t *out_len) {
     bool pk_ready = speech_parakeet_ready(sp);
     bool wh_ready = speech_whisper_ready(sp);
     bool clip_avail = false;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
     clip_avail = true;
 #endif
 
@@ -245,6 +259,8 @@ char *control_panel_build_json(Hub *hub, size_t *out_len) {
     yyjson_mut_obj_add_strcpy(doc, root, "host", (cfg && cfg->host_name[0]) ? cfg->host_name : "Host");
 #ifdef __APPLE__
     yyjson_mut_obj_add_str(doc, root, "platform", "darwin");
+#elif defined(_WIN32)
+    yyjson_mut_obj_add_str(doc, root, "platform", "windows");
 #else
     yyjson_mut_obj_add_str(doc, root, "platform", "linux");
 #endif
@@ -620,7 +636,11 @@ void handle_screen_bootstrap_post(Hub *hub, const HttpRequest *req, HttpResponse
     yyjson_mut_obj_add_uint(doc, root, "udpPort", udp_port);
     yyjson_mut_obj_add_strcpy(doc, root, "hostX25519Pk", host_x);
     yyjson_mut_obj_add_strcpy(doc, root, "hostEd25519Pk", host_ed);
+#ifdef _WIN32
+    yyjson_mut_obj_add_strcpy(doc, root, "hostName", (cfg && cfg->host_name[0]) ? cfg->host_name : "Windows");
+#else
     yyjson_mut_obj_add_strcpy(doc, root, "hostName", (cfg && cfg->host_name[0]) ? cfg->host_name : "Mac");
+#endif
 
     yyjson_mut_val *ep_arr = yyjson_mut_arr(doc);
     for (size_t i = 0u; i < ep_count; ++i) {
@@ -634,7 +654,11 @@ void handle_screen_bootstrap_post(Hub *hub, const HttpRequest *req, HttpResponse
     yyjson_mut_obj_add_str(doc, root, "codec", "hevc");
     yyjson_mut_obj_add_uint(doc, root, "displayWidth", sm.width ? sm.width : 1920u);
     yyjson_mut_obj_add_uint(doc, root, "displayHeight", sm.height ? sm.height : 1080u);
+#ifdef _WIN32
+    yyjson_mut_obj_add_uint(doc, root, "maxFps", 144u);
+#else
     yyjson_mut_obj_add_uint(doc, root, "maxFps", 120u);
+#endif
 
     yyjson_mut_val *perms = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_bool(doc, perms, "screenRecording", sm.perm_screen_recording);

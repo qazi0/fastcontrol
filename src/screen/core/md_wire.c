@@ -2,7 +2,7 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
-#else
+#elif !defined(_WIN32)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif
@@ -14,8 +14,12 @@
 #include "screen/md_wire.h"
 #include "md_endian.h"
 
+#if defined(_WIN32)
+#include "fc_win32_compat.h"
+#else
 #include <string.h>
 #include <time.h>
+#endif
 
 #define MD_NACK_WIRE_LEN        16u
 #define MD_HS_INIT_BASE_LEN     34u
@@ -50,6 +54,41 @@ const char *md_status_str(MdStatus status) {
     }
 }
 
+#if defined(_WIN32)
+static INIT_ONCE g_md_qpc_once = INIT_ONCE_STATIC_INIT;
+static LARGE_INTEGER g_md_qpc_freq;
+
+static BOOL CALLBACK md_qpc_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    QueryPerformanceFrequency(&g_md_qpc_freq);
+    if (g_md_qpc_freq.QuadPart <= 0) {
+        g_md_qpc_freq.QuadPart = 10000000LL;
+    }
+    return TRUE;
+}
+
+uint64_t md_now_us(void) {
+    InitOnceExecuteOnce(&g_md_qpc_once, md_qpc_init_cb, NULL, NULL);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    uint64_t freq = (uint64_t)g_md_qpc_freq.QuadPart;
+    uint64_t counts = (now.QuadPart > 0) ? (uint64_t)now.QuadPart : 0u;
+    return (counts / freq) * 1000000ULL + ((counts % freq) * 1000000ULL) / freq;
+}
+
+uint64_t md_now_unix_s(void) {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    if (ticks < epoch_diff) {
+        return 0u;
+    }
+    return (ticks - epoch_diff) / 10000000ULL;
+}
+#else
 uint64_t md_now_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -68,6 +107,7 @@ uint64_t md_now_unix_s(void) {
     }
     return (uint64_t)ts.tv_sec;
 }
+#endif
 
 static bool md_valid_pkt_type(uint8_t pkt_type) {
     return pkt_type >= (uint8_t)MD_PKT_HANDSHAKE_INIT &&

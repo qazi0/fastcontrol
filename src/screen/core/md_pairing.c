@@ -2,7 +2,7 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
-#else
+#elif !defined(_WIN32)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif
@@ -13,6 +13,9 @@
 
 #include "qrcodegen.h"
 
+#if defined(_WIN32)
+#include "fc_win32_compat.h"
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -20,6 +23,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 static const char MD_B64URL_ALPHA[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -526,6 +530,100 @@ MdStatus md_qr_generate(const char *text,
 
 /* ---- Atomic 0600 file helpers ---- */
 
+#if defined(_WIN32)
+static wchar_t *md_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, need) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+
+static MdStatus md_atomic_write_0600(const char *path, const uint8_t *data, size_t len) {
+    if (!path || path[0] == '\0') {
+        return MD_ERR_INVALID_ARG;
+    }
+    uint8_t rand_bytes[8];
+    if (md_random_bytes(rand_bytes, sizeof(rand_bytes)) != MD_OK) {
+        return MD_ERR_IO;
+    }
+    uint64_t suffix = md_get_u64_le(rand_bytes);
+    char tmp_path[600];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%llu",
+                     path, (unsigned long long)suffix);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        return MD_ERR_BUFFER_TOO_SMALL;
+    }
+
+    wchar_t *wtmp = md_utf8_to_wide(tmp_path);
+    wchar_t *wdst = md_utf8_to_wide(path);
+    if (!wtmp || !wdst) {
+        free(wtmp);
+        free(wdst);
+        return MD_ERR_NOMEM;
+    }
+
+    HANDLE h = CreateFileW(wtmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(wtmp);
+        free(wdst);
+        return MD_ERR_IO;
+    }
+
+    MdStatus st = MD_OK;
+    size_t off = 0u;
+    while (off < len) {
+        DWORD chunk = (len - off > 0x7FFFFFFFu) ? 0x7FFFFFFFu : (DWORD)(len - off);
+        DWORD written = 0u;
+        if (!WriteFile(h, data + off, chunk, &written, NULL) || written == 0u) {
+            st = MD_ERR_IO;
+            break;
+        }
+        off += (size_t)written;
+    }
+    if (st == MD_OK && !FlushFileBuffers(h)) {
+        st = MD_ERR_IO;
+    }
+    if (!CloseHandle(h) && st == MD_OK) {
+        st = MD_ERR_IO;
+    }
+    if (st != MD_OK) {
+        (void)DeleteFileW(wtmp);
+        free(wtmp);
+        free(wdst);
+        return st;
+    }
+
+    BOOL moved = FALSE;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        moved = MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (moved) {
+            break;
+        }
+        DWORD err = GetLastError();
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        Sleep(5u);
+    }
+    if (!moved) {
+        (void)DeleteFileW(wtmp);
+        free(wtmp);
+        free(wdst);
+        return MD_ERR_IO;
+    }
+
+    free(wtmp);
+    free(wdst);
+    return MD_OK;
+}
+#else
 static MdStatus md_write_all_fd(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0u;
     while (off < len) {
@@ -599,6 +697,7 @@ static MdStatus md_atomic_write_0600(const char *path, const uint8_t *data, size
     }
     return MD_OK;
 }
+#endif
 
 static MdStatus md_read_file_bounded(const char *path,
                                      char *out_buf,

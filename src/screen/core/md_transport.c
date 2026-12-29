@@ -2,7 +2,7 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE 1
 #endif
-#else
+#elif !defined(_WIN32)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE 1
 #endif
@@ -13,6 +13,13 @@
 #include "md_endian.h"
 #include "md_internal.h"
 
+#if defined(_WIN32)
+#include "fc_win32_compat.h"
+#include <stdatomic.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +35,7 @@
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #define MD_RESUME_PROBE_DOMAIN   "machdesk-resume-probe-v1"
 #define MD_REAUTH_HINT_DOMAIN    "machdesk-reauth-hint-v1"
@@ -262,10 +270,27 @@ static void md_drain_wake(MdTransport *tr) {
 }
 
 static MdStatus md_open_udp_socket(uint16_t bind_port, int *out_fd, uint16_t *out_bound_port) {
+#if defined(_WIN32)
+    if (fc_win32_net_init() != 0) {
+        return MD_ERR_SOCKET;
+    }
+#endif
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
         return MD_ERR_SOCKET;
     }
+#if defined(_WIN32)
+    {
+        /* Belt-and-suspenders: suppress ICMP Port Unreachable -> WSAECONNRESET on UDP recvfrom. */
+        SOCKET raw_s = fc_win_fd_to_socket(fd);
+        if (raw_s != INVALID_SOCKET) {
+            BOOL disable_reset = FALSE;
+            DWORD bytes_ret = 0u;
+            (void)WSAIoctl(raw_s, SIO_UDP_CONNRESET, &disable_reset, sizeof(disable_reset),
+                           NULL, 0, &bytes_ret, NULL, NULL);
+        }
+    }
+#endif
     if (!md_set_nonblock(fd)) {
         close(fd);
         return MD_ERR_SOCKET;
@@ -328,6 +353,9 @@ static bool md_resolve_ipv4(const MdEndpoint *ep, struct sockaddr_in *out_addr) 
     if (!ep || ep->host[0] == '\0' || ep->port == 0u || !out_addr) {
         return false;
     }
+#if defined(_WIN32)
+    (void)fc_win32_net_init();
+#endif
     memset(out_addr, 0, sizeof(*out_addr));
     out_addr->sin_family = AF_INET;
     out_addr->sin_port = htons(ep->port);
@@ -2672,9 +2700,15 @@ static MdStatus md_transport_init_common(MdTransport *tr,
     }
     tr->locks_init = true;
 
+#if defined(_WIN32)
+    if (fc_wakeup_pipe(tr->wake_pipe) != 0) {
+        return MD_ERR_IO;
+    }
+#else
     if (pipe(tr->wake_pipe) != 0) {
         return MD_ERR_IO;
     }
+#endif
     (void)fcntl(tr->wake_pipe[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(tr->wake_pipe[1], F_SETFD, FD_CLOEXEC);
     if (!md_set_nonblock(tr->wake_pipe[0]) || !md_set_nonblock(tr->wake_pipe[1])) {
@@ -3128,6 +3162,9 @@ MdStatus md_transport_client_set_paths(MdTransport *tr,
     if (!tr || tr->is_host || (!paths && path_count > 0u) || path_count > MD_MAX_PATHS) {
         return MD_ERR_INVALID_ARG;
     }
+#if defined(_WIN32)
+    (void)fc_win32_net_init();
+#endif
     MdResolvedPath resolved[MD_MAX_PATHS];
     memset(resolved, 0, sizeof(resolved));
     size_t valid_count = 0u;

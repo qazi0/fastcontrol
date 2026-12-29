@@ -4,6 +4,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include "fc_win32_compat.h"
+#define STAT_MTIME_SEC(st)  ((int64_t)(st).st_mtime)
+#define STAT_MTIME_NSEC(st) ((int64_t)(st).st_mtime_nsec)
+#define SPAWN_ADDCHDIR(fa, dir) posix_spawn_file_actions_addchdir_np((fa), (dir))
+#else
 #include <strings.h>
 #include <pthread.h>
 
@@ -20,6 +26,7 @@
 #define STAT_MTIME_SEC(st)  ((int64_t)(st).st_mtim.tv_sec)
 #define STAT_MTIME_NSEC(st) ((int64_t)(st).st_mtim.tv_nsec)
 #define SPAWN_ADDCHDIR(fa, dir) posix_spawn_file_actions_addchdir_np((fa), (dir))
+#endif
 #endif
 
 #include "yyjson.h"

@@ -16,16 +16,18 @@
 #include <limits.h>
 #include <openssl/evp.h>
 #include <openssl/ssl.h>
-#include <poll.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <zlib.h>
+#endif
 
 #define WS_GUID "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 #define WS_HEARTBEAT_MS 20000u
@@ -901,7 +903,11 @@ void ws_serve_connection_ex(
     conn->wake_pipe[1] = -1;
     pthread_mutex_init(&conn->q_mu, NULL);
 
+#ifdef _WIN32
+    if (fc_wakeup_pipe(conn->wake_pipe) != 0) {
+#else
     if (pipe(conn->wake_pipe) != 0) {
+#endif
         pthread_mutex_destroy(&conn->q_mu);
         free(conn);
         return;

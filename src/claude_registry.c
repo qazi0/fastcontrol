@@ -6,7 +6,9 @@
 #include "types.h"
 
 #include <ctype.h>
+#ifndef _WIN32
 #include <dirent.h>
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <signal.h>
@@ -15,10 +17,14 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <sys/sysctl.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #endif
 
 /* --- Helpers --- */
@@ -171,6 +177,42 @@ bool claude_pid_info(pid_t pid, int64_t *out_start_sec, char *out_comm, size_t c
         snprintf(out_comm, comm_cap, "%s", kp.kp_proc.p_comm);
     }
     return true;
+#elif defined(_WIN32)
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!hp) {
+        return false;
+    }
+    FILETIME ft_create, ft_exit, ft_kernel, ft_user;
+    if (!GetProcessTimes(hp, &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        CloseHandle(hp);
+        return false;
+    }
+    ULARGE_INTEGER ui;
+    ui.LowPart = ft_create.dwLowDateTime;
+    ui.HighPart = ft_create.dwHighDateTime;
+    if (out_start_sec) {
+        const uint64_t kEpochDiff = 116444736000000000ULL;
+        *out_start_sec = (ui.QuadPart > kEpochDiff)
+                             ? (int64_t)((ui.QuadPart - kEpochDiff) / 10000000ULL)
+                             : 0;
+    }
+    if (out_comm && comm_cap > 0) {
+        char img_path[MAX_PATH];
+        DWORD img_len = (DWORD)sizeof(img_path);
+        if (QueryFullProcessImageNameA(hp, 0, img_path, &img_len) && img_len > 0) {
+            const char *base = strrchr(img_path, '\\');
+            const char *fslash = strrchr(img_path, '/');
+            if (fslash && (!base || fslash > base)) base = fslash;
+            base = base ? (base + 1) : img_path;
+            snprintf(out_comm, comm_cap, "%s", base);
+            size_t clen = strlen(out_comm);
+            if (clen > 4 && strcasecmp(out_comm + clen - 4, ".exe") == 0) {
+                out_comm[clen - 4] = '\0';
+            }
+        }
+    }
+    CloseHandle(hp);
+    return true;
 #else
     char stat_path[64];
     snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", (int)pid);
@@ -255,7 +297,11 @@ bool claude_pid_matches(pid_t pid, const char *proc_start_str, int64_t started_a
 }
 
 bool claude_pid_safe_to_signal(pid_t pid) {
+#ifdef _WIN32
+    if (pid <= 1 || pid == getpid()) return false;
+#else
     if (pid <= 1 || pid == getpid() || pid == getppid()) return false;
+#endif
     char comm[64] = {0};
     int64_t start_sec = 0;
     if (!claude_pid_info(pid, &start_sec, comm, sizeof(comm))) return false;

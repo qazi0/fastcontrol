@@ -21,16 +21,12 @@
 #include "types.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <openssl/evp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -39,11 +35,16 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
-
 extern char **environ;
+#endif
 
 #define GR_MAX_MEDIA 12u
 #define GR_OPEN_WINDOW_TURNS 40u
@@ -788,6 +789,26 @@ static bool gr_find_in_path(const char *name, char *out, size_t cap) {
     const char *path_env = getenv("PATH");
     if (!path_env || path_env[0] == '\0') return false;
     const char *p = path_env;
+#ifdef _WIN32
+    static const char *const kExts[] = {"", ".exe", ".cmd", ".bat"};
+    while (*p != '\0') {
+        const char *sep = strchr(p, ';');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        while (dlen > 0u && (p[dlen - 1u] == '\\' || p[dlen - 1u] == '/')) dlen--;
+        if (dlen > 0u && dlen + strlen(name) + 8u < cap) {
+            for (size_t ei = 0u; ei < sizeof(kExts) / sizeof(kExts[0]); ei++) {
+                char cand[PATH_MAX];
+                int n = snprintf(cand, sizeof(cand), "%.*s\\%s%s", (int)dlen, p, name, kExts[ei]);
+                if (n > 0 && (size_t)n < sizeof(cand) && gr_is_regular_exec(cand)) {
+                    (void)snprintf(out, cap, "%s", cand);
+                    return true;
+                }
+            }
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+#else
     while (*p != '\0') {
         const char *colon = strchr(p, ':');
         size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
@@ -802,6 +823,7 @@ static bool gr_find_in_path(const char *name, char *out, size_t cap) {
         if (!colon) break;
         p = colon + 1;
     }
+#endif
     return false;
 }
 
@@ -811,7 +833,11 @@ static bool gr_find_binary(const GrokManager *gr, char *out, size_t cap) {
 
     const char *env_bin = getenv("GROK_BIN");
     if (gr_str_has_non_ws(env_bin)) {
-        if (strchr(env_bin, '/') != NULL) {
+        if (strchr(env_bin, '/') != NULL
+#ifdef _WIN32
+            || strchr(env_bin, '\\') != NULL
+#endif
+        ) {
             if (gr_is_regular_exec(env_bin)) {
                 (void)snprintf(out, cap, "%s", env_bin);
                 return true;
@@ -822,10 +848,17 @@ static bool gr_find_binary(const GrokManager *gr, char *out, size_t cap) {
     }
     if (gr_find_in_path("grok", out, cap)) return true;
     if (gr && gr->home_dir[0] != '\0') {
+#ifdef _WIN32
+        (void)snprintf(out, cap, "%s\\.local\\bin\\grok.exe", gr->home_dir);
+        if (gr_is_regular_exec(out)) return true;
+        (void)snprintf(out, cap, "%s\\.grok\\bin\\grok.exe", gr->home_dir);
+        if (gr_is_regular_exec(out)) return true;
+#else
         (void)snprintf(out, cap, "%s/.local/bin/grok", gr->home_dir);
         if (gr_is_regular_exec(out)) return true;
         (void)snprintf(out, cap, "%s/.grok/bin/grok", gr->home_dir);
         if (gr_is_regular_exec(out)) return true;
+#endif
     }
     if (gr && gr->grok_home[0] != '\0') {
         (void)snprintf(out, cap, "%s/bin/grok", gr->grok_home);
@@ -6008,7 +6041,12 @@ static bool gr_build_prompt_params_json(
         for (size_t i = 0u; i < file_count; i++) {
             const char *fp = files[i];
             struct stat st;
-            if (!fp || fp[0] != '/' || lstat(fp, &st) != 0 || !S_ISREG(st.st_mode)) {
+            bool is_abs = (fp && (fp[0] == '/'
+#ifdef _WIN32
+                || (isalpha((unsigned char)fp[0]) && fp[1] == ':' && (fp[2] == '/' || fp[2] == '\\'))
+#endif
+            ));
+            if (!is_abs || lstat(fp, &st) != 0 || !S_ISREG(st.st_mode)) {
                 strbuf_free(&combined_text);
                 yyjson_mut_doc_free(doc);
                 if (err_buf) (void)snprintf(err_buf, err_cap, "Uploaded File Is Unavailable");
@@ -6030,7 +6068,12 @@ static bool gr_build_prompt_params_json(
     for (size_t i = 0u; i < image_count; i++) {
         const char *ip = images[i];
         struct stat st;
-        if (!ip || ip[0] != '/' || lstat(ip, &st) != 0 || !S_ISREG(st.st_mode) ||
+        bool is_abs = (ip && (ip[0] == '/'
+#ifdef _WIN32
+            || (isalpha((unsigned char)ip[0]) && ip[1] == ':' && (ip[2] == '/' || ip[2] == '\\'))
+#endif
+        ));
+        if (!is_abs || lstat(ip, &st) != 0 || !S_ISREG(st.st_mode) ||
             st.st_size <= 0 || (size_t)st.st_size > GR_MAX_IMAGE_BYTES) {
             yyjson_mut_doc_free(doc);
             if (err_buf) (void)snprintf(err_buf, err_cap, "Uploaded Image Is Too Large Or Unavailable");
@@ -6041,7 +6084,12 @@ static bool gr_build_prompt_params_json(
             char real_up[PATH_MAX], real_ip[PATH_MAX];
             if (realpath(uploads_dir, real_up) && realpath(ip, real_ip)) {
                 size_t ulen = strlen(real_up);
+#ifdef _WIN32
+                if (strncasecmp(real_ip, real_up, ulen) != 0 ||
+                    (real_ip[ulen] != '/' && real_ip[ulen] != '\\')) {
+#else
                 if (strncmp(real_ip, real_up, ulen) != 0 || real_ip[ulen] != '/') {
+#endif
                     yyjson_mut_doc_free(doc);
                     if (err_buf) (void)snprintf(err_buf, err_cap, "Uploaded Image Path Is Not Allowed");
                     return false;

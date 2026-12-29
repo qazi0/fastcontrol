@@ -11,30 +11,34 @@
 #include "types.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 #define BUNDLED_MODEL_NAME "ggml-base-q5_1.bin"
 #define BUNDLED_MODEL_BYTES 59707625LL
@@ -282,6 +286,31 @@ static bool find_ggml_model_in_dir(const char *dir, char out_path[512], char out
 static void find_whisper_runtime(const char *home_dir, char out_bin[512]) {
     out_bin[0] = '\0';
     char bundled[512];
+#ifdef _WIN32
+    int bn = snprintf(bundled, sizeof(bundled), "%s\\.fastcontrol\\speech\\whisper-cli.exe", home_dir);
+    if (bn > 0 && (size_t)bn < sizeof(bundled) && is_exec_file(bundled)) {
+        snprintf(out_bin, 512, "%s", bundled);
+        return;
+    }
+    const char *path_env = getenv("PATH");
+    if (path_env) {
+        const char *p = path_env;
+        while (*p != '\0') {
+            const char *sep = strchr(p, ';');
+            size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+            while (dlen > 0 && (p[dlen - 1] == '\\' || p[dlen - 1] == '/')) dlen--;
+            if (dlen > 0 && dlen + 20 < sizeof(bundled)) {
+                snprintf(bundled, sizeof(bundled), "%.*s\\whisper-cli.exe", (int)dlen, p);
+                if (is_exec_file(bundled)) {
+                    snprintf(out_bin, 512, "%s", bundled);
+                    return;
+                }
+            }
+            if (!sep) break;
+            p = sep + 1;
+        }
+    }
+#else
     int bn = snprintf(bundled, sizeof(bundled), "%s/.fastcontrol/speech/whisper-cli", home_dir);
     if (bn > 0 && (size_t)bn < sizeof(bundled) && is_exec_file(bundled)) {
         snprintf(out_bin, 512, "%s", bundled);
@@ -295,6 +324,7 @@ static void find_whisper_runtime(const char *home_dir, char out_bin[512]) {
         snprintf(out_bin, 512, "/usr/local/bin/whisper-cli");
         return;
     }
+#endif
 }
 
 static bool discover_whisper_runtime_and_model(
@@ -310,7 +340,11 @@ static bool discover_whisper_runtime_and_model(
     /* Priority A: Bundled whisper-cli + verified ggml-base-q5_1.bin */
     char bundled_bin[512];
     char bundled_model[512];
+#ifdef _WIN32
+    int bn = snprintf(bundled_bin, sizeof(bundled_bin), "%s\\.fastcontrol\\speech\\whisper-cli.exe", home_dir);
+#else
     int bn = snprintf(bundled_bin, sizeof(bundled_bin), "%s/.fastcontrol/speech/whisper-cli", home_dir);
+#endif
     int mn = snprintf(bundled_model, sizeof(bundled_model), "%s/.fastcontrol/models/%s", home_dir, BUNDLED_MODEL_NAME);
     if (bn > 0 && (size_t)bn < sizeof(bundled_bin) &&
         mn > 0 && (size_t)mn < sizeof(bundled_model) &&
@@ -511,6 +545,14 @@ static ParakeetSockStatus parakeet_query_socket(
     const atomic_int *stop_flag,
     StrBuf *out_reply
 ) {
+#ifdef _WIN32
+    (void)sock_path;
+    (void)request;
+    (void)read_timeout_ms;
+    (void)stop_flag;
+    (void)out_reply;
+    return PK_SOCK_CONNECT_FAIL;
+#else
     if (!sock_path || sock_path[0] == '\0' || !request) {
         return PK_SOCK_CONNECT_FAIL;
     }
@@ -683,6 +725,7 @@ static ParakeetSockStatus parakeet_query_socket(
     }
     strbuf_free(&raw);
     return PK_SOCK_DAEMON_ERR;
+#endif
 }
 
 static bool parakeet_daemon_is_warm(const char *sock_path) {
@@ -1210,7 +1253,11 @@ static RelayStatus install_model_worker(SpeechManager *sp, char *err_buf, size_t
         (void)fchmod(pfd, 0600);
         close(pfd);
 
+#ifdef _WIN32
+        char arg_curl[] = "C:\\Windows\\System32\\curl.exe";
+#else
         char arg_curl[] = "/usr/bin/curl";
+#endif
         char arg_fl[] = "-fL";
         char arg_s[] = "-sS";
         char arg_retry[] = "--retry";
@@ -1449,10 +1496,16 @@ SpeechManager *speech_create(const char *home_dir) {
     sp->parakeet_daemon_pid = -1;
     sp->stream_fd = -1;
 
-    const char *h = (home_dir && home_dir[0] != '\0') ? home_dir : getenv("HOME");
-    if (!h || h[0] == '\0') {
-        h = "/tmp";
-    }
+    const char *h = (home_dir && home_dir[0] != '\0') ? home_dir : NULL;
+#ifdef _WIN32
+    if (!h || h[0] == '\0') h = getenv("USERPROFILE");
+    if (!h || h[0] == '\0') h = getenv("HOME");
+    if (!h || h[0] == '\0') h = getenv("TEMP");
+    if (!h || h[0] == '\0') h = ".";
+#else
+    if (!h || h[0] == '\0') h = getenv("HOME");
+    if (!h || h[0] == '\0') h = "/tmp";
+#endif
     snprintf(sp->home_dir, sizeof(sp->home_dir), "%s", h);
     snprintf(sp->parakeet_sock, sizeof(sp->parakeet_sock), "%s/.fastcontrol/parakeet_ane.sock", sp->home_dir);
 

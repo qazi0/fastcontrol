@@ -13,13 +13,17 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <pwd.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #define MAX_AUDIO_BYTES (128u * 1024u * 1024u)
 
@@ -53,6 +57,29 @@ static void set_text_error(HttpResponse *resp, int status, const char *msg, cons
     }
 }
 
+static bool files_is_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+static bool files_is_abs_path(const char *p) {
+    if (!p || p[0] == '\0') {
+        return false;
+    }
+    if (p[0] == '/') {
+        return true;
+    }
+#ifdef _WIN32
+    if (isalpha((unsigned char)p[0]) && p[1] == ':' && files_is_sep(p[2])) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 static bool mkdir_p(const char *path, mode_t mode) {
     if (!path || path[0] == '\0') {
         return false;
@@ -63,16 +90,31 @@ static bool mkdir_p(const char *path, mode_t mode) {
         return false;
     }
     memcpy(tmp, path, len + 1);
-    while (len > 1 && tmp[len - 1] == '/') {
+    while (len > 1 && files_is_sep(tmp[len - 1])) {
+#ifdef _WIN32
+        if (len == 3 && tmp[1] == ':') {
+            break;
+        }
+#endif
         tmp[--len] = '\0';
     }
-    for (char *p = tmp + 1; *p != '\0'; p++) {
-        if (*p == '/') {
+    char *start = tmp + 1;
+#ifdef _WIN32
+    if (len >= 2 && tmp[1] == ':') {
+        if (len == 2 || (len == 3 && files_is_sep(tmp[2]))) {
+            return true;
+        }
+        start = tmp + 3;
+    }
+#endif
+    for (char *p = start; *p != '\0'; p++) {
+        if (files_is_sep(*p)) {
+            char saved = *p;
             *p = '\0';
             if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
                 return false;
             }
-            *p = '/';
+            *p = saved;
         }
     }
     if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
@@ -83,11 +125,15 @@ static bool mkdir_p(const char *path, mode_t mode) {
 
 /* Open non-blocking first to avoid blocking on FIFOs/pipes, verify S_ISREG,
    then clear O_NONBLOCK before returning. */
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 static int open_regular_file_safe(const char *path, struct stat *out_st, bool *out_not_regular) {
     if (out_not_regular) {
         *out_not_regular = false;
     }
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_BINARY);
     if (fd < 0) {
         return -1;
     }
@@ -572,7 +618,7 @@ void handle_image_get(const HttpRequest *req, HttpResponse *resp) {
     }
 
     char path[4096];
-    if (!query_get(req->query, "path", path, sizeof(path)) || path[0] != '/') {
+    if (!query_get(req->query, "path", path, sizeof(path)) || !files_is_abs_path(path)) {
         set_text_error(resp, 400, "Use An Absolute Image Path", NULL);
         return;
     }
@@ -629,7 +675,7 @@ void handle_audio_get(const HttpRequest *req, HttpResponse *resp) {
     }
 
     char path[4096];
-    if (!query_get(req->query, "path", path, sizeof(path)) || path[0] != '/') {
+    if (!query_get(req->query, "path", path, sizeof(path)) || !files_is_abs_path(path)) {
         set_text_error(resp, 400, "Use An Absolute Audio Path", NULL);
         return;
     }
@@ -681,7 +727,7 @@ void handle_file_get(const HttpRequest *req, HttpResponse *resp) {
     }
 
     char path[4096];
-    if (!query_get(req->query, "path", path, sizeof(path)) || path[0] != '/') {
+    if (!query_get(req->query, "path", path, sizeof(path)) || !files_is_abs_path(path)) {
         set_text_error(resp, 400, "Use An Absolute File Path", NULL);
         return;
     }
@@ -694,6 +740,12 @@ void handle_file_get(const HttpRequest *req, HttpResponse *resp) {
     }
 
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+    }
+#endif
     const char *basename = (slash && slash[1] != '\0') ? (slash + 1) : "attachment";
 
     const char *mime = mime_from_extension(basename);
@@ -859,6 +911,18 @@ void handle_upload_post(const HttpRequest *req, HttpResponse *resp) {
         }
     }
 
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home || home[0] == '\0') {
+        home = getenv("HOME");
+    }
+    if (!home || home[0] == '\0') {
+        home = getenv("TEMP");
+    }
+    if (!home || home[0] == '\0') {
+        home = ".";
+    }
+#else
     const char *home = getenv("HOME");
     if (!home || home[0] == '\0') {
         struct passwd *pw = getpwuid(getuid());
@@ -868,6 +932,7 @@ void handle_upload_post(const HttpRequest *req, HttpResponse *resp) {
             home = "/tmp";
         }
     }
+#endif
     char dir[768];
     int dn = snprintf(dir, sizeof(dir), "%s/.fastcontrol/uploads", home);
     if (dn <= 0 || (size_t)dn >= sizeof(dir) || !mkdir_p(dir, 0700)) {

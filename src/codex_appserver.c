@@ -10,27 +10,31 @@
 #include <limits.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
-#include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <libproc.h>
 #include <sys/proc_info.h>
 #endif
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 #define APPSRV_MAX_MSG_BYTES (32u * 1024u * 1024u)
 #define APPSRV_HANDSHAKE_TIMEOUT_MS 5000
@@ -143,6 +147,10 @@ static RelayStatus write_all_fd(int fd, const uint8_t *buf, size_t len) {
  * ============================================================================ */
 
 static int dial_unix_socket(const char *path) {
+#ifdef _WIN32
+    (void)path;
+    return -1;
+#else
     if (!path || path[0] == '\0') {
         return -1;
     }
@@ -169,6 +177,7 @@ static int dial_unix_socket(const char *path) {
         return -1;
     }
     return fd;
+#endif
 }
 
 static RelayStatus poll_read_some(CodexAppServer *as, int fd, void *buf, size_t cap,
@@ -608,6 +617,20 @@ static char **build_spawn_env(const char *home_dir, size_t *out_count) {
     bool found_path = false;
     size_t out_i = 0;
     for (size_t i = 0; i < count; i++) {
+#ifdef _WIN32
+        if (strncasecmp(environ[i], "PATH=", 5) == 0) {
+            found_path = true;
+            StrBuf b;
+            strbuf_init(&b);
+            strbuf_append_str(&b, environ[i]);
+            strbuf_append(&b, ";", 1);
+            strbuf_append_str(&b, home_dir);
+            strbuf_append_str(&b, "\\.local\\bin;");
+            strbuf_append_str(&b, home_dir);
+            strbuf_append_str(&b, "\\AppData\\Roaming\\npm");
+            envp[out_i++] = b.data;
+        } else {
+#else
         if (strncmp(environ[i], "PATH=", 5) == 0) {
             found_path = true;
             StrBuf b;
@@ -618,6 +641,7 @@ static char **build_spawn_env(const char *home_dir, size_t *out_count) {
             strbuf_append_str(&b, "/.local/bin:/opt/homebrew/bin:/usr/local/bin");
             envp[out_i++] = b.data;
         } else {
+#endif
             size_t len = strlen(environ[i]);
             char *cp = (char *)malloc(len + 1);
             if (cp) {
@@ -629,9 +653,17 @@ static char **build_spawn_env(const char *home_dir, size_t *out_count) {
     if (!found_path) {
         StrBuf b;
         strbuf_init(&b);
+#ifdef _WIN32
+        strbuf_append_str(&b, "PATH=");
+        strbuf_append_str(&b, home_dir);
+        strbuf_append_str(&b, "\\.local\\bin;");
+        strbuf_append_str(&b, home_dir);
+        strbuf_append_str(&b, "\\AppData\\Roaming\\npm");
+#else
         strbuf_append_str(&b, "PATH=/usr/bin:/bin:/usr/sbin:/sbin:");
         strbuf_append_str(&b, home_dir);
         strbuf_append_str(&b, "/.local/bin:/opt/homebrew/bin:/usr/local/bin");
+#endif
         envp[out_i++] = b.data;
     }
     envp[out_i] = NULL;
@@ -973,7 +1005,11 @@ CodexAppServer *codex_appserver_create(const char *daemon_sock_path,
     atomic_init(&as->mode_atomic, (int)APPSRV_NONE);
     strbuf_init(&as->rx_buf);
 
+#ifdef _WIN32
+    if (fc_wakeup_pipe(as->wake_pipe) != 0) {
+#else
     if (pipe(as->wake_pipe) != 0) {
+#endif
         free(as);
         return NULL;
     }
@@ -1007,11 +1043,16 @@ pid_t codex_appserver_stdio_pid(const CodexAppServer *as) {
 }
 
 bool codex_appserver_daemon_socket_exists(const CodexAppServer *as) {
+#ifdef _WIN32
+    (void)as;
+    return false;
+#else
     if (!as || as->daemon_sock_path[0] == '\0') {
         return false;
     }
     struct stat st;
     return stat(as->daemon_sock_path, &st) == 0 && S_ISSOCK(st.st_mode);
+#endif
 }
 
 RelayStatus codex_appserver_connect_daemon(CodexAppServer *as) {
@@ -1132,6 +1173,11 @@ RelayStatus codex_appserver_connect_stdio(CodexAppServer *as) {
 
     posix_spawnattr_t attr;
     (void)posix_spawnattr_init(&attr);
+#ifdef _WIN32
+    short flags = POSIX_SPAWN_SETPGROUP;
+    (void)posix_spawnattr_setflags(&attr, flags);
+    (void)posix_spawnattr_setpgroup(&attr, 0);
+#else
     sigset_t sigdef;
     sigemptyset(&sigdef);
     sigaddset(&sigdef, SIGPIPE);
@@ -1142,6 +1188,7 @@ RelayStatus codex_appserver_connect_stdio(CodexAppServer *as) {
     (void)posix_spawnattr_setflags(&attr, flags);
     (void)posix_spawnattr_setpgroup(&attr, 0);
     (void)posix_spawnattr_setsigdefault(&attr, &sigdef);
+#endif
 
     char *argv[] = {
         as->codex_bin_path,
@@ -1675,6 +1722,24 @@ bool codex_check_writer_lock(const char *codex_home,
                      "%s/thread-writer-locks/%s.lock", codex_home, thread_id);
             struct stat lst;
             if (stat(out->lock_path, &lst) == 0 && S_ISREG(lst.st_mode)) {
+#ifdef _WIN32
+                HANDLE lh = CreateFileA(
+                    out->lock_path,
+                    GENERIC_WRITE,
+                    0,
+                    NULL,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    NULL
+                );
+                if (lh == INVALID_HANDLE_VALUE) {
+                    if (GetLastError() == ERROR_SHARING_VIOLATION) {
+                        out->locked = true;
+                    }
+                } else {
+                    CloseHandle(lh);
+                }
+#else
                 int fd = open(out->lock_path, O_RDWR | O_CLOEXEC);
                 if (fd < 0) {
                     fd = open(out->lock_path, O_RDONLY | O_CLOEXEC);
@@ -1707,6 +1772,7 @@ bool codex_check_writer_lock(const char *codex_home,
                         out->owner_pid = found_pid;
                     }
                 }
+#endif
             }
         }
     }

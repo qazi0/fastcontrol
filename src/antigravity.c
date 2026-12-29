@@ -11,13 +11,10 @@
 #include "antigravity_internal.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/evp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdatomic.h>
@@ -25,10 +22,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
+#include <strings.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <malloc/malloc.h>
 #endif
@@ -154,9 +156,15 @@ static void agy_wake_drain(int read_fd) {
 static bool agy_create_wake_pipe(int fds[2]) {
     fds[0] = -1;
     fds[1] = -1;
+#ifdef _WIN32
+    if (fc_wakeup_pipe(fds) != 0) {
+        return false;
+    }
+#else
     if (pipe(fds) != 0) {
         return false;
     }
+#endif
     for (int i = 0; i < 2; i++) {
         int fdfl = fcntl(fds[i], F_GETFD, 0);
         if (fdfl >= 0) {
@@ -5194,7 +5202,11 @@ static bool agy_read_offline_transcript(
                         hp = hnl ? hnl + 1 : NULL;
                     }
                     clearerr(fp);
+#ifdef _WIN32
+                    if (_fseeki64(fp, (int64_t)start_off, SEEK_SET) != 0) {
+#else
                     if (fseeko(fp, (off_t)start_off, SEEK_SET) != 0) {
+#endif
                         stream_ok = false;
                     }
                 }
@@ -6777,13 +6789,8 @@ static void agy_stat_summaries_db_dir(
     struct stat st;
     if (stat(db_path, &st) == 0 && S_ISREG(st.st_mode)) {
         *out_exists = true;
-#ifdef __APPLE__
-        *db_sec = (int64_t)st.st_mtimespec.tv_sec;
-        *db_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-#else
-        *db_sec = (int64_t)st.st_mtim.tv_sec;
-        *db_nsec = (int64_t)st.st_mtim.tv_nsec;
-#endif
+        *db_sec = STAT_MTIME_SEC(st);
+        *db_nsec = STAT_MTIME_NSEC(st);
         *db_sz = (int64_t)st.st_size;
     } else {
         *out_exists = false;
@@ -6792,13 +6799,8 @@ static void agy_stat_summaries_db_dir(
         *db_sz = 0;
     }
     if (stat(wal_path, &st) == 0 && S_ISREG(st.st_mode)) {
-#ifdef __APPLE__
-        *wal_sec = (int64_t)st.st_mtimespec.tv_sec;
-        *wal_nsec = (int64_t)st.st_mtimespec.tv_nsec;
-#else
-        *wal_sec = (int64_t)st.st_mtim.tv_sec;
-        *wal_nsec = (int64_t)st.st_mtim.tv_nsec;
-#endif
+        *wal_sec = STAT_MTIME_SEC(st);
+        *wal_nsec = STAT_MTIME_NSEC(st);
         *wal_sz = (int64_t)st.st_size;
     } else {
         *wal_sec = 0;
@@ -14764,7 +14766,13 @@ AntigravityManager *antigravity_create(Hub *hub, const char *home_dir) {
     if (home_dir && home_dir[0] != '\0') {
         (void)snprintf(ag->home_dir, sizeof(ag->home_dir), "%s", home_dir);
     } else {
-        const char *env_home = getenv("HOME");
+        const char *env_home = NULL;
+#ifdef _WIN32
+        env_home = getenv("USERPROFILE");
+#endif
+        if (!env_home || env_home[0] == '\0') {
+            env_home = getenv("HOME");
+        }
         (void)snprintf(ag->home_dir, sizeof(ag->home_dir), "%s", env_home ? env_home : "");
     }
     (void)snprintf(ag->daemon_dir, sizeof(ag->daemon_dir), "%s/.gemini/antigravity/daemon", ag->home_dir);

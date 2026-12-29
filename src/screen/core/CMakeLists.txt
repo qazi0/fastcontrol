@@ -20,13 +20,39 @@ else()
         C_EXTENSIONS OFF
         POSITION_INDEPENDENT_CODE ON
     )
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    if(MSVC)
+        target_compile_options(screen_third_party PRIVATE /W0)
+    elseif(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(screen_third_party PRIVATE -w)
         if(ANDROID)
             target_compile_options(screen_third_party PRIVATE -O3)
         endif()
     endif()
     set(SCREEN_THIRD_PARTY_TARGET screen_third_party)
+endif()
+
+if(WIN32)
+    if(NOT TARGET fc_win32_compat)
+        add_library(fc_win32_compat STATIC
+            "${FC_REPO_ROOT}/src/fc_win32_compat.c"
+        )
+        target_include_directories(fc_win32_compat PUBLIC
+            "${FC_REPO_ROOT}/include"
+        )
+        set_target_properties(fc_win32_compat PROPERTIES
+            C_STANDARD 17
+            C_STANDARD_REQUIRED ON
+            C_EXTENSIONS OFF
+            POSITION_INDEPENDENT_CODE ON
+        )
+        if(MSVC)
+            target_compile_options(fc_win32_compat PRIVATE /W4 /WX /wd4100 /wd4127)
+            if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+                target_compile_options(fc_win32_compat PRIVATE $<$<CONFIG:Release>:/clang:-O3>)
+            endif()
+        endif()
+        target_link_libraries(fc_win32_compat PUBLIC ws2_32 bcrypt advapi32)
+    endif()
 endif()
 
 add_library(screen_core STATIC
@@ -49,7 +75,10 @@ target_include_directories(screen_core PRIVATE
 
 target_link_libraries(screen_core PRIVATE ${SCREEN_THIRD_PARTY_TARGET})
 
-if(NOT ANDROID)
+if(WIN32)
+    target_compile_definitions(screen_core PRIVATE _CRT_SECURE_NO_WARNINGS)
+    target_link_libraries(screen_core PUBLIC fc_win32_compat ws2_32 bcrypt)
+elseif(NOT ANDROID)
     find_package(Threads REQUIRED)
     target_link_libraries(screen_core PUBLIC Threads::Threads)
 endif()
@@ -61,7 +90,12 @@ set_target_properties(screen_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 
-if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+if(MSVC)
+    target_compile_options(screen_core PRIVATE /W4 /WX /wd4100 /wd4127)
+    if(CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(screen_core PRIVATE $<$<CONFIG:Release>:/clang:-O3>)
+    endif()
+elseif(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(screen_core PRIVATE
         -std=c17
         -Wall

@@ -7,14 +7,16 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <glob.h>
 #include <limits.h>
 #include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <glob.h>
 #include <unistd.h>
+#endif
 
 #define MAX_OUTPUT_BYTES 1500u
 #define MAX_DIFF_BYTES 4000u
@@ -605,7 +607,11 @@ static char *cache_media_payload(const char *encoded,
         return NULL;
     }
 
-    const char *home = (home_dir && home_dir[0] != '\0') ? home_dir : getenv("HOME");
+    const char *home = (home_dir && home_dir[0] != '\0') ? home_dir : NULL;
+#ifdef _WIN32
+    if (!home || home[0] == '\0') home = getenv("USERPROFILE");
+#endif
+    if (!home || home[0] == '\0') home = getenv("HOME");
     if (!home || home[0] == '\0') {
         free(data);
         return NULL;
@@ -3025,6 +3031,71 @@ bool rollout_find_by_id(const char *codex_home,
     if (pn < 0 || (size_t)pn >= sizeof(pattern)) {
         return false;
     }
+#ifdef _WIN32
+    char sess_dir[PATH_MAX];
+    int sn = snprintf(sess_dir, sizeof(sess_dir), "%s/sessions", codex_home);
+    if (sn <= 0 || (size_t)sn >= sizeof(sess_dir)) {
+        return false;
+    }
+    char suffix[256];
+    int sufn = snprintf(suffix, sizeof(suffix), "-%s.jsonl", thread_id);
+    if (sufn <= 0 || (size_t)sufn >= sizeof(suffix)) {
+        return false;
+    }
+    size_t suf_len = (size_t)sufn;
+    char best[PATH_MAX];
+    best[0] = '\0';
+
+    DIR *dy = opendir(sess_dir);
+    if (!dy) {
+        return false;
+    }
+    struct dirent *ey;
+    while ((ey = readdir(dy)) != NULL) {
+        if (ey->d_name[0] == '.') continue;
+        char ydir[PATH_MAX];
+        if (snprintf(ydir, sizeof(ydir), "%s/%s", sess_dir, ey->d_name) >= (int)sizeof(ydir)) continue;
+        DIR *dm = opendir(ydir);
+        if (!dm) continue;
+        struct dirent *em;
+        while ((em = readdir(dm)) != NULL) {
+            if (em->d_name[0] == '.') continue;
+            char mdir[PATH_MAX];
+            if (snprintf(mdir, sizeof(mdir), "%s/%s", ydir, em->d_name) >= (int)sizeof(mdir)) continue;
+            DIR *dd = opendir(mdir);
+            if (!dd) continue;
+            struct dirent *ed;
+            while ((ed = readdir(dd)) != NULL) {
+                if (ed->d_name[0] == '.') continue;
+                char ddir[PATH_MAX];
+                if (snprintf(ddir, sizeof(ddir), "%s/%s", mdir, ed->d_name) >= (int)sizeof(ddir)) continue;
+                DIR *df = opendir(ddir);
+                if (!df) continue;
+                struct dirent *ef;
+                while ((ef = readdir(df)) != NULL) {
+                    const char *fn = ef->d_name;
+                    size_t fnlen = strlen(fn);
+                    if (fnlen <= 8u + suf_len || strncmp(fn, "rollout-", 8u) != 0) continue;
+                    if (memcmp(fn + fnlen - suf_len, suffix, suf_len) != 0) continue;
+                    char cand[PATH_MAX];
+                    if (snprintf(cand, sizeof(cand), "%s/%s", ddir, fn) >= (int)sizeof(cand)) continue;
+                    if (best[0] == '\0' || strcmp(cand, best) > 0) {
+                        snprintf(best, sizeof(best), "%s", cand);
+                    }
+                }
+                closedir(df);
+            }
+            closedir(dd);
+        }
+        closedir(dm);
+    }
+    closedir(dy);
+    if (best[0] == '\0') {
+        return false;
+    }
+    snprintf(out_path, cap, "%s", best);
+    return true;
+#else
     glob_t g;
     memset(&g, 0, sizeof(g));
     if (glob(pattern, 0, NULL, &g) != 0 || g.gl_pathc == 0) {
@@ -3034,6 +3105,7 @@ bool rollout_find_by_id(const char *codex_home,
     snprintf(out_path, cap, "%s", g.gl_pathv[g.gl_pathc - 1]);
     globfree(&g);
     return true;
+#endif
 }
 
 void rollout_caches_clear(void) {
@@ -3680,7 +3752,12 @@ char *rollout_parse_file_json(const char *path, int window_turns, size_t *out_le
         return NULL;
     }
     size_t win = (window_turns > 0) ? (size_t)window_turns : 15u;
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+    if (!home || home[0] == '\0') home = getenv("HOME");
+#else
     const char *home = getenv("HOME");
+#endif
     RolloutView *v = rollout_create(path, home ? home : "");
     if (!v) {
         return NULL;

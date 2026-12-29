@@ -16,7 +16,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 uint64_t monotonic_ms(void) {
     struct timespec ts;
@@ -444,6 +446,10 @@ char *utf8_sanitize(const char *s, size_t len, size_t *out_len) {
     return out.data;
 }
 
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 bool read_file_bounded(const char *path, size_t max_bytes, uint8_t **out_data, size_t *out_len) {
     if (!path || !out_data || !out_len) {
         return false;
@@ -451,7 +457,7 @@ bool read_file_bounded(const char *path, size_t max_bytes, uint8_t **out_data, s
     *out_data = NULL;
     *out_len = 0u;
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_BINARY);
     if (fd < 0) {
         return false;
     }
@@ -527,6 +533,14 @@ bool read_file_bounded(const char *path, size_t max_bytes, uint8_t **out_data, s
     return true;
 }
 
+static bool is_path_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
 static bool relay_mkdir_p(const char *dir, mode_t mode) {
     if (!dir || dir[0] == '\0') {
         return true;
@@ -537,16 +551,31 @@ static bool relay_mkdir_p(const char *dir, mode_t mode) {
         return false;
     }
     memcpy(tmp, dir, len + 1u);
-    while (len > 1u && tmp[len - 1u] == '/') {
+    while (len > 1u && is_path_sep(tmp[len - 1u])) {
+#ifdef _WIN32
+        if (len == 3u && tmp[1] == ':') {
+            break;
+        }
+#endif
         tmp[--len] = '\0';
     }
-    for (char *p = tmp + 1; *p != '\0'; p++) {
-        if (*p == '/') {
+    char *start = tmp + 1;
+#ifdef _WIN32
+    if (len >= 2u && tmp[1] == ':') {
+        if (len == 2u || (len == 3u && is_path_sep(tmp[2]))) {
+            return true;
+        }
+        start = tmp + 3;
+    }
+#endif
+    for (char *p = start; *p != '\0'; p++) {
+        if (is_path_sep(*p)) {
+            char saved = *p;
             *p = '\0';
             if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
                 return false;
             }
-            *p = '/';
+            *p = saved;
         }
     }
     if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
@@ -561,6 +590,12 @@ bool write_file_atomic(const char *path, const void *data, size_t len, unsigned 
     }
     char dir[PATH_MAX];
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) {
+        slash = bslash;
+    }
+#endif
     if (slash) {
         size_t dlen = (size_t)(slash - path);
         if (dlen == 0u) {

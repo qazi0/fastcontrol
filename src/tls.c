@@ -10,7 +10,9 @@
 
 #include "types.h"
 
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <errno.h>
 #include <openssl/bn.h>
 #include <openssl/err.h>
@@ -20,7 +22,9 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#ifndef _WIN32
 #include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +45,14 @@ struct TlsContext {
     uint64_t next_check_ms;
 };
 
+static bool tls_is_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
 static bool mkdir_recursive(const char *path, mode_t mode) {
     if (!path || path[0] == '\0') {
         return false;
@@ -51,16 +63,31 @@ static bool mkdir_recursive(const char *path, mode_t mode) {
         return false;
     }
     memcpy(tmp, path, len + 1);
-    while (len > 1 && tmp[len - 1] == '/') {
+    while (len > 1 && tls_is_sep(tmp[len - 1])) {
+#ifdef _WIN32
+        if (len == 3 && tmp[1] == ':') {
+            break;
+        }
+#endif
         tmp[--len] = '\0';
     }
-    for (char *p = tmp + 1; *p != '\0'; p++) {
-        if (*p == '/') {
+    char *start = tmp + 1;
+#ifdef _WIN32
+    if (len >= 2 && tmp[1] == ':') {
+        if (len == 2 || (len == 3 && tls_is_sep(tmp[2]))) {
+            return true;
+        }
+        start = tmp + 3;
+    }
+#endif
+    for (char *p = start; *p != '\0'; p++) {
+        if (tls_is_sep(*p)) {
+            char saved = *p;
             *p = '\0';
             if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
                 return false;
             }
-            *p = '/';
+            *p = saved;
         }
     }
     if (mkdir(tmp, mode) != 0 && errno != EEXIST) {

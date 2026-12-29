@@ -6,15 +6,11 @@
 #include "claude_registry.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -23,13 +19,21 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <openssl/evp.h>
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 /* --- Internal declarations matching src/claude_transcript.c --- */
 
@@ -1126,6 +1130,46 @@ static yyjson_mut_val *cl_thread_info_to_json(yyjson_mut_doc *doc, const ClaudeT
 
 static void cl_find_binary(const char *home_dir, char out[PATH_MAX]) {
     out[0] = '\0';
+#ifdef _WIN32
+    static const char *const kWinNames[] = {"claude.exe", "claude.cmd", "claude.bat"};
+    if (home_dir && home_dir[0] != '\0') {
+        char cand[PATH_MAX];
+        for (size_t ni = 0; ni < sizeof(kWinNames) / sizeof(kWinNames[0]); ni++) {
+            snprintf(cand, sizeof(cand), "%s\\.local\\bin\\%s", home_dir, kWinNames[ni]);
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                snprintf(out, PATH_MAX, "%s", cand);
+                return;
+            }
+            snprintf(cand, sizeof(cand), "%s\\AppData\\Roaming\\npm\\%s", home_dir, kWinNames[ni]);
+            if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                snprintf(out, PATH_MAX, "%s", cand);
+                return;
+            }
+        }
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env) return;
+    const char *p = path_env;
+    while (*p) {
+        const char *sep = strchr(p, ';');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        while (dlen > 0 && (p[dlen - 1] == '\\' || p[dlen - 1] == '/')) dlen--;
+        if (dlen > 0 && dlen + 16 < PATH_MAX) {
+            for (size_t ni = 0; ni < sizeof(kWinNames) / sizeof(kWinNames[0]); ni++) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%.*s\\%s", (int)dlen, p, kWinNames[ni]);
+                struct stat st;
+                if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                    snprintf(out, PATH_MAX, "%s", cand);
+                    return;
+                }
+            }
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+#else
     char candidates[3][PATH_MAX];
     snprintf(candidates[0], sizeof(candidates[0]), "%s/.local/bin/claude", home_dir);
     snprintf(candidates[1], sizeof(candidates[1]), "/opt/homebrew/bin/claude");
@@ -1156,6 +1200,7 @@ static void cl_find_binary(const char *home_dir, char out[PATH_MAX]) {
         if (!colon) break;
         p = colon + 1;
     }
+#endif
 }
 
 static char **cl_build_child_env(const char *home_dir) {
@@ -1168,6 +1213,21 @@ static char **cl_build_child_env(const char *home_dir) {
     size_t out_i = 0;
     bool has_path = false;
     for (size_t i = 0; i < count; i++) {
+#ifdef _WIN32
+        if (strncasecmp(environ[i], "CLAUDECODE=", 11) == 0) continue;
+        if (strncasecmp(environ[i], "PATH=", 5) == 0) {
+            has_path = true;
+            StrBuf pb;
+            strbuf_init(&pb);
+            strbuf_append_str(&pb, environ[i]);
+            char extra[PATH_MAX];
+            snprintf(extra, sizeof(extra), ";%s\\.local\\bin;%s\\AppData\\Roaming\\npm", home_dir, home_dir);
+            strbuf_append_str(&pb, extra);
+            envp[out_i++] = pb.data;
+        } else {
+            envp[out_i++] = cl_strdup(environ[i]);
+        }
+#else
         if (strncmp(environ[i], "CLAUDECODE=", 11) == 0) continue;
         if (strncmp(environ[i], "PATH=", 5) == 0) {
             has_path = true;
@@ -1181,10 +1241,15 @@ static char **cl_build_child_env(const char *home_dir) {
         } else {
             envp[out_i++] = cl_strdup(environ[i]);
         }
+#endif
     }
     if (!has_path) {
         char pbuf[PATH_MAX];
+#ifdef _WIN32
+        snprintf(pbuf, sizeof(pbuf), "PATH=%s\\.local\\bin;%s\\AppData\\Roaming\\npm", home_dir, home_dir);
+#else
         snprintf(pbuf, sizeof(pbuf), "PATH=%s/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", home_dir);
+#endif
         envp[out_i++] = cl_strdup(pbuf);
     }
     envp[out_i] = NULL;
@@ -8524,7 +8589,11 @@ ClaudeManager *claude_create(Hub *hub, const RelayConfig *cfg) {
     ClaudeManager *cm = (ClaudeManager *)calloc(1, sizeof(*cm));
     if (!cm) return NULL;
     cm->hub = hub;
-    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : getenv("HOME");
+    const char *home = (cfg && cfg->home_dir[0]) ? cfg->home_dir : NULL;
+#ifdef _WIN32
+    if (!home || !home[0]) home = getenv("USERPROFILE");
+#endif
+    if (!home || !home[0]) home = getenv("HOME");
     snprintf(cm->home_dir, sizeof(cm->home_dir), "%s", home ? home : "");
     snprintf(cm->root_dir, sizeof(cm->root_dir), "%s/.claude/projects", cm->home_dir);
     snprintf(cm->prefs_path, sizeof(cm->prefs_path), "%s/.fastcontrol/claude-state.json", cm->home_dir);

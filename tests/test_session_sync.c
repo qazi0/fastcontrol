@@ -25,28 +25,44 @@
 #include "../src/antigravity_internal.h"
 #include "../src/claude_registry.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
 extern char **environ;
+#endif
 static const char *g_self_exe = NULL;
+
+static const char *sync_tmp_root(void) {
+#ifdef _WIN32
+    const char *t = getenv("TEMP");
+    if (!t || !t[0]) t = getenv("TMP");
+    return (t && t[0]) ? t : ".";
+#else
+    return "/tmp";
+#endif
+}
+
+static char *sync_make_tmpdir(const char *prefix, char out_buf[256]) {
+    snprintf(out_buf, 256, "%s/%s_XXXXXX", sync_tmp_root(), prefix);
+    return mkdtemp(out_buf);
+}
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -87,6 +103,7 @@ static bool write_all_fd(int fd, const void *buf, size_t len) {
     return true;
 }
 
+#ifndef _WIN32
 static bool recv_exact_fd(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -101,6 +118,7 @@ static bool recv_exact_fd(int fd, void *buf, size_t len) {
     }
     return true;
 }
+#endif
 
 static bool write_text_file(const char *path, const char *s) {
     FILE *f = fopen(path, "wb");
@@ -115,6 +133,7 @@ static bool write_text_file(const char *path, const char *s) {
  * Test 1: Codex Shared Daemon UDS WebSocket Multi-Client Fan-Out
  * ============================================================================ */
 
+#ifndef _WIN32
 typedef struct MockCodexWsServer {
     int listen_fd;
     atomic_bool stop;
@@ -448,8 +467,8 @@ static void codex_obs_request(void *ctx, yyjson_val *raw_id, const char *method,
 }
 
 static void test_codex_shared_daemon_uds_ws(void) {
-    char dir_tmpl[] = "/tmp/relay_sync_cx_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = sync_make_tmpdir("relay_sync_cx", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp failed");
     char sock_path[256];
     snprintf(sock_path, sizeof(sock_path), "%s/app-server.sock", dir);
@@ -602,14 +621,19 @@ static void test_codex_shared_daemon_uds_ws(void) {
     CHECK(start_c == 1 && steer_c == 1 && strcmp(steer_id, "turn-live-1") == 0, "turn/start + turn/steer mismatch");
     CHECK(unsub_c == 1, "expected 1 thread/unsubscribe call");
 }
+#else
+static void test_codex_shared_daemon_uds_ws(void) {
+    /* Unix domain socket daemon transport is POSIX-only; Windows uses stdio://. */
+}
+#endif
 
 /* ============================================================================
  * Test 2: Codex Tier 3 fcntl(F_GETLK) Writer-Lock Conflict Detection
  * ============================================================================ */
 
 static void test_codex_writer_lock_conflict(void) {
-    char dir_tmpl[] = "/tmp/relay_sync_lk_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = sync_make_tmpdir("relay_sync_lk", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp lock dir failed");
     char locks_dir[512];
     snprintf(locks_dir, sizeof(locks_dir), "%s/thread-writer-locks", dir);
@@ -662,8 +686,10 @@ static void test_codex_writer_lock_conflict(void) {
     int wstatus = 0;
     (void)waitpid(child, &wstatus, 0);
 
-    CHECK(is_locked && info.locked, "codex_check_writer_lock missed active fcntl F_WRLCK");
+    CHECK(is_locked && info.locked, "codex_check_writer_lock missed active writer lock");
+#ifndef _WIN32
     CHECK(info.owner_pid == child, "lock owner_pid mismatch vs forked lock holder");
+#endif
 
     /* Unlocked again after child exits */
     memset(&info, 0, sizeof(info));
@@ -872,8 +898,8 @@ static bool on_agy_test_frame(void *ctx, uint8_t flags, const char *json_payload
 }
 
 static void test_antigravity_connect_rpc_and_discovery(void) {
-    char dir_tmpl[] = "/tmp/relay_sync_agy_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = sync_make_tmpdir("relay_sync_agy", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp agy failed");
 
     /* Start two real loopback TCP listeners: cli on port_cli, hub on port_hub */
@@ -1097,8 +1123,8 @@ static void agy_sink_send(void *ws_ctx, const char *json, size_t len) {
 static void agy_sink_close(void *ws_ctx) { (void)ws_ctx; }
 
 static void test_antigravity_restart_rediscovery(void) {
-    char dir_tmpl[] = "/tmp/relay_sync_agyr_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = sync_make_tmpdir("relay_sync_agyr", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp restart failed");
 
     uint16_t p1 = 0, p2 = 0;
@@ -1209,8 +1235,8 @@ static void test_antigravity_restart_rediscovery(void) {
  * ============================================================================ */
 
 static void test_claude_native_registry_and_handoff(void) {
-    char dir_tmpl[] = "/tmp/relay_sync_cl_XXXXXX";
-    char *dir = mkdtemp(dir_tmpl);
+    char dir_tmpl[256];
+    char *dir = sync_make_tmpdir("relay_sync_cl", dir_tmpl);
     CHECK(dir != NULL, "mkdtemp claude sessions failed");
 
     /* Spawn a real live child process via posix_spawn (safe under macOS leaks/TSan) */
@@ -1340,8 +1366,23 @@ static void test_claude_native_registry_and_handoff(void) {
 }
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    fc_win32_net_init();
+#endif
     g_self_exe = (argc > 0 && argv[0]) ? argv[0] : "./test_session_sync";
     if (argc == 3 && strcmp(argv[1], "--hold-lock") == 0) {
+#ifdef _WIN32
+        HANDLE lh = CreateFileA(argv[2], GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (lh == INVALID_HANDLE_VALUE) return 2;
+        char ok = '1';
+        ssize_t w = write(STDOUT_FILENO, &ok, 1);
+        (void)w;
+        char dummy = 0;
+        ssize_t r = read(STDIN_FILENO, &dummy, 1);
+        (void)r;
+        CloseHandle(lh);
+        return 0;
+#else
         int lfd = open(argv[2], O_RDWR | O_CLOEXEC);
         if (lfd < 0) return 2;
         struct flock fl;
@@ -1362,6 +1403,7 @@ int main(int argc, char **argv) {
         (void)r;
         close(lfd);
         return 0;
+#endif
     }
     if (argc == 2 && strcmp(argv[1], "--wait-eof") == 0) {
         char dummy = 0;
@@ -1370,7 +1412,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     RUN_TEST(test_codex_shared_daemon_uds_ws);
     RUN_TEST(test_codex_writer_lock_conflict);

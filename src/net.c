@@ -10,40 +10,49 @@
 
 #include "types.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <time.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
-#include <signal.h>
 #include <spawn.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/socket.h>
-#include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <SystemConfiguration/SystemConfiguration.h>
 #include <dns_sd.h>
+#elif defined(_WIN32)
+#include <iphlpapi.h>
+#include <wctype.h>
 #endif
 
+#ifndef _WIN32
 extern char **environ;
+#endif
 
 static pthread_mutex_t g_mdns_mu = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __APPLE__
 static DNSServiceRef g_mdns_ref = NULL;
-#else
+#elif !defined(_WIN32)
 static pid_t g_mdns_pid = -1;
 #endif
+#ifndef _WIN32
 static bool g_mdns_atexit_registered = false;
+#endif
 
 static bool is_cgnat_u32(uint32_t ip_host) {
     /* 100.64.0.0/10 (Tailscale CGNAT range) */
@@ -63,6 +72,7 @@ static bool is_private_u32(uint32_t ip_host) {
     return false;
 }
 
+#ifndef _WIN32
 static bool has_prefix_ci(const char *s, const char *prefix) {
     if (!s || !prefix) {
         return false;
@@ -86,6 +96,44 @@ static bool is_physical_lan_iface(const char *name) {
     }
     return has_prefix_ci(name, "en") || has_prefix_ci(name, "eth") || has_prefix_ci(name, "wl");
 }
+#else
+static bool win_wstr_contains_ci(const WCHAR *hay, const char *needle) {
+    if (!hay || !needle || needle[0] == '\0') {
+        return false;
+    }
+    size_t nlen = strlen(needle);
+    for (const WCHAR *p = hay; *p != L'\0'; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] != L'\0' &&
+               towlower((wint_t)p[i]) == (wint_t)tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool win_is_virtual_lan_adapter(const IP_ADAPTER_ADDRESSES *aa) {
+    static const char *const kVirt[] = {
+        "vmware", "virtualbox", "vethernet", "hyper-v",
+        "wsl", "docker", "loopback", "npcap", "bluetooth", "teredo", "isatap"
+    };
+    for (size_t i = 0; i < sizeof(kVirt) / sizeof(kVirt[0]); i++) {
+        if (win_wstr_contains_ci(aa->Description, kVirt[i]) ||
+            win_wstr_contains_ci(aa->FriendlyName, kVirt[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_apipa_u32(uint32_t ip_host) {
+    /* 169.254.0.0/16 link-local APIPA */
+    return (ip_host & 0xFFFF0000u) == 0xA9FE0000u;
+}
+#endif
 
 bool net_is_loopback_ip(const char *ip) {
     if (!ip || ip[0] == '\0') {
@@ -127,6 +175,76 @@ size_t net_discover_addrs(char out_ips[][64], size_t max_ips, char *out_preferre
         count++;
     }
 
+#ifdef _WIN32
+    ULONG buf_len = 16384u;
+    IP_ADAPTER_ADDRESSES *addrs = NULL;
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        free(addrs);
+        addrs = (IP_ADAPTER_ADDRESSES *)malloc(buf_len);
+        if (!addrs) {
+            ret = ERROR_OUTOFMEMORY;
+            break;
+        }
+        ret = GetAdaptersAddresses(AF_INET, flags, NULL, addrs, &buf_len);
+        if (ret != ERROR_BUFFER_OVERFLOW) {
+            break;
+        }
+    }
+    if (ret == NO_ERROR && addrs != NULL) {
+        for (const IP_ADAPTER_ADDRESSES *aa = addrs; aa != NULL; aa = aa->Next) {
+            if (aa->OperStatus != IfOperStatusUp) {
+                continue;
+            }
+            if (aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+                continue;
+            }
+            bool phys_type = (aa->IfType == IF_TYPE_ETHERNET_CSMACD ||
+                              aa->IfType == IF_TYPE_IEEE80211);
+            bool virt_adapter = win_is_virtual_lan_adapter(aa);
+            for (const IP_ADAPTER_UNICAST_ADDRESS *ua = aa->FirstUnicastAddress;
+                 ua != NULL;
+                 ua = ua->Next) {
+                if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+                    continue;
+                }
+                const struct sockaddr_in *sin_addr_p =
+                    (const struct sockaddr_in *)ua->Address.lpSockaddr;
+                uint32_t ip_host = ntohl(sin_addr_p->sin_addr.s_addr);
+                if ((ip_host & 0xFF000000u) == 0x7F000000u || is_apipa_u32(ip_host)) {
+                    continue;
+                }
+                bool cgnat = is_cgnat_u32(ip_host);
+                bool lan_priv = phys_type && !virt_adapter && is_private_u32(ip_host);
+                if (!cgnat && !lan_priv) {
+                    continue;
+                }
+                char ip_str[INET_ADDRSTRLEN];
+                if (!inet_ntop(AF_INET, &sin_addr_p->sin_addr, ip_str, sizeof(ip_str))) {
+                    continue;
+                }
+                bool dup = false;
+                if (out_ips) {
+                    for (size_t i = 0; i < count; i++) {
+                        if (strcmp(out_ips[i], ip_str) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup && out_ips && count < max_ips) {
+                    snprintf(out_ips[count], 64, "%s", ip_str);
+                    count++;
+                }
+                if (preferred[0] == '\0' || cgnat) {
+                    snprintf(preferred, sizeof(preferred), "%s", ip_str);
+                }
+            }
+        }
+    }
+    free(addrs);
+#else
     struct ifaddrs *ifap = NULL;
     if (getifaddrs(&ifap) == 0 && ifap != NULL) {
         for (struct ifaddrs *ifa = ifap; ifa != NULL; ifa = ifa->ifa_next) {
@@ -169,6 +287,7 @@ size_t net_discover_addrs(char out_ips[][64], size_t max_ips, char *out_preferre
         }
         freeifaddrs(ifap);
     }
+#endif
 
     if (preferred[0] == '\0') {
         snprintf(preferred, sizeof(preferred), "127.0.0.1");
@@ -186,6 +305,8 @@ static void mdns_stop_locked(void) {
         g_mdns_ref = NULL;
         DNSServiceRefDeallocate(ref);
     }
+#elif defined(_WIN32)
+    /* Windows mDNS advertisement is a clean zero-resource no-op. */
 #else
     if (g_mdns_pid <= 0) {
         return;
@@ -215,9 +336,11 @@ void net_mdns_stop(void) {
     pthread_mutex_unlock(&g_mdns_mu);
 }
 
+#ifndef _WIN32
 static void mdns_atexit_cleanup(void) {
     net_mdns_stop();
 }
+#endif
 
 void net_mdns_start_ex(
     const char *host_name,
@@ -312,6 +435,14 @@ void net_mdns_start_ex(
         }
     }
     pthread_mutex_unlock(&g_mdns_mu);
+#elif defined(_WIN32)
+    (void)svc_name;
+    (void)short_host;
+    (void)use_tls;
+    (void)token_fp;
+    (void)has_screen;
+    (void)has_voice;
+    (void)udp_port;
 #else
     if (access("/usr/bin/dns-sd", X_OK) != 0) {
         return;
@@ -493,6 +624,13 @@ bool net_local_hostname(char *out, size_t cap) {
         (void)CFStringGetCString(cf, raw, (CFIndex)sizeof(raw), kCFStringEncodingUTF8);
         CFRelease(cf);
     }
+#elif defined(_WIN32)
+    DWORD comp_len = (DWORD)(sizeof(raw) - 1u);
+    if (!GetComputerNameExA(ComputerNameDnsHostname, raw, &comp_len)) {
+        raw[0] = '\0';
+    } else {
+        raw[comp_len] = '\0';
+    }
 #endif
     if (raw[0] == '\0') {
         if (gethostname(raw, sizeof(raw) - 1u) != 0) {
@@ -618,6 +756,19 @@ bool net_tailscale_hostname(char *out, size_t cap) {
     }
     out[0] = '\0';
 
+#ifdef _WIN32
+    static const char *const candidates[] = {
+        "C:\\Program Files\\Tailscale\\tailscale.exe",
+        "C:\\Program Files (x86)\\Tailscale\\tailscale.exe"
+    };
+    const char *ts_bin = NULL;
+    for (size_t i = 0u; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (access(candidates[i], F_OK) == 0) {
+            ts_bin = candidates[i];
+            break;
+        }
+    }
+#else
     static const char *const candidates[] = {
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
         "/opt/homebrew/bin/tailscale",
@@ -631,6 +782,7 @@ bool net_tailscale_hostname(char *out, size_t cap) {
             break;
         }
     }
+#endif
     if (!ts_bin) {
         return false;
     }
