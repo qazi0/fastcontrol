@@ -2031,7 +2031,7 @@ static void *accept_loop_main(void *arg) {
         int poll_ms = -1;
         if (active_now || srv->listener_count == 0u) {
             uint64_t rem = (next_reconcile_ms > now) ? (next_reconcile_ms - now) : 0u;
-            poll_ms = (rem > RECONCILE_INTERVAL_MS) ? RECONCILE_INTERVAL_MS : (int)rem;
+            poll_ms = (rem > RECONCILE_INTERVAL_MS) ? (int)RECONCILE_INTERVAL_MS : (int)rem;
             if (poll_ms < 250) poll_ms = 250;
         }
 
