@@ -398,7 +398,7 @@ class Conn {
         this.staggerTimer=setTimeout(launchNext,CANDIDATE_STAGGER_MS);
       }
       let w;
-      try{w=Native?.openRelaySocket && this.s.pin ? new PinnedRelaySocket(this.s,u) : new WebSocket(u.replace(/^http/,"ws")+"/ws?t="+encodeURIComponent(this.s.token));}
+      try{w=Native?.openRelaySocket && (this.s.pin || Native?.clientPlatform?.() === "macos") ? new PinnedRelaySocket(this.s,u) : new WebSocket(u.replace(/^http/,"ws")+"/ws?t="+encodeURIComponent(this.s.token));}
       catch{
         if(!winner && my===this.attempt && ++failed===urls.length){clearTimeout(this.deadline);clearTimeout(this.staggerTimer);this.unreachable(my);}
         else{clearTimeout(this.staggerTimer);launchNext();}
@@ -815,6 +815,12 @@ function syncNativeDiscoveries() {
 window.onNetworkChange = handleNetworkChange;
 window.onAndroidNetworkChange = handleNetworkChange;
 window.onRelayDiscovered = handleRelayDiscovered;
+window.onNearbyComputersChanged = () => {
+  if (S.sheet === "macs" && typeof S.redraw === "function") {
+    const active = document.activeElement;
+    if (!active || !["sv-url", "sv-token", "sv-name"].includes(active.id)) S.redraw();
+  }
+};
 window.addEventListener("online", () => handleNetworkChange({ reason: "available", online: true }));
 
 function onEvent(c, e) {
@@ -1441,7 +1447,7 @@ function renderHome() {
   }
   if (!allProvThreads.length && !userProjectCards.length) {
     const c = [...conns.values()].find((c) => S.machine === "all" || c.s.id === S.machine);
-    h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : "Make sure fastcontrol is running and this phone can reach it."}</div>`;
+    h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : `Make sure fastcontrol is running and ${Native?.clientPlatform?.() === "macos" ? "this Mac" : "this phone"} can reach it.`}</div>`;
   }
   paintHomeList(list, h);
 }
@@ -4442,16 +4448,37 @@ const SHEETS = {
       { key: "failed", title: "Turn Failed", desc: "Notify When A Turn Fails" },
     ];
     const readPrefs = () => (typeof loadNotificationPrefs === "function" ? loadNotificationPrefs() : { completed: true, attention: true, failed: true });
+    const readNearby = () => {
+      if (!Native?.getDiscoveredRelays) return [];
+      try {
+        const list = JSON.parse(Native.getDiscoveredRelays());
+        if (!Array.isArray(list)) return [];
+        const pairedOrigins = new Set(S.servers.flatMap((s) => [s.url, ...(s.alts || [])]).map((u) => String(u || "").replace(/\/+$/, "").toLowerCase()));
+        return list.filter((it) => it && it.url && !it.serverId && !pairedOrigins.has(String(it.url).replace(/\/+$/, "").toLowerCase()));
+      } catch { return []; }
+    };
+    const isDesktop = Native?.clientPlatform?.() === "macos";
     const draw = () => {
       const notif = Native ? (() => { try { return Native.notificationsEnabled(); } catch { return false; } })() : true;
       const prefs = readPrefs();
+      const nearby = readNearby();
+      const prevUrl = sh.querySelector("#sv-url")?.value || "";
+      const prevTok = sh.querySelector("#sv-token")?.value || "";
+      const prevName = sh.querySelector("#sv-name")?.value || "";
+      const prevPin = sh.querySelector("#sv-url")?.dataset.pin || "";
+      const prevAlts = sh.querySelector("#sv-url")?.dataset.alts || "";
       const notifyControls = `<h3>Notifications</h3>` +
-        (Native ? `<button type="button" role="switch" aria-checked="${notif}" class="switch-row" data-x="notif" title="Enable Background Alerts On This Phone"><span>Push Notifications</span><span class="switch" aria-hidden="true"></span></button>` : "") +
+        (Native && !isDesktop ? `<button type="button" role="switch" aria-checked="${notif}" class="switch-row" data-x="notif" title="Enable Background Alerts On This Phone"><span>Push Notifications</span><span class="switch" aria-hidden="true"></span></button>` : "") +
         notifyItems.map((item) => {
           const on = prefs[item.key] !== false;
-          const dim = Native && !notif ? " muted" : "";
+          const dim = Native && !isDesktop && !notif ? " muted" : "";
           return `<button type="button" role="switch" aria-checked="${on}" class="switch-row${dim}" data-notify-pref="${item.key}" title="${item.desc}"><span>${item.title}</span><span class="switch" aria-hidden="true"></span></button>`;
         }).join("");
+      const nearbyHTML = nearby.length
+        ? `<h3>Nearby Computers</h3>` + nearby.map((n) =>
+            `<button type="button" class="mi computer" data-nearby-url="${esc(n.url)}" data-nearby-name="${esc(n.name || n.host || "")}" data-nearby-alts="${esc(JSON.stringify(n.alts || []))}"${n.tls ? ' title="Paste Pairing Link From This Computer For TLS Pin"' : ""}>${I.mac || ""}<span class="txt">${esc(n.name || n.host || hostOf(n.url))}<span class="d">${esc(n.url)}</span></span>${I.chev}</button>`
+          ).join("")
+        : "";
 
       sh.innerHTML = `<div class="grip"></div><h2>Settings</h2>` +
         (S.servers.length ? `<h3>Computers</h3>` : "") +
@@ -4461,6 +4488,7 @@ const SHEETS = {
         }).join("") +
         notifyControls +
         (Native?.checkAppUpdates ? mi('app-updates',I.download,'Check For Updates','fastcontrol '+esc(Native.appVersion()),I.chev) : '') +
+        nearbyHTML +
         `<h3>Add A Computer</h3>` +
         (Native?.scanPairingQr ? `<div class="field"><button type="button" class="btn primary scan-qr-btn scan-qr-block" data-x="scan-qr">${I.qr}<span>Scan QR Code</span></button></div>` : "") +
         `<div class="field"><input id="sv-url" placeholder="Pairing Link Or http://100.64.0.2:8787" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></div>` +
@@ -4468,18 +4496,36 @@ const SHEETS = {
         `<div class="field"><input id="sv-name" placeholder="Name (Optional)" autocomplete="off"></div>` +
         `<div class="sheet-actions"><span class="grow"></span><button class="btn primary" data-x="add">Add Computer</button></div>`;
       const u = sh.querySelector("#sv-url");
-      if (u) u.oninput = () => {
-        u.dataset.pin="";
-        u.dataset.alts="";
-        const m = u.value.match(/^(https?:\/\/[^/#?\s]+)\/?#t=([0-9a-f]+)/) || u.value.match(/^fastcontrol:\/\/pair\?(.*)$/);
-        if (!m) return;
-        if (m[2]) { const hash=new URL(u.value).hash;u.dataset.pin=new URLSearchParams(hash.slice(1)).get("pin") || "";u.value = m[1]; sh.querySelector("#sv-token").value = m[2]; }
-        else { const p = new URLSearchParams(m[1]); u.dataset.pin=p.get("pin") || ""; u.dataset.alts=p.get("alts") || ""; u.value = p.get("url") || ""; sh.querySelector("#sv-token").value = p.get("t") || ""; sh.querySelector("#sv-name").value = p.get("name") || ""; }
-      };
+      if (u) {
+        if (prevUrl) u.value = prevUrl;
+        if (prevPin) u.dataset.pin = prevPin;
+        if (prevAlts) u.dataset.alts = prevAlts;
+        if (prevTok) sh.querySelector("#sv-token").value = prevTok;
+        if (prevName) sh.querySelector("#sv-name").value = prevName;
+        u.oninput = () => {
+          u.dataset.pin="";
+          u.dataset.alts="";
+          const m = u.value.match(/^(https?:\/\/[^/#?\s]+)\/?#t=([0-9a-f]+)/) || u.value.match(/^fastcontrol:\/\/pair\?(.*)$/);
+          if (!m) return;
+          if (m[2]) { const hash=new URL(u.value).hash;u.dataset.pin=new URLSearchParams(hash.slice(1)).get("pin") || "";u.value = m[1]; sh.querySelector("#sv-token").value = m[2]; }
+          else { const p = new URLSearchParams(m[1]); u.dataset.pin=p.get("pin") || ""; u.dataset.alts=p.get("alts") || ""; u.value = p.get("url") || ""; sh.querySelector("#sv-token").value = p.get("t") || ""; sh.querySelector("#sv-name").value = p.get("name") || ""; }
+        };
+      }
     };
+    S.redraw = draw;
     draw();
     sh.onclick = async (e) => {
       if(e.target.closest('[data-act="app-updates"]')){openSheet('update');Native.checkAppUpdates(true);return;}
+      const nearbyBtn = e.target.closest("[data-nearby-url]");
+      if (nearbyBtn) {
+        const u = sh.querySelector("#sv-url");
+        const n = sh.querySelector("#sv-name");
+        const t = sh.querySelector("#sv-token");
+        if (u) { u.value = nearbyBtn.dataset.nearbyUrl || ""; u.dataset.pin = ""; u.dataset.alts = nearbyBtn.dataset.nearbyAlts || ""; }
+        if (n) n.value = nearbyBtn.dataset.nearbyName || "";
+        t?.focus();
+        return;
+      }
       const computer=e.target.closest("[data-panel]");
       if(computer){window.openPanel?.(computer.dataset.panel,true);return;}
       const prefBtn = e.target.closest("[data-notify-pref]");
@@ -4517,7 +4563,7 @@ const SHEETS = {
         if (!/^https?:\/\//.test(url)) url = "http://" + url;
         url = url.replace(/\/+$/, "");
         if (url.startsWith("http://") && !/:\d+$/.test(url)) url += ":8787";
-        if(pin && (!Native?.prepareRelayPairing || !Native.prepareRelayPairing(url,token,pin))){toast('Open this secure pairing link in the latest Android app');return;}
+        if(pin && (!Native?.prepareRelayPairing || !Native.prepareRelayPairing(url,token,pin))){toast('Open this secure pairing link in the latest FastControl app');return;}
         xBtn.disabled = true; xBtn.textContent = "Checking";
         let ok = false, msg = "";
         try { const r = await fetch(url + "/auth?t=" + encodeURIComponent(token)); ok = r.ok; msg = r.status === 401 ? "Wrong Token" : "Relay Error " + r.status; }

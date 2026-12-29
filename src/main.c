@@ -19,9 +19,14 @@
 #include <time.h>
 #ifndef _WIN32
 #include <arpa/inet.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#include <netinet/in.h>
 #include <poll.h>
 #include <pwd.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
@@ -315,6 +320,7 @@ static void print_usage(const char *prog) {
         "  -port <int>        Port to listen on (default %d)\n"
         "  -screen-port <int> UDP port for screen streaming (default %d)\n"
         "  -no-screen         Disable native screen streaming host\n"
+        "  -app               Open the macOS desktop app window\n"
         "  -menubar           Run with macOS menu bar status popover\n"
         "  -bind <spec>       Comma-separated IPs or 'auto' (default auto)\n"
         "  -token-file <path> Pairing token file (default ~/.fastcontrol/token)\n"
@@ -361,8 +367,15 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
     (void)snprintf(cfg->ipc_path, sizeof(cfg->ipc_path), "%s/.codex/ipc/ipc.sock", cfg->home_dir);
 #endif
 
+    bool has_explicit_flag = false;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
+#ifdef __APPLE__
+        if (strncmp(arg, "-psn_", 5u) == 0) {
+            continue;
+        }
+#endif
+        has_explicit_flag = true;
         if (arg[0] != '-') {
             fprintf(stderr, "Unexpected argument: %s\n", arg);
             return false;
@@ -428,6 +441,15 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
                 }
             } else {
                 cfg->no_screen = true;
+            }
+        } else if (strcmp(key, "app") == 0) {
+            if (val) {
+                if (!parse_bool_str(val, &cfg->mode_app)) {
+                    fprintf(stderr, "Invalid boolean for -app: %s\n", val);
+                    return false;
+                }
+            } else {
+                cfg->mode_app = true;
             }
         } else if (strcmp(key, "menubar") == 0) {
             if (val) {
@@ -532,8 +554,62 @@ static bool parse_cli(int argc, char **argv, RelayConfig *cfg, bool *show_help) 
             return false;
         }
     }
+#ifdef __APPLE__
+    if (!has_explicit_flag) {
+        char exe_path[PATH_MAX];
+        uint32_t exe_sz = (uint32_t)sizeof(exe_path);
+        if (_NSGetExecutablePath(exe_path, &exe_sz) == 0 &&
+            strstr(exe_path, ".app/Contents/MacOS/") != NULL) {
+            cfg->mode_app = true;
+        }
+    }
+#else
+    (void)has_explicit_flag;
+#endif
     return true;
 }
+
+#ifdef __APPLE__
+static bool is_local_port_listening(int port) {
+    if (port <= 0 || port > 65535) {
+        return false;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool listening = false;
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        listening = true;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 150) > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                listening = true;
+            }
+        }
+    }
+    close(fd);
+    return listening;
+}
+#endif
 
 static size_t split_bind_spec(const char *spec, char out_ips[][64], size_t max_ips, char *preferred, size_t pref_cap) {
     size_t count = 0u;
@@ -666,6 +742,14 @@ int main(int argc, char **argv) {
         free(json);
         return 0;
     }
+
+#ifdef __APPLE__
+    /* If launched as desktop GUI while the local FastControl daemon is already running,
+     * attach purely as a desktop client without touching the running daemon or ports. */
+    if (cfg.mode_app && is_local_port_listening(cfg.port)) {
+        return host_run_desktop_app(NULL, NULL, &cfg);
+    }
+#endif
 
     /* Server mode */
 #ifdef _WIN32
@@ -898,7 +982,9 @@ int main(int argc, char **argv) {
     }
     (void)fflush(stdout);
 
-    if (cfg.mode_menubar) {
+    if (cfg.mode_app) {
+        (void)host_run_desktop_app(hub, screen_host, &cfg);
+    } else if (cfg.mode_menubar) {
         (void)host_run_menubar_app(hub, screen_host);
     } else {
         while (!g_stop_requested) {

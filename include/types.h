@@ -155,6 +155,7 @@ typedef struct RelayConfig {
     bool no_screen;
     bool mode_pair;
     bool mode_menubar;
+    bool mode_app;
     bool mode_speech_status;
     bool mode_install_speech;
     bool mode_usage_json;
@@ -416,6 +417,7 @@ RelayStatus host_freefall_run_task(const char *utf8, size_t len);
 RelayStatus host_freefall_stop(void);
 RelayStatus host_freefall_set_provider(const char *provider, size_t len);
 int host_run_menubar_app(Hub *hub, ScreenHost *sh);
+int host_run_desktop_app(Hub *hub, ScreenHost *sh, const RelayConfig *cfg);
 
 /* --- Unified Control Panel & Screen Bootstrap Endpoints (src/control_panel.c) --- */
 void control_panel_init(Hub *hub);

@@ -1,0 +1,1602 @@
+/*
+ * fastcontrol: Native macOS Desktop App Shell (WKWebView + Bridge + Bonjour)
+ * Reuses embedded FastControl UI (web/) and opens native full-screen Live Screen.
+ * Copyright (c) 2026 Siraj Qazi
+ * MIT License
+ */
+
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#import <WebKit/WebKit.h>
+
+#include "md_platform_internal.h"
+#include "types.h"
+
+#include <arpa/inet.h>
+#include <dns_sd.h>
+#include <openssl/evp.h>
+#include <pthread.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+static const char *kFcAppScheme = "fcapp";
+
+/* =========================================================================
+ * Helpers: Token Fingerprint, File Persistence (0600), JSON / Base64
+ * ========================================================================= */
+
+static void compute_token_fp12_str(const char *token, char out_fp[13]) {
+    out_fp[0] = '\0';
+    if (!token || !token[0]) return;
+    unsigned char digest[32];
+    unsigned int dlen = 0u;
+    if (EVP_Digest(token, std::strlen(token), digest, &dlen, EVP_sha256(), NULL) != 1 || dlen < 6u) {
+        return;
+    }
+    static const char kHex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 6u; ++i) {
+        out_fp[i * 2u] = kHex[(digest[i] >> 4u) & 0x0Fu];
+        out_fp[i * 2u + 1u] = kHex[digest[i] & 0x0Fu];
+    }
+    out_fp[12] = '\0';
+}
+
+static NSString *normalize_origin_ns(NSString *urlStr) {
+    if (urlStr.length == 0) return @"";
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (!u || u.scheme.length == 0 || u.host.length == 0) return @"";
+    NSString *scheme = u.scheme.lowercaseString;
+    NSString *host = u.host.lowercaseString;
+    NSNumber *port = u.port;
+    NSInteger p = port ? port.integerValue : ([scheme isEqualToString:@"https"] ? 443 : 80);
+    return [NSString stringWithFormat:@"%@://%@:%ld", scheme, host, (long)p];
+}
+
+static NSString *json_encode_ns(id obj, NSString *fallback) {
+    if (!obj) return fallback;
+    NSError *err = nil;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&err];
+    if (err || !d) return fallback;
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    return s ?: fallback;
+}
+
+static id json_decode_ns(NSString *str) {
+    if (str.length == 0) return nil;
+    NSData *d = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return nil;
+    return [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+}
+
+static NSString *read_file_string_bounded(const char *path, size_t maxBytes) {
+    uint8_t *raw = NULL;
+    size_t len = 0u;
+    if (!read_file_bounded(path, maxBytes, &raw, &len) || !raw) {
+        return nil;
+    }
+    NSString *s = [[NSString alloc] initWithBytes:raw length:len encoding:NSUTF8StringEncoding];
+    std::free(raw);
+    return s;
+}
+
+static void write_file_string_0600(const char *path, NSString *content) {
+    if (!path || !content) return;
+    NSData *d = [content dataUsingEncoding:NSUTF8StringEncoding];
+    if (!d) return;
+    (void)write_file_atomic(path, d.bytes, d.length, 0600u);
+}
+
+static void ensure_fc_dir(const char *home_dir) {
+    char dir[560];
+    std::snprintf(dir, sizeof(dir), "%s/.fastcontrol", home_dir);
+    struct stat st;
+    if (stat(dir, &st) != 0) {
+        (void)mkdir(dir, 0700);
+    }
+}
+
+/* =========================================================================
+ * WKURLSchemeHandler Serving Embedded web/ Assets From webfs_lookup
+ * ========================================================================= */
+
+@interface FcWebSchemeHandler : NSObject <WKURLSchemeHandler>
+@end
+
+@implementation FcWebSchemeHandler
+
+- (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
+    (void)webView;
+    NSURL *url = urlSchemeTask.request.URL;
+    NSString *path = url.path;
+    if (!path || path.length == 0 || [path isEqualToString:@"/"]) {
+        path = @"/index.html";
+    }
+    const uint8_t *bytes = NULL;
+    size_t len = 0u;
+    const char *mime = NULL;
+    if (!webfs_lookup(path.UTF8String, &bytes, &len, &mime) || !bytes) {
+        NSError *notFound = [NSError errorWithDomain:NSURLErrorDomain
+                                                code:NSURLErrorFileDoesNotExist
+                                            userInfo:nil];
+        [urlSchemeTask didFailWithError:notFound];
+        return;
+    }
+    NSString *mimeStr = mime ? [NSString stringWithUTF8String:mime] : @"application/octet-stream";
+    NSDictionary *headers = @{
+        @"Content-Type" : mimeStr,
+        @"Content-Length" : [NSString stringWithFormat:@"%zu", len],
+        @"Cache-Control" : @"no-store",
+        @"Access-Control-Allow-Origin" : @"*"
+    };
+    NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc] initWithURL:url
+                                                          statusCode:200
+                                                         HTTPVersion:@"HTTP/1.1"
+                                                        headerFields:headers];
+    [urlSchemeTask didReceiveResponse:resp];
+    [urlSchemeTask didReceiveData:[NSData dataWithBytes:bytes length:len]];
+    [urlSchemeTask didFinish];
+}
+
+- (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
+    (void)webView;
+    (void)urlSchemeTask;
+}
+
+@end
+
+/* =========================================================================
+ * Bonjour (_fastcontrol._tcp.) Event-Driven Browser Using <dns_sd.h>
+ * ========================================================================= */
+
+@class FcMacAppController;
+
+struct FcBonjourCtx;
+
+struct FcDiscoveredRelay {
+    std::string service_name;
+    std::string regtype;
+    std::string domain;
+    uint32_t iface_index;
+    std::string host_target;
+    uint16_t port;
+    std::string ip_v4;
+    std::string fp12;
+    std::string txt_host;
+    bool use_tls;
+    bool has_screen;
+    bool has_voice;
+    uint16_t udp_port;
+    DNSServiceRef resolve_ref;
+    DNSServiceRef addr_ref;
+    FcBonjourCtx *resolve_ctx;
+    FcBonjourCtx *addr_ctx;
+};
+
+@interface FcMacAppController : NSObject <NSApplicationDelegate,
+                                          NSWindowDelegate,
+                                          WKScriptMessageHandler,
+                                          WKNavigationDelegate,
+                                          NSURLSessionDelegate,
+                                          NSURLSessionWebSocketDelegate> {
+    Hub *_hub;
+    ScreenHost *_screenHost;
+    RelayConfig _cfg;
+    char _serversPath[600];
+    char _prefsPath[600];
+    char _notifyPrefsPath[600];
+    char _dataDir[560];
+
+    NSWindow *_mainWindow;
+    WKWebView *_webView;
+    BOOL _webLoaded;
+
+    NSMutableArray<NSDictionary *> *_servers;
+    NSMutableDictionary *_screenPrefs;
+    NSMutableDictionary *_notifyPrefs;
+    NSDictionary *_pendingIntent;
+    NSDictionary *_screenState;
+
+    /* SPKI pin lookup protected by _pinMu (accessed on NSURLSession delegate queue). */
+    pthread_mutex_t _pinMu;
+    NSMutableDictionary<NSString *, NSString *> *_pinsByOrigin;
+    NSString *_stagedOrigin;
+    NSString *_stagedPin;
+
+    NSURLSession *_netSession;
+    NSMutableDictionary<NSString *, NSURLSessionWebSocketTask *> *_wsTasks;
+
+    /* Bonjour discovery on serial GCD queue (0.0% idle CPU). */
+    dispatch_queue_t _bonjourQueue;
+    DNSServiceRef _browseRef;
+    std::map<std::string, FcDiscoveredRelay *> _discovered;
+}
+- (instancetype)initWithHub:(Hub *)hub screenHost:(ScreenHost *)sh config:(const RelayConfig *)cfg;
+- (void)bonjourServiceChanged:(BOOL)added
+                         name:(const char *)name
+                      regtype:(const char *)regtype
+                       domain:(const char *)domain
+                   ifaceIndex:(uint32_t)ifaceIndex;
+- (void)bonjourResolvedKey:(const std::string &)key
+                ifaceIndex:(uint32_t)ifaceIndex
+                hostTarget:(const char *)hostTarget
+                      port:(uint16_t)port
+                    txtLen:(uint16_t)txtLen
+                 txtRecord:(const unsigned char *)txtRecord;
+- (void)bonjourSetAddressForKey:(const std::string &)key ip:(const char *)ip;
+- (void)bonjourNotifyUpdated;
+@end
+
+static void parse_txt_record(const unsigned char *txt,
+                             uint16_t txt_len,
+                             FcDiscoveredRelay *item) {
+    if (!txt || txt_len == 0u || !item) return;
+    auto readKey = [&](const char *key) -> std::string {
+        uint8_t vlen = 0u;
+        const void *val = TXTRecordGetValuePtr(txt_len, txt, key, &vlen);
+        if (!val || vlen == 0u) return std::string();
+        return std::string((const char *)val, (size_t)vlen);
+    };
+    item->fp12 = readKey("fp");
+    item->txt_host = readKey("host");
+    std::string tls = readKey("tls");
+    item->use_tls = (tls == "1" || tls == "true");
+    std::string scr = readKey("screen");
+    item->has_screen = (scr == "1" || scr == "true");
+    std::string vc = readKey("voice");
+    item->has_voice = (vc == "1" || vc == "true");
+    std::string up = readKey("udp");
+    if (!up.empty()) {
+        long p = std::strtol(up.c_str(), NULL, 10);
+        if (p > 0 && p <= 65535) item->udp_port = (uint16_t)p;
+    }
+}
+
+struct FcBonjourCtx {
+    __unsafe_unretained FcMacAppController *ctrl;
+    std::string key;
+};
+
+static void DNSSD_API bonjour_addr_cb(DNSServiceRef sdRef,
+                                      DNSServiceFlags flags,
+                                      uint32_t ifaceIndex,
+                                      DNSServiceErrorType err,
+                                      const char *hostname,
+                                      const struct sockaddr *address,
+                                      uint32_t ttl,
+                                      void *context) {
+    (void)sdRef; (void)flags; (void)ifaceIndex; (void)hostname; (void)ttl;
+    FcBonjourCtx *bctx = (FcBonjourCtx *)context;
+    if (!bctx || err != kDNSServiceErr_NoError || !address || address->sa_family != AF_INET) {
+        return;
+    }
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)address;
+    char ip[64];
+    if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) return;
+    /* Ignore link-local 169.254.x.x if a routable IPv4 exists. */
+    if (std::strncmp(ip, "169.254.", 8u) == 0) return;
+    [bctx->ctrl bonjourSetAddressForKey:bctx->key ip:ip];
+}
+
+static void DNSSD_API bonjour_resolve_cb(DNSServiceRef sdRef,
+                                         DNSServiceFlags flags,
+                                         uint32_t ifaceIndex,
+                                         DNSServiceErrorType err,
+                                         const char *fullname,
+                                         const char *hosttarget,
+                                         uint16_t port_be,
+                                         uint16_t txtLen,
+                                         const unsigned char *txtRecord,
+                                         void *context) {
+    (void)sdRef; (void)flags; (void)fullname;
+    FcBonjourCtx *bctx = (FcBonjourCtx *)context;
+    if (!bctx || err != kDNSServiceErr_NoError) return;
+    uint16_t port = ntohs(port_be);
+    [bctx->ctrl bonjourResolvedKey:bctx->key
+                        ifaceIndex:ifaceIndex
+                        hostTarget:(hosttarget ? hosttarget : "")
+                              port:port
+                            txtLen:txtLen
+                         txtRecord:txtRecord];
+}
+
+static void DNSSD_API bonjour_browse_cb(DNSServiceRef sdRef,
+                                        DNSServiceFlags flags,
+                                        uint32_t ifaceIndex,
+                                        DNSServiceErrorType err,
+                                        const char *serviceName,
+                                        const char *regtype,
+                                        const char *replyDomain,
+                                        void *context) {
+    (void)sdRef;
+    FcMacAppController *ctrl = (__bridge FcMacAppController *)context;
+    if (!ctrl || err != kDNSServiceErr_NoError || !serviceName || !regtype || !replyDomain) return;
+    bool added = (flags & kDNSServiceFlagsAdd) != 0u;
+    [ctrl bonjourServiceChanged:added
+                           name:serviceName
+                        regtype:regtype
+                         domain:replyDomain
+                     ifaceIndex:ifaceIndex];
+}
+
+/* =========================================================================
+ * Injected JS Bridge (window.CodexAndroid + SPKI-Pinned window.fetch Shim)
+ * ========================================================================= */
+
+static NSString *build_bridge_user_script(NSString *initJson) {
+    NSData *d = [initJson dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *b64 = [d base64EncodedStringWithOptions:0];
+    return [NSString stringWithFormat:
+@"(function(){\n"
+"  if (window.__fcMacBridgeInstalled) return;\n"
+"  window.__fcMacBridgeInstalled = true;\n"
+"  function b64ToStr(b64) {\n"
+"    const bin = atob(b64);\n"
+"    const bytes = new Uint8Array(bin.length);\n"
+"    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);\n"
+"    return new TextDecoder('utf-8').decode(bytes);\n"
+"  }\n"
+"  function bytesToB64(u8) {\n"
+"    let bin = '';\n"
+"    const chunk = 0x8000;\n"
+"    for (let i = 0; i < u8.length; i += chunk) {\n"
+"      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));\n"
+"    }\n"
+"    return btoa(bin);\n"
+"  }\n"
+"  const init = JSON.parse(b64ToStr('%@'));\n"
+"  let serversJson = JSON.stringify(init.servers || []);\n"
+"  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false });\n"
+"  let notifyPrefsJson = JSON.stringify(init.notifyPrefs || { completed: true, attention: true, failed: true });\n"
+"  let discoveredJson = JSON.stringify(init.discovered || []);\n"
+"  let pendingIntentJson = init.pendingIntent ? JSON.stringify(init.pendingIntent) : '';\n"
+"  let screenStateJson = JSON.stringify(init.screenState || { covered: false, phase: 'idle' });\n"
+"  let notifEnabled = true;\n"
+"  function post(msg) { try { window.webkit.messageHandlers.fcNative.postMessage(msg); } catch {} }\n"
+"  window.CodexAndroid = {\n"
+"    clientPlatform: () => 'macos',\n"
+"    screenVersion: () => 2,\n"
+"    appVersion: () => init.appVersion || '1.0.0',\n"
+"    getServers: () => serversJson,\n"
+"    setServers: (j) => { serversJson = String(j || '[]'); post({ op: 'setServers', json: serversJson }); },\n"
+"    getScreenPrefs: () => screenPrefsJson,\n"
+"    setScreenPrefs: (j) => { screenPrefsJson = String(j || '{}'); post({ op: 'setScreenPrefs', json: screenPrefsJson }); },\n"
+"    getScreenState: () => screenStateJson,\n"
+"    getDiscoveredRelays: () => discoveredJson,\n"
+"    getNotificationPrefs: () => notifyPrefsJson,\n"
+"    setNotificationPrefs: (j) => { notifyPrefsJson = String(j || '{}'); post({ op: 'setNotificationPrefs', json: notifyPrefsJson }); },\n"
+"    notificationsEnabled: () => notifEnabled,\n"
+"    setNotifications: (on) => { notifEnabled = !!on; post({ op: 'setNotifications', on: !!on }); },\n"
+"    consumeLaunchIntent: () => { const cur = pendingIntentJson; pendingIntentJson = ''; return cur; },\n"
+"    prepareRelayPairing: (url, token, pin) => { post({ op: 'prepareRelayPairing', url: String(url||''), token: String(token||''), pin: String(pin||'') }); return true; },\n"
+"    clearRelayPairing: () => { post({ op: 'clearRelayPairing' }); },\n"
+"    openRelaySocket: (id, serverId, base) => { post({ op: 'openRelaySocket', id: String(id), serverId: String(serverId||''), base: String(base||'') }); },\n"
+"    sendRelaySocket: (id, text) => { post({ op: 'sendRelaySocket', id: String(id), text: String(text||'') }); },\n"
+"    closeRelaySocket: (id) => { post({ op: 'closeRelaySocket', id: String(id) }); },\n"
+"    openScreen: (j) => { post({ op: 'openScreen', json: String(j || '{}') }); },\n"
+"    copy: (text) => { post({ op: 'copy', text: String(text || '') }); },\n"
+"    vibrate: () => {},\n"
+"    setActiveThread: () => {},\n"
+"    setRunningServers: () => {}\n"
+"  };\n"
+"  window.__fcUpdateDiscovered = (b64) => {\n"
+"    discoveredJson = b64ToStr(b64);\n"
+"    try {\n"
+"      const arr = JSON.parse(discoveredJson);\n"
+"      if (Array.isArray(arr) && typeof window.onRelayDiscovered === 'function') {\n"
+"        for (const item of arr) { if (item.serverId) window.onRelayDiscovered(item); }\n"
+"      }\n"
+"      if (typeof window.onNearbyComputersChanged === 'function') window.onNearbyComputersChanged(arr);\n"
+"    } catch {}\n"
+"  };\n"
+"  window.__fcDeliverIntent = (b64) => {\n"
+"    pendingIntentJson = b64ToStr(b64);\n"
+"    if (typeof window.onAndroidIntent === 'function') window.onAndroidIntent();\n"
+"  };\n"
+"  window.__fcRelaySocketEvent = (b64) => {\n"
+"    try {\n"
+"      const ev = JSON.parse(b64ToStr(b64));\n"
+"      if (typeof window.onRelaySocket === 'function') window.onRelaySocket(ev);\n"
+"    } catch {}\n"
+"  };\n"
+"  window.__fcScreenStateEvent = (b64) => {\n"
+"    screenStateJson = b64ToStr(b64);\n"
+"    try {\n"
+"      const st = JSON.parse(screenStateJson);\n"
+"      if (typeof window.onScreenState === 'function') window.onScreenState(st);\n"
+"    } catch {}\n"
+"  };\n"
+"  const origFetch = window.fetch.bind(window);\n"
+"  const pendingFetches = new Map();\n"
+"  let nextFetchId = 1;\n"
+"  window.__fcFetchResolve = (b64) => {\n"
+"    let res;\n"
+"    try { res = JSON.parse(b64ToStr(b64)); } catch { return; }\n"
+"    const slot = pendingFetches.get(res.id);\n"
+"    if (!slot) return;\n"
+"    pendingFetches.delete(res.id);\n"
+"    if (res.error) { slot.reject(new TypeError(res.error)); return; }\n"
+"    let bodyBytes = new Uint8Array(0);\n"
+"    if (res.bodyBase64) {\n"
+"      const bin = atob(res.bodyBase64);\n"
+"      bodyBytes = new Uint8Array(bin.length);\n"
+"      for (let i = 0; i < bin.length; i++) bodyBytes[i] = bin.charCodeAt(i);\n"
+"    }\n"
+"    const hdrs = new Headers();\n"
+"    if (res.headers && typeof res.headers === 'object') {\n"
+"      for (const [k, v] of Object.entries(res.headers)) {\n"
+"        try { hdrs.set(k, String(v)); } catch {}\n"
+"      }\n"
+"    }\n"
+"    const st = Number(res.status) || 200;\n"
+"    const body = (st === 204 || st === 304) ? null : bodyBytes;\n"
+"    slot.resolve(new Response(body, { status: st, statusText: res.statusText || '', headers: hdrs }));\n"
+"  };\n"
+"  window.fetch = async function(input, initArg) {\n"
+"    const isReq = (typeof Request !== 'undefined' && input instanceof Request);\n"
+"    const urlStr = isReq ? input.url : String(input || '');\n"
+"    if (!/^https?:\\/\\//i.test(urlStr)) return origFetch(input, initArg);\n"
+"    const opts = initArg || {};\n"
+"    const method = (opts.method || (isReq ? input.method : 'GET') || 'GET').toUpperCase();\n"
+"    const hdrObj = {};\n"
+"    const srcHdrs = opts.headers || (isReq ? input.headers : null);\n"
+"    if (srcHdrs) {\n"
+"      new Headers(srcHdrs).forEach((v, k) => { hdrObj[k] = v; });\n"
+"    }\n"
+"    let bodyB64 = '';\n"
+"    const rawBody = (opts.body !== undefined) ? opts.body : (isReq && method !== 'GET' && method !== 'HEAD' ? await input.clone().arrayBuffer() : null);\n"
+"    if (rawBody != null) {\n"
+"      if (typeof rawBody === 'string') {\n"
+"        bodyB64 = bytesToB64(new TextEncoder().encode(rawBody));\n"
+"      } else if (rawBody instanceof ArrayBuffer) {\n"
+"        bodyB64 = bytesToB64(new Uint8Array(rawBody));\n"
+"      } else if (ArrayBuffer.isView(rawBody)) {\n"
+"        bodyB64 = bytesToB64(new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength));\n"
+"      } else if (typeof Blob !== 'undefined' && rawBody instanceof Blob) {\n"
+"        bodyB64 = bytesToB64(new Uint8Array(await rawBody.arrayBuffer()));\n"
+"      }\n"
+"    }\n"
+"    const id = nextFetchId++;\n"
+"    return new Promise((resolve, reject) => {\n"
+"      if (opts.signal?.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }\n"
+"      pendingFetches.set(id, { resolve, reject });\n"
+"      if (opts.signal) {\n"
+"        opts.signal.addEventListener('abort', () => {\n"
+"          if (pendingFetches.delete(id)) reject(new DOMException('Aborted', 'AbortError'));\n"
+"        }, { once: true });\n"
+"      }\n"
+"      try {\n"
+"        window.webkit.messageHandlers.fcFetch.postMessage({\n"
+"          id, url: urlStr, method, headers: hdrObj, bodyBase64: bodyB64\n"
+"        });\n"
+"      } catch (e) {\n"
+"        pendingFetches.delete(id);\n"
+"        reject(e);\n"
+"      }\n"
+"    });\n"
+"  };\n"
+"})();\n", b64];
+}
+
+/* =========================================================================
+ * FcMacAppController Implementation
+ * ========================================================================= */
+
+static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, const char *err);
+
+@implementation FcMacAppController
+
+- (instancetype)initWithHub:(Hub *)hub screenHost:(ScreenHost *)sh config:(const RelayConfig *)cfg {
+    self = [super init];
+    if (self) {
+        _hub = hub;
+        _screenHost = sh;
+        if (cfg) {
+            _cfg = *cfg;
+        } else {
+            std::memset(&_cfg, 0, sizeof(_cfg));
+            _cfg.port = DEFAULT_PORT;
+            const char *h = std::getenv("HOME");
+            std::snprintf(_cfg.home_dir, sizeof(_cfg.home_dir), "%s", (h && h[0]) ? h : "/tmp");
+            std::snprintf(_cfg.host_name, sizeof(_cfg.host_name), "Mac");
+            std::snprintf(_cfg.token_file, sizeof(_cfg.token_file), "%s/.fastcontrol/token", _cfg.home_dir);
+        }
+        ensure_fc_dir(_cfg.home_dir);
+        std::snprintf(_dataDir, sizeof(_dataDir), "%s/.fastcontrol", _cfg.home_dir);
+        std::snprintf(_serversPath, sizeof(_serversPath), "%s/mac-client-servers.json", _dataDir);
+        std::snprintf(_prefsPath, sizeof(_prefsPath), "%s/mac-client-prefs.json", _dataDir);
+        std::snprintf(_notifyPrefsPath, sizeof(_notifyPrefsPath), "%s/mac-client-notify.json", _dataDir);
+
+        pthread_mutex_init(&_pinMu, NULL);
+        _pinsByOrigin = [NSMutableDictionary dictionary];
+        _wsTasks = [NSMutableDictionary dictionary];
+        _screenState = @{ @"covered" : @NO, @"phase" : @"idle" };
+        _bonjourQueue = dispatch_queue_create("com.fastcontrol.bonjour", DISPATCH_QUEUE_SERIAL);
+        _browseRef = NULL;
+
+        [self loadPersistedState];
+        [self rebuildPinIndex];
+
+        NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        scfg.timeoutIntervalForRequest = 15.0;
+        scfg.timeoutIntervalForResource = 60.0;
+        scfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _netSession = [NSURLSession sessionWithConfiguration:scfg delegate:self delegateQueue:nil];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self stopBonjour];
+    pthread_mutex_destroy(&_pinMu);
+}
+
+- (void)loadPersistedState {
+    NSString *sraw = read_file_string_bounded(_serversPath, 262144u);
+    id parsed = json_decode_ns(sraw);
+    _servers = [parsed isKindOfClass:[NSArray class]]
+        ? [NSMutableArray arrayWithArray:(NSArray *)parsed]
+        : [NSMutableArray array];
+
+    NSString *praw = read_file_string_bounded(_prefsPath, 16384u);
+    id pp = json_decode_ns(praw);
+    _screenPrefs = [pp isKindOfClass:[NSDictionary class]]
+        ? [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)pp]
+        : [NSMutableDictionary dictionaryWithDictionary:@{
+            @"openFullScreen" : @YES,
+            @"cursorHighlight" : @NO,
+            @"autoSyncClipboard" : @YES
+        }];
+    if (_screenPrefs[@"openFullScreen"] == nil) {
+        _screenPrefs[@"openFullScreen"] = @YES;
+    }
+
+    NSString *nraw = read_file_string_bounded(_notifyPrefsPath, 16384u);
+    id np = json_decode_ns(nraw);
+    _notifyPrefs = [np isKindOfClass:[NSDictionary class]]
+        ? [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)np]
+        : [NSMutableDictionary dictionaryWithDictionary:@{
+            @"completed" : @YES,
+            @"attention" : @YES,
+            @"failed" : @YES
+        }];
+
+    /* Auto-seed "This Mac" on first launch if local token exists and no entry already matches. */
+    NSString *localToken = nil;
+    if (_cfg.token[0] != '\0') {
+        localToken = [NSString stringWithUTF8String:_cfg.token];
+    } else {
+        NSString *tokFile = read_file_string_bounded(_cfg.token_file, 4096u);
+        if (tokFile.length > 0) {
+            localToken = [tokFile stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+    }
+    if (localToken.length >= 32) {
+        NSString *localUrl = [NSString stringWithFormat:@"http://127.0.0.1:%d",
+                              _cfg.port > 0 ? _cfg.port : DEFAULT_PORT];
+        BOOL already = NO;
+        for (NSDictionary *entry in _servers) {
+            NSString *eu = [entry[@"url"] isKindOfClass:[NSString class]] ? entry[@"url"] : @"";
+            NSString *et = [entry[@"token"] isKindOfClass:[NSString class]] ? entry[@"token"] : @"";
+            if ([eu isEqualToString:localUrl] || [et isEqualToString:localToken]) {
+                already = YES;
+                break;
+            }
+        }
+        if (!already) {
+            NSString *hostName = (_cfg.host_name[0] != '\0')
+                ? [NSString stringWithUTF8String:_cfg.host_name]
+                : ([[NSHost currentHost] localizedName] ?: @"This Mac");
+            NSDictionary *selfEntry = @{
+                @"id" : @"this-mac",
+                @"url" : localUrl,
+                @"token" : localToken,
+                @"name" : hostName,
+                @"custom" : @NO,
+                @"pin" : @"",
+                @"alts" : @[]
+            };
+            [_servers insertObject:selfEntry atIndex:0];
+            write_file_string_0600(_serversPath, json_encode_ns(_servers, @"[]"));
+        }
+    }
+}
+
+- (void)rebuildPinIndex {
+    pthread_mutex_lock(&_pinMu);
+    [_pinsByOrigin removeAllObjects];
+    for (NSDictionary *s in _servers) {
+        NSString *pin = [s[@"pin"] isKindOfClass:[NSString class]] ? s[@"pin"] : @"";
+        if (pin.length != 64) continue;
+        NSString *u = [s[@"url"] isKindOfClass:[NSString class]] ? s[@"url"] : @"";
+        NSString *orig = normalize_origin_ns(u);
+        if (orig.length > 0) _pinsByOrigin[orig] = pin;
+        NSArray *alts = [s[@"alts"] isKindOfClass:[NSArray class]] ? s[@"alts"] : nil;
+        for (id a in alts) {
+            if ([a isKindOfClass:[NSString class]]) {
+                NSString *ao = normalize_origin_ns((NSString *)a);
+                if (ao.length > 0) _pinsByOrigin[ao] = pin;
+            }
+        }
+    }
+    pthread_mutex_unlock(&_pinMu);
+}
+
+- (NSString *)expectedPinForURL:(NSURL *)url {
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"https"]) return nil;
+    NSString *orig = normalize_origin_ns(url.absoluteString);
+    if (orig.length == 0) return nil;
+    pthread_mutex_lock(&_pinMu);
+    NSString *pin = _pinsByOrigin[orig];
+    if (!pin && _stagedOrigin.length > 0 && [_stagedOrigin isEqualToString:orig] && _stagedPin.length == 64) {
+        pin = _stagedPin;
+    }
+    pthread_mutex_unlock(&_pinMu);
+    return pin;
+}
+
+/* =========================================================================
+ * Native Menu Bar & Main Window Setup
+ * ========================================================================= */
+
+- (void)setupMainMenu {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    /* FastControl Menu */
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"FastControl"];
+    [appMenu addItemWithTitle:@"About FastControl" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *settingsItem = [appMenu addItemWithTitle:@"Settings" action:@selector(onMenuSettings:) keyEquivalent:@","];
+    settingsItem.target = self;
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Hide FastControl" action:@selector(hide:) keyEquivalent:@"h"];
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagOption | NSEventModifierFlagCommand;
+    [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit FastControl" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+    [mainMenu addItem:appItem];
+
+    /* File Menu */
+    NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *pairItem = [fileMenu addItemWithTitle:@"Pair Computer" action:@selector(onMenuSettings:) keyEquivalent:@"p"];
+    pairItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    pairItem.target = self;
+    NSMenuItem *copyLinkItem = [fileMenu addItemWithTitle:@"Copy This Mac's Pairing Link"
+                                                  action:@selector(onMenuCopyLocalPairLink:)
+                                           keyEquivalent:@""];
+    copyLinkItem.target = self;
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    fileItem.submenu = fileMenu;
+    [mainMenu addItem:fileItem];
+
+    /* Edit Menu (required for Cmd+C/V/X/A/Z in WKWebView inputs) */
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+    [mainMenu addItem:editItem];
+
+    /* View Menu */
+    NSMenuItem *viewItem = [[NSMenuItem alloc] init];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *reloadItem = [viewMenu addItemWithTitle:@"Reload" action:@selector(onMenuReload:) keyEquivalent:@"r"];
+    reloadItem.target = self;
+    NSMenuItem *fsItem = [viewMenu addItemWithTitle:@"Toggle Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
+    fsItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+    viewItem.submenu = viewMenu;
+    [mainMenu addItem:viewItem];
+
+    /* Window Menu */
+    NSMenuItem *winItem = [[NSMenuItem alloc] init];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    [winMenu addItem:[NSMenuItem separatorItem]];
+    [winMenu addItemWithTitle:@"Bring All To Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    winItem.submenu = winMenu;
+    [mainMenu addItem:winItem];
+
+    [NSApp setMainMenu:mainMenu];
+    [NSApp setWindowsMenu:winMenu];
+}
+
+- (void)buildMainWindow {
+    if (_mainWindow) {
+        [_mainWindow makeKeyAndOrderFront:nil];
+        return;
+    }
+
+    NSScreen *scr = [NSScreen mainScreen];
+    NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    CGFloat w = std::min((CGFloat)1320.0, vis.size.width * 0.90);
+    CGFloat h = std::min((CGFloat)860.0, vis.size.height * 0.90);
+    NSRect rect = NSMakeRect(vis.origin.x + (vis.size.width - w) * 0.5,
+                             vis.origin.y + (vis.size.height - h) * 0.5,
+                             w, h);
+
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled |
+                             NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskMiniaturizable |
+                             NSWindowStyleMaskResizable;
+    _mainWindow = [[NSWindow alloc] initWithContentRect:rect
+                                              styleMask:mask
+                                                backing:NSBackingStoreBuffered
+                                                  defer:NO];
+    _mainWindow.delegate = self;
+    _mainWindow.title = @"FastControl";
+    _mainWindow.minSize = NSMakeSize(390, 600);
+    _mainWindow.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    [_mainWindow setFrameAutosaveName:@"FastControlMainWindow"];
+
+    WKWebViewConfiguration *wcfg = [[WKWebViewConfiguration alloc] init];
+    wcfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    [wcfg setURLSchemeHandler:[[FcWebSchemeHandler alloc] init]
+                 forURLScheme:[NSString stringWithUTF8String:kFcAppScheme]];
+
+    NSDictionary *initPayload = @{
+        @"appVersion" : [NSString stringWithUTF8String:RELAY_VERSION_STR],
+        @"servers" : _servers ?: @[],
+        @"screenPrefs" : _screenPrefs ?: @{},
+        @"notifyPrefs" : _notifyPrefs ?: @{},
+        @"discovered" : [self buildDiscoveredArraySnapshot],
+        @"pendingIntent" : _pendingIntent ?: [NSNull null],
+        @"screenState" : _screenState ?: @{ @"covered" : @NO, @"phase" : @"idle" }
+    };
+    _pendingIntent = nil;
+    NSString *bridgeJs = build_bridge_user_script(json_encode_ns(initPayload, @"{}"));
+    WKUserScript *script = [[WKUserScript alloc] initWithSource:bridgeJs
+                                                  injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                               forMainFrameOnly:YES];
+    WKUserContentController *ucc = [[WKUserContentController alloc] init];
+    [ucc addUserScript:script];
+    [ucc addScriptMessageHandler:self name:@"fcNative"];
+    [ucc addScriptMessageHandler:self name:@"fcFetch"];
+    wcfg.userContentController = ucc;
+
+    _webView = [[WKWebView alloc] initWithFrame:_mainWindow.contentView.bounds configuration:wcfg];
+    _webView.navigationDelegate = self;
+    _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [_mainWindow.contentView addSubview:_webView];
+
+    NSURL *entryUrl = [NSURL URLWithString:@"fcapp://app/index.html"];
+    [_webView loadRequest:[NSURLRequest requestWithURL:entryUrl]];
+
+    [_mainWindow makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)evalJsWithB64Fn:(NSString *)fnName jsonObject:(id)obj {
+    NSString *json = json_encode_ns(obj, @"{}");
+    NSData *d = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *b64 = [d base64EncodedStringWithOptions:0];
+    NSString *call = [NSString stringWithFormat:@"window.%@ && window.%@('%@');", fnName, fnName, b64];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->_webView) {
+            [self->_webView evaluateJavaScript:call completionHandler:nil];
+        }
+    });
+}
+
+/* =========================================================================
+ * NSApplicationDelegate & Menu Actions
+ * ========================================================================= */
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    [self setupMainMenu];
+    [self buildMainWindow];
+    [self startBonjour];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    if (!flag) {
+        [self buildMainWindow];
+    } else if (_mainWindow) {
+        [_mainWindow makeKeyAndOrderFront:nil];
+    }
+    return YES;
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    (void)sender;
+    /* Quit cleanly when user closes the main window and no remote viewer is open. */
+    return !fc_mac_viewer_is_window_open();
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    fc_mac_viewer_close_window();
+    [self stopBonjour];
+    for (NSURLSessionWebSocketTask *task in _wsTasks.allValues) {
+        [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
+    }
+    [_wsTasks removeAllObjects];
+    [_netSession invalidateAndCancel];
+    _netSession = nil;
+    if (_webView) {
+        [_webView.configuration.userContentController removeScriptMessageHandlerForName:@"fcNative"];
+        [_webView.configuration.userContentController removeScriptMessageHandlerForName:@"fcFetch"];
+    }
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    for (NSURL *url in urls) {
+        if (![url.scheme.lowercaseString isEqualToString:@"fastcontrol"]) continue;
+        if (![url.host.lowercaseString isEqualToString:@"pair"]) continue;
+        NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+        NSString *pUrl = nil, *pTok = nil, *pName = nil, *pPin = nil, *pAlts = nil;
+        for (NSURLQueryItem *q in comps.queryItems) {
+            if ([q.name isEqualToString:@"url"]) pUrl = q.value;
+            else if ([q.name isEqualToString:@"t"]) pTok = q.value;
+            else if ([q.name isEqualToString:@"name"]) pName = q.value;
+            else if ([q.name isEqualToString:@"pin"]) pPin = q.value;
+            else if ([q.name isEqualToString:@"alts"]) pAlts = q.value;
+        }
+        if (pUrl.length == 0 || pTok.length == 0) continue;
+        NSArray *altsArr = @[];
+        if (pAlts.length > 0) {
+            id parsed = json_decode_ns(pAlts);
+            if ([parsed isKindOfClass:[NSArray class]]) altsArr = (NSArray *)parsed;
+        }
+        NSDictionary *intent = @{
+            @"type" : @"pair",
+            @"url" : pUrl,
+            @"token" : pTok,
+            @"name" : pName ?: @"",
+            @"pin" : pPin ?: @"",
+            @"alts" : altsArr
+        };
+        if (_webLoaded) {
+            [self evalJsWithB64Fn:@"__fcDeliverIntent" jsonObject:intent];
+        } else {
+            _pendingIntent = intent;
+        }
+        [self buildMainWindow];
+    }
+}
+
+- (void)onMenuSettings:(id)sender {
+    (void)sender;
+    if (_webView) {
+        [_webView evaluateJavaScript:@"if (typeof openSheet === 'function') openSheet('macs');"
+                   completionHandler:nil];
+    }
+}
+
+- (void)onMenuReload:(id)sender {
+    (void)sender;
+    [_webView reload];
+}
+
+- (void)onMenuCopyLocalPairLink:(id)sender {
+    (void)sender;
+    char link[4096];
+    link[0] = '\0';
+    if (_hub) {
+        char urls[16][256];
+        char pin[65];
+        size_t n = hub_get_addresses(_hub, urls, 16, pin, sizeof(pin));
+        const char *ptrs[16];
+        for (size_t i = 0u; i < n; ++i) ptrs[i] = urls[i];
+        const RelayConfig *hcfg = hub_config(_hub);
+        if (hcfg && n > 0u) {
+            (void)pairing_build_link(hcfg->host_name, ptrs, n, hcfg->token, pin, link, sizeof(link));
+        }
+    } else {
+        /* Build pairing link from local ~/.fastcontrol/token + discovered LAN/Tailscale IPs. */
+        NSString *tok = read_file_string_bounded(_cfg.token_file, 4096u);
+        tok = [tok stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (tok.length >= 32) {
+            char ips[16][64];
+            char pref[64];
+            size_t cnt = net_discover_addrs(ips, 16u, pref, sizeof(pref));
+            char urls[16][256];
+            const char *ptrs[16];
+            size_t ucnt = 0u;
+            char cert_path[600];
+            char pin[65] = "";
+            std::snprintf(cert_path, sizeof(cert_path), "%s/tls/cert.pem", _dataDir);
+            bool has_tls = fc_macos_pem_file_spki_pin(cert_path, pin);
+            const char *scheme = has_tls ? "https" : "http";
+            int port = _cfg.port > 0 ? _cfg.port : DEFAULT_PORT;
+            for (size_t i = 0u; i < cnt && ucnt < 16u; ++i) {
+                if (std::strncmp(ips[i], "127.", 4u) == 0 || std::strcmp(ips[i], "::1") == 0) continue;
+                std::snprintf(urls[ucnt], sizeof(urls[0]), "%s://%s:%d", scheme, ips[i], port);
+                ptrs[ucnt] = urls[ucnt];
+                ucnt++;
+            }
+            if (ucnt > 0u) {
+                (void)pairing_build_link(_cfg.host_name, ptrs, ucnt, tok.UTF8String,
+                                         has_tls ? pin : "", link, sizeof(link));
+            }
+        }
+    }
+    if (link[0] != '\0') {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:[NSString stringWithUTF8String:link] forType:NSPasteboardTypeString];
+        if (_webView) {
+            [_webView evaluateJavaScript:@"if (typeof toast === 'function') toast('Copied Pairing Link');"
+                       completionHandler:nil];
+        }
+    }
+}
+
+/* =========================================================================
+ * WKNavigationDelegate
+ * ========================================================================= */
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    _webLoaded = YES;
+    [self bonjourNotifyUpdated];
+}
+
+/* =========================================================================
+ * WKScriptMessageHandler (fcNative + fcFetch)
+ * ========================================================================= */
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *body = (NSDictionary *)message.body;
+
+    if ([message.name isEqualToString:@"fcFetch"]) {
+        [self handleJsFetch:body];
+        return;
+    }
+
+    if (![message.name isEqualToString:@"fcNative"]) return;
+    NSString *op = [body[@"op"] isKindOfClass:[NSString class]] ? body[@"op"] : @"";
+
+    if ([op isEqualToString:@"setServers"]) {
+        NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"[]";
+        id parsed = json_decode_ns(j);
+        if ([parsed isKindOfClass:[NSArray class]]) {
+            _servers = [NSMutableArray arrayWithArray:(NSArray *)parsed];
+            write_file_string_0600(_serversPath, j);
+            [self rebuildPinIndex];
+            [self bonjourNotifyUpdated];
+        }
+    } else if ([op isEqualToString:@"setScreenPrefs"]) {
+        NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
+        id parsed = json_decode_ns(j);
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            _screenPrefs = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)parsed];
+            write_file_string_0600(_prefsPath, j);
+            if (_screenPrefs[@"cursorHighlight"] != nil) {
+                fc_mac_viewer_set_cursor_highlight([_screenPrefs[@"cursorHighlight"] boolValue]);
+            }
+            if (_screenPrefs[@"autoSyncClipboard"] != nil) {
+                fc_mac_viewer_set_sync_clipboard([_screenPrefs[@"autoSyncClipboard"] boolValue]);
+            }
+        }
+    } else if ([op isEqualToString:@"setNotificationPrefs"]) {
+        NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
+        id parsed = json_decode_ns(j);
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+            _notifyPrefs = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)parsed];
+            write_file_string_0600(_notifyPrefsPath, j);
+        }
+    } else if ([op isEqualToString:@"prepareRelayPairing"]) {
+        NSString *urlStr = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : @"";
+        NSString *pin = [body[@"pin"] isKindOfClass:[NSString class]] ? body[@"pin"] : @"";
+        NSString *orig = normalize_origin_ns(urlStr);
+        pthread_mutex_lock(&_pinMu);
+        _stagedOrigin = orig;
+        _stagedPin = (pin.length == 64) ? pin.lowercaseString : nil;
+        pthread_mutex_unlock(&_pinMu);
+    } else if ([op isEqualToString:@"clearRelayPairing"]) {
+        pthread_mutex_lock(&_pinMu);
+        _stagedOrigin = nil;
+        _stagedPin = nil;
+        pthread_mutex_unlock(&_pinMu);
+    } else if ([op isEqualToString:@"openRelaySocket"]) {
+        NSString *sid = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : @"";
+        NSString *serverId = [body[@"serverId"] isKindOfClass:[NSString class]] ? body[@"serverId"] : @"";
+        NSString *base = [body[@"base"] isKindOfClass:[NSString class]] ? body[@"base"] : @"";
+        [self openNativeWebSocket:sid serverId:serverId base:base];
+    } else if ([op isEqualToString:@"sendRelaySocket"]) {
+        NSString *sid = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : @"";
+        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
+        NSURLSessionWebSocketTask *task = _wsTasks[sid];
+        if (task) {
+            [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:text]
+            completionHandler:^(NSError *err) { (void)err; }];
+        }
+    } else if ([op isEqualToString:@"closeRelaySocket"]) {
+        NSString *sid = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : @"";
+        NSURLSessionWebSocketTask *task = _wsTasks[sid];
+        [_wsTasks removeObjectForKey:sid];
+        if (task) {
+            [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+        }
+    } else if ([op isEqualToString:@"openScreen"]) {
+        NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
+        [self handleOpenScreenJson:j];
+    } else if ([op isEqualToString:@"copy"]) {
+        NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:text forType:NSPasteboardTypeString];
+    }
+}
+
+/* =========================================================================
+ * Pinned HTTP Fetch Bridge (window.fetch -> NSURLSession)
+ * ========================================================================= */
+
+- (void)handleJsFetch:(NSDictionary *)reqDict {
+    NSNumber *reqId = [reqDict[@"id"] isKindOfClass:[NSNumber class]] ? reqDict[@"id"] : @0;
+    NSString *urlStr = [reqDict[@"url"] isKindOfClass:[NSString class]] ? reqDict[@"url"] : @"";
+    NSString *method = [reqDict[@"method"] isKindOfClass:[NSString class]] ? reqDict[@"method"] : @"GET";
+    NSDictionary *hdrs = [reqDict[@"headers"] isKindOfClass:[NSDictionary class]] ? reqDict[@"headers"] : nil;
+    NSString *bodyB64 = [reqDict[@"bodyBase64"] isKindOfClass:[NSString class]] ? reqDict[@"bodyBase64"] : @"";
+
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) {
+        [self evalJsWithB64Fn:@"__fcFetchResolve"
+                   jsonObject:@{ @"id" : reqId, @"error" : @"Invalid URL" }];
+        return;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:15.0];
+    req.HTTPMethod = method;
+    for (NSString *k in hdrs) {
+        id v = hdrs[k];
+        if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
+            [req setValue:(NSString *)v forHTTPHeaderField:k];
+        }
+    }
+    if (bodyB64.length > 0) {
+        NSData *bodyData = [[NSData alloc] initWithBase64EncodedString:bodyB64 options:0];
+        if (bodyData) req.HTTPBody = bodyData;
+    }
+
+    __weak FcMacAppController *weakSelf = self;
+    NSURLSessionDataTask *task =
+        [_netSession dataTaskWithRequest:req
+                       completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                           FcMacAppController *strong = weakSelf;
+                           if (!strong) return;
+                           if (error) {
+                               [strong evalJsWithB64Fn:@"__fcFetchResolve"
+                                            jsonObject:@{
+                                                @"id" : reqId,
+                                                @"error" : error.localizedDescription ?: @"Network Error"
+                                            }];
+                               return;
+                           }
+                           NSInteger status = 200;
+                           NSMutableDictionary *rh = [NSMutableDictionary dictionary];
+                           if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                               NSHTTPURLResponse *hr = (NSHTTPURLResponse *)response;
+                               status = hr.statusCode;
+                               for (id k in hr.allHeaderFields) {
+                                   id v = hr.allHeaderFields[k];
+                                   if ([k isKindOfClass:[NSString class]] && [v isKindOfClass:[NSString class]]) {
+                                       rh[(NSString *)k] = (NSString *)v;
+                                   }
+                               }
+                           }
+                           NSString *b64 = data.length > 0 ? [data base64EncodedStringWithOptions:0] : @"";
+                           [strong evalJsWithB64Fn:@"__fcFetchResolve"
+                                        jsonObject:@{
+                                            @"id" : reqId,
+                                            @"status" : @(status),
+                                            @"statusText" : [NSHTTPURLResponse localizedStringForStatusCode:status] ?: @"",
+                                            @"headers" : rh,
+                                            @"bodyBase64" : b64
+                                        }];
+                       }];
+    [task resume];
+}
+
+/* =========================================================================
+ * Pinned WebSocket Bridge (PinnedRelaySocket -> NSURLSessionWebSocketTask)
+ * ========================================================================= */
+
+- (void)openNativeWebSocket:(NSString *)socketId serverId:(NSString *)serverId base:(NSString *)base {
+    NSDictionary *srv = nil;
+    for (NSDictionary *s in _servers) {
+        if ([s[@"id"] isKindOfClass:[NSString class]] && [s[@"id"] isEqualToString:serverId]) {
+            srv = s;
+            break;
+        }
+    }
+    NSString *token = [srv[@"token"] isKindOfClass:[NSString class]] ? srv[@"token"] : @"";
+    if (!srv || token.length == 0 || base.length == 0) {
+        [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                   jsonObject:@{ @"id" : socketId, @"event" : @"close" }];
+        return;
+    }
+
+    NSString *wsBase = base;
+    if ([wsBase hasPrefix:@"https://"]) {
+        wsBase = [@"wss://" stringByAppendingString:[wsBase substringFromIndex:8]];
+    } else if ([wsBase hasPrefix:@"http://"]) {
+        wsBase = [@"ws://" stringByAppendingString:[wsBase substringFromIndex:7]];
+    }
+    NSCharacterSet *allowed = [NSCharacterSet URLQueryAllowedCharacterSet];
+    NSString *encTok = [token stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: token;
+    NSURL *wsUrl = [NSURL URLWithString:[NSString stringWithFormat:@"%@/ws?t=%@", wsBase, encTok]];
+    if (!wsUrl) {
+        [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                   jsonObject:@{ @"id" : socketId, @"event" : @"close" }];
+        return;
+    }
+
+    NSURLSessionWebSocketTask *task = [_netSession webSocketTaskWithURL:wsUrl];
+    task.maximumMessageSize = 8 * 1024 * 1024;
+    task.taskDescription = socketId;
+    _wsTasks[socketId] = task;
+    [task resume];
+    [self receiveLoopForWebSocket:task socketId:socketId];
+}
+
+- (void)receiveLoopForWebSocket:(NSURLSessionWebSocketTask *)task socketId:(NSString *)socketId {
+    __weak FcMacAppController *weakSelf = self;
+    [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
+        FcMacAppController *strong = weakSelf;
+        if (!strong) return;
+        if (error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (strong->_wsTasks[socketId] == task) {
+                    [strong->_wsTasks removeObjectForKey:socketId];
+                    [strong evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                                 jsonObject:@{ @"id" : socketId, @"event" : @"close" }];
+                }
+            });
+            return;
+        }
+        NSString *text = nil;
+        if (message.type == NSURLSessionWebSocketMessageTypeString) {
+            text = message.string;
+        } else if (message.data) {
+            text = [[NSString alloc] initWithData:message.data encoding:NSUTF8StringEncoding];
+        }
+        if (text) {
+            const NSUInteger kChunk = 128 * 1024;
+            if (text.length <= kChunk) {
+                [strong evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                             jsonObject:@{ @"id" : socketId, @"event" : @"message", @"text" : text }];
+            } else {
+                for (NSUInteger off = 0; off < text.length; off += kChunk) {
+                    NSUInteger len = MIN(kChunk, text.length - off);
+                    BOOL last = (off + len >= text.length);
+                    [strong evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                                 jsonObject:@{
+                                     @"id" : socketId,
+                                     @"event" : @"chunk",
+                                     @"text" : [text substringWithRange:NSMakeRange(off, len)],
+                                     @"last" : @(last)
+                                 }];
+                }
+            }
+        }
+        [strong receiveLoopForWebSocket:task socketId:socketId];
+    }];
+}
+
+- (void)URLSession:(NSURLSession *)session
+     webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
+didOpenWithProtocol:(NSString *)protocol {
+    (void)session; (void)protocol;
+    NSString *sid = webSocketTask.taskDescription;
+    if (sid.length > 0) {
+        [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                   jsonObject:@{ @"id" : sid, @"event" : @"open" }];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+     webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
+  didCloseWithCode:(NSURLSessionWebSocketCloseCode)closeCode
+            reason:(NSData *)reason {
+    (void)session; (void)closeCode; (void)reason;
+    NSString *sid = webSocketTask.taskDescription;
+    if (sid.length > 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_wsTasks[sid] == webSocketTask) {
+                [self->_wsTasks removeObjectForKey:sid];
+                [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                           jsonObject:@{ @"id" : sid, @"event" : @"close" }];
+            }
+        });
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    (void)session;
+    if ([task isKindOfClass:[NSURLSessionWebSocketTask class]] && error) {
+        NSString *sid = task.taskDescription;
+        if (sid.length > 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_wsTasks[sid] == task) {
+                    [self->_wsTasks removeObjectForKey:sid];
+                    [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                               jsonObject:@{ @"id" : sid, @"event" : @"close" }];
+                }
+            });
+        }
+    }
+}
+
+/* Shared SPKI TLS Challenge Verification For Both Fetch And WebSockets */
+
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
+    (void)session;
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        SecTrustRef trust = challenge.protectionSpace.serverTrust;
+        NSURLProtectionSpace *ps = challenge.protectionSpace;
+        NSString *host = ps.host.lowercaseString ?: @"";
+        NSInteger port = ps.port > 0 ? ps.port : 443;
+        NSString *orig = [NSString stringWithFormat:@"https://%@:%ld", host, (long)port];
+
+        pthread_mutex_lock(&_pinMu);
+        NSString *pin = _pinsByOrigin[orig];
+        if (!pin && _stagedOrigin.length > 0 && [_stagedOrigin isEqualToString:orig] && _stagedPin.length == 64) {
+            pin = _stagedPin;
+        }
+        pthread_mutex_unlock(&_pinMu);
+
+        if (pin.length == 64 && trust != NULL) {
+            if (fc_macos_trust_matches_spki_pin(trust, pin.UTF8String)) {
+                completionHandler(NSURLSessionAuthChallengeUseCredential,
+                                  [NSURLCredential credentialForTrust:trust]);
+                return;
+            }
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+            return;
+        }
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+
+/* =========================================================================
+ * Opening Native Full-Screen Remote Desktop Viewer From JS
+ * ========================================================================= */
+
+- (void)handleOpenScreenJson:(NSString *)jsonStr {
+    id parsed = json_decode_ns(jsonStr);
+    if (![parsed isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *req = (NSDictionary *)parsed;
+    NSString *serverId = [req[@"server"] isKindOfClass:[NSString class]] ? req[@"server"] : @"";
+    NSString *base = [req[@"base"] isKindOfClass:[NSString class]] ? req[@"base"] : @"";
+
+    NSDictionary *srv = nil;
+    for (NSDictionary *s in _servers) {
+        if ([s[@"id"] isKindOfClass:[NSString class]] && [s[@"id"] isEqualToString:serverId]) {
+            srv = s;
+            break;
+        }
+    }
+    if (!srv) return;
+
+    NSString *effectiveBase = base.length > 0 ? base :
+        ([srv[@"url"] isKindOfClass:[NSString class]] ? srv[@"url"] : @"");
+    NSString *token = [srv[@"token"] isKindOfClass:[NSString class]] ? srv[@"token"] : @"";
+    NSString *pin = [srv[@"pin"] isKindOfClass:[NSString class]] ? srv[@"pin"] : @"";
+    NSString *name = [srv[@"name"] isKindOfClass:[NSString class]] ? srv[@"name"] : @"Computer";
+    if (effectiveBase.length == 0 || token.length == 0) return;
+
+    FcMacViewerConfig vcfg;
+    std::memset(&vcfg, 0, sizeof(vcfg));
+    std::snprintf(vcfg.server_id, sizeof(vcfg.server_id), "%s", serverId.UTF8String);
+    std::snprintf(vcfg.base_url, sizeof(vcfg.base_url), "%s", effectiveBase.UTF8String);
+    std::snprintf(vcfg.token, sizeof(vcfg.token), "%s", token.UTF8String);
+    if (pin.length == 64) {
+        std::snprintf(vcfg.tls_pin, sizeof(vcfg.tls_pin), "%s", pin.UTF8String);
+    }
+    std::snprintf(vcfg.host_name, sizeof(vcfg.host_name), "%s", name.UTF8String);
+    std::snprintf(vcfg.data_dir, sizeof(vcfg.data_dir), "%s", _dataDir);
+    vcfg.target_width = 2560u;
+    vcfg.target_height = 1440u;
+    vcfg.target_fps = 120u;
+    vcfg.max_bitrate_kbps = 28000u;
+    vcfg.codec = MD_CODEC_HEVC;
+    vcfg.preset = MD_QUALITY_CRISP_TEXT;
+    vcfg.open_fullscreen = (_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue];
+    vcfg.cursor_highlight = [_screenPrefs[@"cursorHighlight"] boolValue];
+    vcfg.sync_clipboard = (_screenPrefs[@"autoSyncClipboard"] == nil) ? true : [_screenPrefs[@"autoSyncClipboard"] boolValue];
+
+    (void)fc_mac_viewer_open_window(&vcfg, mac_app_viewer_ui_cb, (__bridge void *)self);
+}
+
+- (void)onViewerUiCovered:(BOOL)covered phase:(NSString *)phase error:(NSString *)error {
+    NSMutableDictionary *st = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"covered" : @(covered),
+        @"phase" : phase ?: @"idle"
+    }];
+    if (error.length > 0) {
+        st[@"error"] = @{ @"message" : error };
+    }
+    _screenState = st;
+    [self evalJsWithB64Fn:@"__fcScreenStateEvent" jsonObject:st];
+    if (!covered) {
+        if (_mainWindow && _mainWindow.isVisible) {
+            [_mainWindow makeKeyAndOrderFront:nil];
+        } else if ([phase isEqualToString:@"closed"] && !fc_mac_viewer_is_window_open()) {
+            [NSApp terminate:nil];
+        }
+    }
+}
+
+/* =========================================================================
+ * Bonjour (_fastcontrol._tcp.) Discovery Methods
+ * ========================================================================= */
+
+- (void)startBonjour {
+    dispatch_async(_bonjourQueue, ^{
+        if (self->_browseRef != NULL) return;
+        DNSServiceErrorType err = DNSServiceBrowse(
+            &self->_browseRef,
+            0,
+            kDNSServiceInterfaceIndexAny,
+            "_fastcontrol._tcp",
+            "local.",
+            bonjour_browse_cb,
+            (__bridge void *)self);
+        if (err == kDNSServiceErr_NoError && self->_browseRef != NULL) {
+            DNSServiceSetDispatchQueue(self->_browseRef, self->_bonjourQueue);
+        } else {
+            self->_browseRef = NULL;
+        }
+    });
+}
+
+- (void)stopBonjour {
+    if (!_bonjourQueue) return;
+    dispatch_sync(_bonjourQueue, ^{
+        if (self->_browseRef != NULL) {
+            DNSServiceRefDeallocate(self->_browseRef);
+            self->_browseRef = NULL;
+        }
+        for (auto &kv : self->_discovered) {
+            FcDiscoveredRelay *it = kv.second;
+            if (it->resolve_ref) DNSServiceRefDeallocate(it->resolve_ref);
+            if (it->addr_ref) DNSServiceRefDeallocate(it->addr_ref);
+            delete it->resolve_ctx;
+            delete it->addr_ctx;
+            delete it;
+        }
+        self->_discovered.clear();
+    });
+}
+
+- (void)bonjourServiceChanged:(BOOL)added
+                         name:(const char *)name
+                      regtype:(const char *)regtype
+                       domain:(const char *)domain
+                   ifaceIndex:(uint32_t)ifaceIndex {
+    std::string key = std::string(name) + "|" + std::string(domain);
+    if (!added) {
+        auto it = _discovered.find(key);
+        if (it != _discovered.end()) {
+            if (it->second->resolve_ref) DNSServiceRefDeallocate(it->second->resolve_ref);
+            if (it->second->addr_ref) DNSServiceRefDeallocate(it->second->addr_ref);
+            delete it->second->resolve_ctx;
+            delete it->second->addr_ctx;
+            delete it->second;
+            _discovered.erase(it);
+            [self bonjourNotifyUpdated];
+        }
+        return;
+    }
+
+    if (_discovered.find(key) != _discovered.end()) return;
+    FcDiscoveredRelay *item = new FcDiscoveredRelay();
+    item->service_name = name;
+    item->regtype = regtype;
+    item->domain = domain;
+    item->iface_index = ifaceIndex;
+    item->port = 0u;
+    item->use_tls = false;
+    item->has_screen = false;
+    item->has_voice = false;
+    item->udp_port = 0u;
+    item->resolve_ref = NULL;
+    item->addr_ref = NULL;
+    item->resolve_ctx = NULL;
+    item->addr_ctx = NULL;
+    _discovered[key] = item;
+
+    FcBonjourCtx *bctx = new FcBonjourCtx{ self, key };
+    item->resolve_ctx = bctx;
+    DNSServiceErrorType err = DNSServiceResolve(&item->resolve_ref,
+                                                0,
+                                                ifaceIndex,
+                                                name,
+                                                regtype,
+                                                domain,
+                                                bonjour_resolve_cb,
+                                                bctx);
+    if (err == kDNSServiceErr_NoError && item->resolve_ref != NULL) {
+        DNSServiceSetDispatchQueue(item->resolve_ref, _bonjourQueue);
+    } else {
+        item->resolve_ref = NULL;
+        delete item->resolve_ctx;
+        item->resolve_ctx = NULL;
+    }
+}
+
+- (void)bonjourResolvedKey:(const std::string &)key
+                ifaceIndex:(uint32_t)ifaceIndex
+                hostTarget:(const char *)hostTarget
+                      port:(uint16_t)port
+                    txtLen:(uint16_t)txtLen
+                 txtRecord:(const unsigned char *)txtRecord {
+    auto it = _discovered.find(key);
+    if (it == _discovered.end()) return;
+    FcDiscoveredRelay *item = it->second;
+    item->host_target = hostTarget ? hostTarget : "";
+    while (!item->host_target.empty() && item->host_target.back() == '.') {
+        item->host_target.pop_back();
+    }
+    item->port = port;
+    parse_txt_record(txtRecord, txtLen, item);
+
+    if (item->resolve_ref) {
+        DNSServiceRefDeallocate(item->resolve_ref);
+        item->resolve_ref = NULL;
+    }
+    delete item->resolve_ctx;
+    item->resolve_ctx = NULL;
+
+    if (!item->host_target.empty() && item->addr_ref == NULL) {
+        FcBonjourCtx *actx = new FcBonjourCtx{ self, key };
+        item->addr_ctx = actx;
+        DNSServiceErrorType err = DNSServiceGetAddrInfo(&item->addr_ref,
+                                                        0,
+                                                        ifaceIndex,
+                                                        kDNSServiceProtocol_IPv4,
+                                                        item->host_target.c_str(),
+                                                        bonjour_addr_cb,
+                                                        actx);
+        if (err == kDNSServiceErr_NoError && item->addr_ref != NULL) {
+            DNSServiceSetDispatchQueue(item->addr_ref, _bonjourQueue);
+        } else {
+            item->addr_ref = NULL;
+            delete item->addr_ctx;
+            item->addr_ctx = NULL;
+        }
+    }
+    [self bonjourNotifyUpdated];
+}
+
+- (void)bonjourSetAddressForKey:(const std::string &)key ip:(const char *)ip {
+    auto it = _discovered.find(key);
+    if (it == _discovered.end()) return;
+    FcDiscoveredRelay *item = it->second;
+    item->ip_v4 = ip ? ip : "";
+    if (item->addr_ref) {
+        DNSServiceRefDeallocate(item->addr_ref);
+        item->addr_ref = NULL;
+    }
+    delete item->addr_ctx;
+    item->addr_ctx = NULL;
+    [self bonjourNotifyUpdated];
+}
+
+- (NSArray<NSDictionary *> *)buildDiscoveredArraySnapshot {
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+
+    /* Snapshot paired server fingerprints on main thread or safely. */
+    NSMutableDictionary<NSString *, NSString *> *fpToServerId = [NSMutableDictionary dictionary];
+    for (NSDictionary *s in _servers) {
+        NSString *tok = [s[@"token"] isKindOfClass:[NSString class]] ? s[@"token"] : @"";
+        NSString *sid = [s[@"id"] isKindOfClass:[NSString class]] ? s[@"id"] : @"";
+        if (tok.length > 0 && sid.length > 0) {
+            char fp[13];
+            compute_token_fp12_str(tok.UTF8String, fp);
+            if (fp[0]) fpToServerId[[NSString stringWithUTF8String:fp]] = sid;
+        }
+    }
+
+    /* Copy discovered entries from bonjour queue if called off-queue. */
+    std::vector<FcDiscoveredRelay> copies;
+    std::vector<FcDiscoveredRelay> *copiesPtr = &copies;
+    if (_bonjourQueue) {
+        dispatch_sync(_bonjourQueue, ^{
+            for (const auto &kv : self->_discovered) {
+                if (kv.second->port > 0u) {
+                    FcDiscoveredRelay c = *kv.second;
+                    c.resolve_ref = NULL;
+                    c.addr_ref = NULL;
+                    c.resolve_ctx = NULL;
+                    c.addr_ctx = NULL;
+                    copiesPtr->push_back(c);
+                }
+            }
+        });
+    }
+
+    for (const auto &it : copies) {
+        const char *scheme = it.use_tls ? "https" : "http";
+        std::string primaryHost = !it.ip_v4.empty() ? it.ip_v4 : it.host_target;
+        if (primaryHost.empty()) continue;
+        NSString *primaryUrl = [NSString stringWithFormat:@"%s://%s:%u",
+                                scheme, primaryHost.c_str(), (unsigned)it.port];
+        NSMutableArray *alts = [NSMutableArray array];
+        if (!it.host_target.empty() && it.host_target != primaryHost) {
+            [alts addObject:[NSString stringWithFormat:@"%s://%s:%u",
+                             scheme, it.host_target.c_str(), (unsigned)it.port]];
+        }
+        NSString *fpNs = [NSString stringWithUTF8String:it.fp12.c_str()];
+        NSString *matchedId = fpToServerId[fpNs] ?: @"";
+        [out addObject:@{
+            @"serverId" : matchedId,
+            @"name" : [NSString stringWithUTF8String:it.service_name.c_str()],
+            @"host" : [NSString stringWithUTF8String:it.host_target.c_str()],
+            @"ip" : [NSString stringWithUTF8String:it.ip_v4.c_str()],
+            @"url" : primaryUrl,
+            @"alts" : alts,
+            @"tls" : @(it.use_tls),
+            @"screen" : @(it.has_screen),
+            @"udpPort" : @(it.udp_port),
+            @"fp" : fpNs
+        }];
+    }
+    return out;
+}
+
+- (void)bonjourNotifyUpdated {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_webLoaded) return;
+        NSArray<NSDictionary *> *arr = [self buildDiscoveredArraySnapshot];
+        [self evalJsWithB64Fn:@"__fcUpdateDiscovered" jsonObject:arr];
+    });
+}
+
+@end
+
+static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, const char *err) {
+    FcMacAppController *ctrl = (__bridge FcMacAppController *)ctx;
+    if (!ctrl) return;
+    NSString *p = phase ? [NSString stringWithUTF8String:phase] : @"idle";
+    NSString *e = err ? [NSString stringWithUTF8String:err] : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [ctrl onViewerUiCovered:covered ? YES : NO phase:p error:e];
+    });
+}
+
+int host_run_desktop_app(Hub *hub, ScreenHost *sh, const RelayConfig *cfg) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        FcMacAppController *ctrl = [[FcMacAppController alloc] initWithHub:hub
+                                                                screenHost:sh
+                                                                    config:cfg];
+        [app setDelegate:ctrl];
+        [app run];
+        [app setDelegate:nil];
+        return 0;
+    }
+}

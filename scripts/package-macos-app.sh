@@ -126,6 +126,24 @@ cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
     <string>FastControl Captures Your Display Or Selected Window Using ScreenCaptureKit When You Open Live Screen.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>FastControl Uses Accessibility Permission To Deliver Remote Mouse, Keyboard, And Dictation Input.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>FastControl Pairing</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>fastcontrol</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>

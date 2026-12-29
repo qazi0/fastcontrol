@@ -1,0 +1,2634 @@
+/*
+ * fastcontrol: Native macOS Full-Screen Remote Desktop Viewer
+ * Zero-copy VideoToolbox AVSampleBufferDisplayLayer + md_transport_client
+ * Cross-platform Mac-to-Mac and Mac-to-Windows support.
+ * Copyright (c) 2026 Siraj Qazi
+ * MIT License
+ */
+
+#import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include "md_platform_internal.h"
+#include "screen/md_input.h"
+#include "screen/md_pairing.h"
+#include "screen/md_transport.h"
+#include "screen/md_wire.h"
+#include "types.h"
+
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+/* =========================================================================
+ * Shared SPKI SHA-256 Pin Verification (Matches src/tls.c Byte-For-Byte)
+ * ========================================================================= */
+
+static bool normalize_pin_hex64(const char *in, char out[65]) {
+    if (!in || !out) return false;
+    size_t n = std::strlen(in);
+    if (n != 64u) return false;
+    for (size_t i = 0u; i < 64u; ++i) {
+        char c = in[i];
+        if (c >= '0' && c <= '9') {
+            out[i] = c;
+        } else if (c >= 'a' && c <= 'f') {
+            out[i] = c;
+        } else if (c >= 'A' && c <= 'F') {
+            out[i] = (char)(c - 'A' + 'a');
+        } else {
+            return false;
+        }
+    }
+    out[64] = '\0';
+    return true;
+}
+
+static bool compute_x509_spki_hex(X509 *cert, char out_pin[65]) {
+    if (!cert || !out_pin) return false;
+    X509_PUBKEY *pubkey = X509_get_X509_PUBKEY(cert);
+    if (!pubkey) return false;
+    unsigned char *der = NULL;
+    int der_len = i2d_X509_PUBKEY(pubkey, &der);
+    if (der_len <= 0 || !der) return false;
+    unsigned char digest[32];
+    unsigned int dlen = 0u;
+    int ok = EVP_Digest(der, (size_t)der_len, digest, &dlen, EVP_sha256(), NULL);
+    OPENSSL_free(der);
+    if (ok != 1 || dlen != 32u) return false;
+    static const char kHex[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 32u; ++i) {
+        out_pin[i * 2u] = kHex[(digest[i] >> 4u) & 0x0Fu];
+        out_pin[i * 2u + 1u] = kHex[digest[i] & 0x0Fu];
+    }
+    out_pin[64] = '\0';
+    return true;
+}
+
+bool fc_macos_cert_der_matches_spki_pin(const uint8_t *cert_der,
+                                        size_t cert_der_len,
+                                        const char *expected_pin_hex) {
+    if (!cert_der || cert_der_len == 0u || !expected_pin_hex) return false;
+    char want[65];
+    if (!normalize_pin_hex64(expected_pin_hex, want)) return false;
+
+    const unsigned char *p = (const unsigned char *)cert_der;
+    X509 *cert = d2i_X509(NULL, &p, (long)cert_der_len);
+    if (!cert) return false;
+
+    char actual[65];
+    bool computed = compute_x509_spki_hex(cert, actual);
+    X509_free(cert);
+    if (!computed) return false;
+    return constant_time_eq(actual, 64u, want, 64u);
+}
+
+bool fc_macos_pem_file_spki_pin(const char *cert_pem_path, char out_pin_hex[65]) {
+    if (!cert_pem_path || !cert_pem_path[0] || !out_pin_hex) return false;
+    out_pin_hex[0] = '\0';
+    FILE *fp = std::fopen(cert_pem_path, "rb");
+    if (!fp) return false;
+    X509 *cert = PEM_read_X509(fp, NULL, NULL, NULL);
+    std::fclose(fp);
+    if (!cert) return false;
+    bool ok = compute_x509_spki_hex(cert, out_pin_hex);
+    X509_free(cert);
+    return ok;
+}
+
+bool fc_macos_trust_matches_spki_pin(SecTrustRef trust, const char *expected_pin_hex) {
+    if (!trust || !expected_pin_hex || !expected_pin_hex[0]) return false;
+    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+    if (!chain || CFArrayGetCount(chain) <= 0) {
+        if (chain) CFRelease(chain);
+        return false;
+    }
+    SecCertificateRef leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
+    if (!leaf) {
+        CFRelease(chain);
+        return false;
+    }
+    CFDataRef cert_data = SecCertificateCopyData(leaf);
+    CFRelease(chain);
+    if (!cert_data) return false;
+    bool ok = fc_macos_cert_der_matches_spki_pin(
+        (const uint8_t *)CFDataGetBytePtr(cert_data),
+        (size_t)CFDataGetLength(cert_data),
+        expected_pin_hex);
+    CFRelease(cert_data);
+    return ok;
+}
+
+/* =========================================================================
+ * Pure Geometry And Cross-Platform Keyboard Helpers
+ * ========================================================================= */
+
+void fc_macos_viewer_compute_video_rect(double view_w,
+                                        double view_h,
+                                        uint16_t video_w,
+                                        uint16_t video_h,
+                                        double *out_x,
+                                        double *out_y,
+                                        double *out_w,
+                                        double *out_h) {
+    if (view_w <= 0.0 || view_h <= 0.0) {
+        if (out_x) *out_x = 0.0;
+        if (out_y) *out_y = 0.0;
+        if (out_w) *out_w = 0.0;
+        if (out_h) *out_h = 0.0;
+        return;
+    }
+    double vw = (video_w > 0u) ? (double)video_w : view_w;
+    double vh = (video_h > 0u) ? (double)video_h : view_h;
+    double view_aspect = view_w / view_h;
+    double vid_aspect = vw / vh;
+    double rw = view_w;
+    double rh = view_h;
+    if (vid_aspect > view_aspect) {
+        rh = view_w / vid_aspect;
+    } else {
+        rw = view_h * vid_aspect;
+    }
+    double rx = (view_w - rw) * 0.5;
+    double ry = (view_h - rh) * 0.5;
+    if (out_x) *out_x = rx;
+    if (out_y) *out_y = ry;
+    if (out_w) *out_w = rw;
+    if (out_h) *out_h = rh;
+}
+
+bool fc_macos_viewer_map_point(double px,
+                               double py_bottom_up,
+                               double rx,
+                               double ry,
+                               double rw,
+                               double rh,
+                               int32_t *out_nx,
+                               int32_t *out_ny) {
+    if (rw <= 1.0 || rh <= 1.0) {
+        if (out_nx) *out_nx = 0;
+        if (out_ny) *out_ny = 0;
+        return false;
+    }
+    bool inside = (px >= rx && px <= rx + rw && py_bottom_up >= ry && py_bottom_up <= ry + rh);
+    double nx = (px - rx) / rw;
+    double ny = 1.0 - ((py_bottom_up - ry) / rh);
+    nx = std::max(0.0, std::min(nx, 1.0));
+    ny = std::max(0.0, std::min(ny, 1.0));
+    if (out_nx) *out_nx = (int32_t)std::llround(nx * 65535.0);
+    if (out_ny) *out_ny = (int32_t)std::llround(ny * 65535.0);
+    return inside;
+}
+
+void fc_macos_viewer_translate_key(uint16_t in_keycode,
+                                   uint8_t in_modifiers,
+                                   bool swap_cmd_ctrl,
+                                   uint16_t *out_keycode,
+                                   uint8_t *out_modifiers) {
+    uint16_t kc = in_keycode;
+    uint8_t mods = in_modifiers;
+    if (swap_cmd_ctrl) {
+        if (kc == (uint16_t)kVK_Command) {
+            kc = (uint16_t)kVK_Control;
+        } else if (kc == (uint16_t)kVK_RightCommand) {
+            kc = (uint16_t)kVK_RightControl;
+        } else if (kc == (uint16_t)kVK_Control) {
+            kc = (uint16_t)kVK_Command;
+        } else if (kc == (uint16_t)kVK_RightControl) {
+            kc = (uint16_t)kVK_RightCommand;
+        }
+        bool has_cmd = (mods & MD_MOD_CMD) != 0u;
+        bool has_ctrl = (mods & MD_MOD_CTRL) != 0u;
+        mods &= (uint8_t)~(MD_MOD_CMD | MD_MOD_CTRL);
+        if (has_cmd) mods |= MD_MOD_CTRL;
+        if (has_ctrl) mods |= MD_MOD_CMD;
+    }
+    if (out_keycode) *out_keycode = kc;
+    if (out_modifiers) *out_modifiers = mods;
+}
+
+static uint8_t ns_modifiers_to_md(NSEventModifierFlags flags) {
+    uint8_t mods = 0u;
+    if ((flags & NSEventModifierFlagShift) != 0u) mods |= MD_MOD_SHIFT;
+    if ((flags & NSEventModifierFlagControl) != 0u) mods |= MD_MOD_CTRL;
+    if ((flags & NSEventModifierFlagOption) != 0u) mods |= MD_MOD_OPT;
+    if ((flags & NSEventModifierFlagCommand) != 0u) mods |= MD_MOD_CMD;
+    if ((flags & NSEventModifierFlagFunction) != 0u) mods |= MD_MOD_FN;
+    return mods;
+}
+
+static uint8_t cg_modifiers_to_md(CGEventFlags flags) {
+    uint8_t mods = 0u;
+    if ((flags & kCGEventFlagMaskShift) != 0u) mods |= MD_MOD_SHIFT;
+    if ((flags & kCGEventFlagMaskControl) != 0u) mods |= MD_MOD_CTRL;
+    if ((flags & kCGEventFlagMaskAlternate) != 0u) mods |= MD_MOD_OPT;
+    if ((flags & kCGEventFlagMaskCommand) != 0u) mods |= MD_MOD_CMD;
+    if ((flags & kCGEventFlagMaskSecondaryFn) != 0u) mods |= MD_MOD_FN;
+    return mods;
+}
+
+/* =========================================================================
+ * Pinned NSURLSession One-Shot HTTP Delegate
+ * ========================================================================= */
+
+@interface FcViewerPinDelegate : NSObject <NSURLSessionDelegate>
+@property(nonatomic, copy) NSString *expectedPin;
+@end
+
+@implementation FcViewerPinDelegate
+- (void)URLSession:(NSURLSession *)session
+didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
+    (void)session;
+    if ([challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        SecTrustRef trust = challenge.protectionSpace.serverTrust;
+        if (self.expectedPin.length == 64 && trust != NULL) {
+            if (fc_macos_trust_matches_spki_pin(trust, self.expectedPin.UTF8String)) {
+                NSURLCredential *cred = [NSURLCredential credentialForTrust:trust];
+                completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+                return;
+            }
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+            return;
+        }
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+@end
+
+/* =========================================================================
+ * Annex-B To Zero-Copy CMSampleBuffer Converter
+ * ========================================================================= */
+
+class FcAnnexBConverter {
+public:
+    FcAnnexBConverter() = default;
+    ~FcAnnexBConverter() { reset(); }
+
+    void reset() {
+        if (fmt_desc_) {
+            CFRelease(fmt_desc_);
+            fmt_desc_ = NULL;
+        }
+        vps_.clear();
+        sps_.clear();
+        pps_.clear();
+        scratch_.clear();
+        codec_ = (MdVideoCodec)0;
+        width_ = 0u;
+        height_ = 0u;
+    }
+
+    CMSampleBufferRef createSampleBuffer(const uint8_t *annexb,
+                                         size_t len,
+                                         uint64_t pts_us,
+                                         MdVideoCodec codec,
+                                         uint8_t flags,
+                                         bool *out_is_keyframe,
+                                         bool *out_format_changed) {
+        if (out_is_keyframe) *out_is_keyframe = false;
+        if (out_format_changed) *out_format_changed = false;
+        if (!annexb || len < 5u) return NULL;
+        if (codec != MD_CODEC_HEVC && codec != MD_CODEC_H264) return NULL;
+
+        if (codec_ != codec) {
+            reset();
+            codec_ = codec;
+        }
+
+        bool params_changed = false;
+        bool is_keyframe = ((flags & MD_VIDEO_FLAG_KEYFRAME) != 0u);
+        scratch_.clear();
+        scratch_.reserve(len + 64u);
+
+        size_t sc_len = 0u;
+        size_t pos = findStartCode(annexb, len, 0u, &sc_len);
+        while (pos < len && sc_len > 0u) {
+            size_t nalu_start = pos + sc_len;
+            size_t next_sc_len = 0u;
+            size_t next_pos = findStartCode(annexb, len, nalu_start, &next_sc_len);
+            size_t nalu_len = (next_pos > nalu_start) ? (next_pos - nalu_start) : 0u;
+
+            if (nalu_len > 0u) {
+                const uint8_t *nalu = annexb + nalu_start;
+                bool skip_nalu = false;
+                if (codec == MD_CODEC_HEVC) {
+                    uint8_t nt = (uint8_t)((nalu[0] >> 1u) & 0x3Fu);
+                    if (nt == 32u) {
+                        skip_nalu = true;
+                        if (vps_.size() != nalu_len || std::memcmp(vps_.data(), nalu, nalu_len) != 0) {
+                            vps_.assign(nalu, nalu + nalu_len);
+                            params_changed = true;
+                        }
+                    } else if (nt == 33u) {
+                        skip_nalu = true;
+                        if (sps_.size() != nalu_len || std::memcmp(sps_.data(), nalu, nalu_len) != 0) {
+                            sps_.assign(nalu, nalu + nalu_len);
+                            params_changed = true;
+                        }
+                    } else if (nt == 34u) {
+                        skip_nalu = true;
+                        if (pps_.size() != nalu_len || std::memcmp(pps_.data(), nalu, nalu_len) != 0) {
+                            pps_.assign(nalu, nalu + nalu_len);
+                            params_changed = true;
+                        }
+                    } else if (nt == 35u) {
+                        skip_nalu = true; /* AUD */
+                    } else if (nt >= 16u && nt <= 21u) {
+                        is_keyframe = true;
+                    }
+                } else {
+                    uint8_t nt = (uint8_t)(nalu[0] & 0x1Fu);
+                    if (nt == 7u) {
+                        skip_nalu = true;
+                        if (sps_.size() != nalu_len || std::memcmp(sps_.data(), nalu, nalu_len) != 0) {
+                            sps_.assign(nalu, nalu + nalu_len);
+                            params_changed = true;
+                        }
+                    } else if (nt == 8u) {
+                        skip_nalu = true;
+                        if (pps_.size() != nalu_len || std::memcmp(pps_.data(), nalu, nalu_len) != 0) {
+                            pps_.assign(nalu, nalu + nalu_len);
+                            params_changed = true;
+                        }
+                    } else if (nt == 9u) {
+                        skip_nalu = true; /* AUD */
+                    } else if (nt == 5u) {
+                        is_keyframe = true;
+                    }
+                }
+
+                if (!skip_nalu) {
+                    uint32_t be = (uint32_t)nalu_len;
+                    scratch_.push_back((uint8_t)((be >> 24u) & 0xFFu));
+                    scratch_.push_back((uint8_t)((be >> 16u) & 0xFFu));
+                    scratch_.push_back((uint8_t)((be >> 8u) & 0xFFu));
+                    scratch_.push_back((uint8_t)(be & 0xFFu));
+                    scratch_.insert(scratch_.end(), nalu, nalu + nalu_len);
+                }
+            }
+            pos = next_pos;
+            sc_len = next_sc_len;
+        }
+
+        if (params_changed || !fmt_desc_) {
+            if (!rebuildFormatDesc()) {
+                return NULL;
+            }
+            if (out_format_changed) *out_format_changed = true;
+        }
+        if (!fmt_desc_ || scratch_.empty()) {
+            return NULL;
+        }
+
+        CMBlockBufferRef block = NULL;
+        OSStatus err = CMBlockBufferCreateWithMemoryBlock(
+            kCFAllocatorDefault, NULL, scratch_.size(), kCFAllocatorDefault,
+            NULL, 0, scratch_.size(), 0, &block);
+        if (err != kCMBlockBufferNoErr || !block) {
+            return NULL;
+        }
+        err = CMBlockBufferReplaceDataBytes(scratch_.data(), block, 0, scratch_.size());
+        if (err != kCMBlockBufferNoErr) {
+            CFRelease(block);
+            return NULL;
+        }
+
+        CMSampleTimingInfo timing;
+        timing.duration = kCMTimeInvalid;
+        timing.presentationTimeStamp = CMTimeMake((int64_t)pts_us, 1000000);
+        timing.decodeTimeStamp = kCMTimeInvalid;
+
+        size_t sample_size = scratch_.size();
+        CMSampleBufferRef sb = NULL;
+        err = CMSampleBufferCreateReady(kCFAllocatorDefault,
+                                        block,
+                                        fmt_desc_,
+                                        1,
+                                        1,
+                                        &timing,
+                                        1,
+                                        &sample_size,
+                                        &sb);
+        CFRelease(block);
+        if (err != noErr || !sb) {
+            return NULL;
+        }
+
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, true);
+        if (attachments && CFArrayGetCount(attachments) > 0) {
+            CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+            if (dict) {
+                CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+                if (!is_keyframe) {
+                    CFDictionarySetValue(dict, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+                }
+            }
+        }
+        if (out_is_keyframe) *out_is_keyframe = is_keyframe;
+        return sb;
+    }
+
+    uint16_t width() const { return width_; }
+    uint16_t height() const { return height_; }
+
+private:
+    static size_t findStartCode(const uint8_t *data, size_t len, size_t from, size_t *out_sc) {
+        for (size_t i = from; i + 3u <= len; ++i) {
+            if (data[i] == 0x00u && data[i + 1u] == 0x00u) {
+                if (data[i + 2u] == 0x01u) {
+                    *out_sc = 3u;
+                    return i;
+                }
+                if (i + 4u <= len && data[i + 2u] == 0x00u && data[i + 3u] == 0x01u) {
+                    *out_sc = 4u;
+                    return i;
+                }
+            }
+        }
+        *out_sc = 0u;
+        return len;
+    }
+
+    bool rebuildFormatDesc() {
+        if (fmt_desc_) {
+            CFRelease(fmt_desc_);
+            fmt_desc_ = NULL;
+        }
+        OSStatus err = -1;
+        if (codec_ == MD_CODEC_HEVC) {
+            if (vps_.empty() || sps_.empty() || pps_.empty()) return false;
+            const uint8_t *ptrs[3] = {vps_.data(), sps_.data(), pps_.data()};
+            size_t sizes[3] = {vps_.size(), sps_.size(), pps_.size()};
+            err = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                kCFAllocatorDefault, 3, ptrs, sizes, 4, NULL, &fmt_desc_);
+        } else if (codec_ == MD_CODEC_H264) {
+            if (sps_.empty() || pps_.empty()) return false;
+            const uint8_t *ptrs[2] = {sps_.data(), pps_.data()};
+            size_t sizes[2] = {sps_.size(), pps_.size()};
+            err = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                kCFAllocatorDefault, 2, ptrs, sizes, 4, &fmt_desc_);
+        }
+        if (err != noErr || !fmt_desc_) {
+            fmt_desc_ = NULL;
+            return false;
+        }
+        CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt_desc_);
+        width_ = (dims.width > 0 && dims.width <= 65535) ? (uint16_t)dims.width : 0u;
+        height_ = (dims.height > 0 && dims.height <= 65535) ? (uint16_t)dims.height : 0u;
+        return true;
+    }
+
+    MdVideoCodec codec_ = (MdVideoCodec)0;
+    CMVideoFormatDescriptionRef fmt_desc_ = NULL;
+    uint16_t width_ = 0u;
+    uint16_t height_ = 0u;
+    std::vector<uint8_t> vps_;
+    std::vector<uint8_t> sps_;
+    std::vector<uint8_t> pps_;
+    std::vector<uint8_t> scratch_;
+};
+
+/* =========================================================================
+ * UI-Independent Viewer Session Core (Bootstrap + md_transport_client)
+ * ========================================================================= */
+
+static bool is_tailscale_ip_str(const char *host) {
+    if (!host || !host[0]) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        uint32_t ip = ntohl(v4.s_addr);
+        /* 100.64.0.0/10 CGNAT Tailscale range */
+        return (ip & 0xFFC00000u) == 0x64400000u;
+    }
+    return std::strstr(host, ".ts.net") != NULL;
+}
+
+static bool is_loopback_host_str(const char *host) {
+    if (!host || !host[0]) return false;
+    if (std::strcmp(host, "localhost") == 0 || std::strcmp(host, "::1") == 0) return true;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        return (ntohl(v4.s_addr) & 0xFF000000u) == 0x7F000000u;
+    }
+    return false;
+}
+
+static bool resolve_host_to_ip(const char *host, char out_ip[MD_MAX_HOST_LEN]) {
+    if (!host || !host[0] || !out_ip) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        std::snprintf(out_ip, MD_MAX_HOST_LEN, "%s", host);
+        return true;
+    }
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        return false;
+    }
+    bool ok = false;
+    for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+        if (it->ai_family == AF_INET) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)it->ai_addr;
+            if (inet_ntop(AF_INET, &sin->sin_addr, out_ip, MD_MAX_HOST_LEN) != NULL) {
+                ok = true;
+                break;
+            }
+        }
+    }
+    freeaddrinfo(res);
+    return ok;
+}
+
+static void append_unique_endpoint(MdEndpoint *paths,
+                                   size_t *count,
+                                   const char *host,
+                                   uint16_t port,
+                                   MdPathKind kind,
+                                   bool allow_loopback) {
+    if (!paths || !count || *count >= MD_MAX_PATHS || !host || !host[0] || port == 0u) return;
+    char resolved[MD_MAX_HOST_LEN];
+    if (!resolve_host_to_ip(host, resolved)) return;
+    if (!allow_loopback && is_loopback_host_str(resolved)) return;
+    for (size_t i = 0u; i < *count; ++i) {
+        if (paths[i].port == port && std::strcmp(paths[i].host, resolved) == 0) {
+            return;
+        }
+    }
+    std::snprintf(paths[*count].host, sizeof(paths[*count].host), "%s", resolved);
+    paths[*count].port = port;
+    paths[*count].kind = kind;
+    (*count)++;
+}
+
+static bool ensure_dir_0700(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return true;
+    return mkdir(path, 0700) == 0 || errno == EEXIST;
+}
+
+struct FcMacViewerSession {
+    FcMacViewerConfig cfg;
+    FcMacViewerCallbacks cbs;
+    MdIdentity client_id;
+    pthread_mutex_t mu;
+    MdTransport *transport;
+    void *latency_token;
+    std::atomic<bool> stopping;
+    std::atomic<bool> connected;
+    std::atomic<uint64_t> frames_rx;
+    std::atomic<uint64_t> fps_window_start_us;
+    std::atomic<uint32_t> fps_window_frames;
+    std::atomic<uint32_t> client_fps_x10;
+    char host_platform[32];
+    char host_name[128];
+    uint16_t host_max_fps;
+    char device_name[MD_MAX_NAME_LEN];
+};
+
+static void viewer_on_video_frame(void *user_ctx,
+                                  const uint8_t *frame_data,
+                                  size_t frame_len,
+                                  uint32_t frame_id,
+                                  uint64_t pts_us,
+                                  MdVideoCodec codec,
+                                  uint16_t width,
+                                  uint16_t height,
+                                  uint8_t flags) {
+    FcMacViewerSession *s = (FcMacViewerSession *)user_ctx;
+    if (!s || s->stopping.load(std::memory_order_acquire)) return;
+
+    s->frames_rx.fetch_add(1u, std::memory_order_relaxed);
+    uint64_t now_us = md_now_us();
+    uint64_t win_start = s->fps_window_start_us.load(std::memory_order_relaxed);
+    if (win_start == 0u) {
+        s->fps_window_start_us.store(now_us, std::memory_order_relaxed);
+        s->fps_window_frames.store(1u, std::memory_order_relaxed);
+    } else {
+        uint32_t n = s->fps_window_frames.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        uint64_t dt = (now_us > win_start) ? (now_us - win_start) : 0u;
+        if (dt >= 500000u) {
+            uint32_t fps_x10 = (uint32_t)((uint64_t)n * 10000000ULL / dt);
+            s->client_fps_x10.store(fps_x10, std::memory_order_relaxed);
+            s->fps_window_start_us.store(now_us, std::memory_order_relaxed);
+            s->fps_window_frames.store(0u, std::memory_order_relaxed);
+        }
+    }
+
+    if (s->cbs.on_frame) {
+        s->cbs.on_frame(s->cbs.user_ctx, frame_data, frame_len, frame_id, pts_us, codec, width, height, flags);
+    }
+}
+
+static void viewer_on_ctrl_msg(void *user_ctx,
+                               MdCtrlKind kind,
+                               const uint8_t *payload,
+                               size_t payload_len) {
+    FcMacViewerSession *s = (FcMacViewerSession *)user_ctx;
+    if (!s || s->stopping.load(std::memory_order_acquire)) return;
+    if (kind == MD_CTRL_CLIPBOARD_TEXT && payload && payload_len > 0u && s->cbs.on_clipboard) {
+        s->cbs.on_clipboard(s->cbs.user_ctx, (const char *)payload, payload_len);
+    }
+}
+
+static void viewer_on_session_state(void *user_ctx,
+                                    MdSessionState state,
+                                    const MdTelemetrySnapshot *telemetry) {
+    (void)telemetry;
+    FcMacViewerSession *s = (FcMacViewerSession *)user_ctx;
+    if (!s || s->stopping.load(std::memory_order_acquire)) return;
+
+    const char *phase = "connecting";
+    if (state == MD_STATE_CONNECTED) {
+        s->connected.store(true, std::memory_order_release);
+        phase = "connected";
+    } else if (state == MD_STATE_RESUMING) {
+        s->connected.store(false, std::memory_order_release);
+        phase = "reconnecting";
+    } else if (state == MD_STATE_DISCONNECTED || state == MD_STATE_IDLE) {
+        s->connected.store(false, std::memory_order_release);
+        phase = "disconnected";
+    }
+
+    char plat[32];
+    char hname[128];
+    pthread_mutex_lock(&s->mu);
+    std::snprintf(plat, sizeof(plat), "%s", s->host_platform);
+    std::snprintf(hname, sizeof(hname), "%s", s->host_name);
+    pthread_mutex_unlock(&s->mu);
+
+    if (s->cbs.on_state) {
+        s->cbs.on_state(s->cbs.user_ctx, phase, plat, hname, NULL);
+    }
+}
+
+static void viewer_on_cursor_pos(void *user_ctx,
+                                 uint16_t norm_x,
+                                 uint16_t norm_y,
+                                 uint16_t disp_w,
+                                 uint16_t disp_h) {
+    FcMacViewerSession *s = (FcMacViewerSession *)user_ctx;
+    if (!s || s->stopping.load(std::memory_order_acquire)) return;
+    if (s->cbs.on_cursor) {
+        s->cbs.on_cursor(s->cbs.user_ctx, norm_x, norm_y, disp_w, disp_h);
+    }
+}
+
+MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
+                                      const FcMacViewerCallbacks *cbs,
+                                      FcMacViewerSession **out_sess) {
+    if (!cfg || !out_sess || !cfg->base_url[0] || !cfg->token[0]) {
+        return MD_ERR_INVALID_ARG;
+    }
+    *out_sess = NULL;
+
+    FcMacViewerSession *s = new FcMacViewerSession();
+    std::memset(&s->cfg, 0, sizeof(s->cfg));
+    std::memset(&s->cbs, 0, sizeof(s->cbs));
+    std::memset(&s->client_id, 0, sizeof(s->client_id));
+    s->cfg = *cfg;
+    if (cbs) s->cbs = *cbs;
+    if (s->cfg.target_width == 0u) s->cfg.target_width = 2560u;
+    if (s->cfg.target_height == 0u) s->cfg.target_height = 1440u;
+    if (s->cfg.target_fps == 0u) s->cfg.target_fps = 120u;
+    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 24000u;
+    if (s->cfg.codec != MD_CODEC_H264 && s->cfg.codec != MD_CODEC_HEVC) {
+        s->cfg.codec = MD_CODEC_HEVC;
+    }
+
+    pthread_mutex_init(&s->mu, NULL);
+    s->transport = NULL;
+    s->latency_token = NULL;
+    s->stopping.store(false, std::memory_order_relaxed);
+    s->connected.store(false, std::memory_order_relaxed);
+    s->frames_rx.store(0u, std::memory_order_relaxed);
+    s->fps_window_start_us.store(0u, std::memory_order_relaxed);
+    s->fps_window_frames.store(0u, std::memory_order_relaxed);
+    s->client_fps_x10.store(0u, std::memory_order_relaxed);
+    std::snprintf(s->host_platform, sizeof(s->host_platform), "darwin");
+    std::snprintf(s->host_name, sizeof(s->host_name), "%s",
+                  cfg->host_name[0] ? cfg->host_name : "Computer");
+    s->host_max_fps = 120u;
+
+    @autoreleasepool {
+        NSString *localName = [[NSHost currentHost] localizedName];
+        if (localName.length > 0) {
+            std::snprintf(s->device_name, sizeof(s->device_name), "%s", localName.UTF8String);
+        } else {
+            std::snprintf(s->device_name, sizeof(s->device_name), "Mac");
+        }
+    }
+
+    char data_dir[512];
+    if (cfg->data_dir[0]) {
+        std::snprintf(data_dir, sizeof(data_dir), "%s", cfg->data_dir);
+    } else {
+        const char *home = std::getenv("HOME");
+        std::snprintf(data_dir, sizeof(data_dir), "%s/.fastcontrol", (home && home[0]) ? home : "/tmp");
+    }
+    (void)ensure_dir_0700(data_dir);
+
+    char id_path[560];
+    std::snprintf(id_path, sizeof(id_path), "%s/mac_client_identity.bin", data_dir);
+    MdStatus id_st = md_identity_load_or_create(id_path, &s->client_id);
+    if (id_st != MD_OK) {
+        pthread_mutex_destroy(&s->mu);
+        delete s;
+        return id_st;
+    }
+
+    *out_sess = s;
+    return MD_OK;
+}
+
+static bool sync_pinned_http_request(const char *url_str,
+                                     const char *method,
+                                     const char *bearer_token,
+                                     const char *tls_pin,
+                                     const uint8_t *body,
+                                     size_t body_len,
+                                     double timeout_s,
+                                     int *out_status,
+                                     std::string *out_body,
+                                     std::string *out_error) {
+    if (out_status) *out_status = 0;
+    if (out_body) out_body->clear();
+    if (out_error) out_error->clear();
+
+    @autoreleasepool {
+        NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:url_str]];
+        if (!url) {
+            if (out_error) *out_error = "Invalid Host URL";
+            return false;
+        }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:timeout_s];
+        req.HTTPMethod = [NSString stringWithUTF8String:method];
+        if (bearer_token && bearer_token[0]) {
+            [req setValue:[NSString stringWithFormat:@"Bearer %s", bearer_token]
+       forHTTPHeaderField:@"Authorization"];
+        }
+        if (body && body_len > 0u) {
+            [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+            req.HTTPBody = [NSData dataWithBytes:body length:body_len];
+        }
+
+        NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        scfg.timeoutIntervalForRequest = timeout_s;
+        scfg.timeoutIntervalForResource = timeout_s;
+        scfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+
+        FcViewerPinDelegate *del = [[FcViewerPinDelegate alloc] init];
+        if (tls_pin && std::strlen(tls_pin) == 64u) {
+            del.expectedPin = [NSString stringWithUTF8String:tls_pin];
+        }
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:scfg
+                                                              delegate:del
+                                                         delegateQueue:nil];
+
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSInteger status_code = 0;
+        __block NSData *resp_data = nil;
+        __block NSError *req_err = nil;
+
+        NSURLSessionDataTask *task =
+            [session dataTaskWithRequest:req
+                       completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                           if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                               status_code = ((NSHTTPURLResponse *)response).statusCode;
+                           }
+                           resp_data = data;
+                           req_err = error;
+                           dispatch_semaphore_signal(sem);
+                       }];
+        [task resume];
+        [session finishTasksAndInvalidate];
+
+        dispatch_time_t wait_until = dispatch_time(DISPATCH_TIME_NOW,
+                                                   (int64_t)((timeout_s + 1.0) * (double)NSEC_PER_SEC));
+        if (dispatch_semaphore_wait(sem, wait_until) != 0) {
+            [task cancel];
+            if (out_error) *out_error = "Connection Timed Out";
+            return false;
+        }
+
+        if (req_err != nil) {
+            if (out_error) {
+                NSString *desc = req_err.localizedDescription ?: @"Network Request Failed";
+                *out_error = desc.UTF8String;
+            }
+            return false;
+        }
+        if (out_status) *out_status = (int)status_code;
+        if (out_body && resp_data.length > 0) {
+            out_body->assign((const char *)resp_data.bytes, resp_data.length);
+        }
+        return true;
+    }
+}
+
+MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
+    if (!sess) return MD_ERR_INVALID_ARG;
+    if (sess->stopping.load(std::memory_order_acquire)) return MD_ERR_INVALID_ARG;
+
+    char cx_b64[64];
+    char ced_b64[64];
+    if (md_b64url_encode(sess->client_id.x25519_pk, MD_KEY_LEN, cx_b64, sizeof(cx_b64)) != MD_OK ||
+        md_b64url_encode(sess->client_id.ed25519_pk, MD_ED25519_PK_LEN, ced_b64, sizeof(ced_b64)) != MD_OK) {
+        return MD_ERR_CRYPTO;
+    }
+
+    yyjson_mut_doc *bdoc = yyjson_mut_doc_new(NULL);
+    if (!bdoc) return MD_ERR_NOMEM;
+    yyjson_mut_val *broot = yyjson_mut_obj(bdoc);
+    yyjson_mut_doc_set_root(bdoc, broot);
+    yyjson_mut_obj_add_strcpy(bdoc, broot, "clientX25519Pk", cx_b64);
+    yyjson_mut_obj_add_strcpy(bdoc, broot, "clientEd25519Pk", ced_b64);
+    yyjson_mut_obj_add_strcpy(bdoc, broot, "deviceName", sess->device_name);
+    size_t body_len = 0u;
+    char *body_json = yyjson_mut_to_str(bdoc, &body_len);
+    yyjson_mut_doc_free(bdoc);
+    if (!body_json) return MD_ERR_NOMEM;
+
+    char boot_url[320];
+    std::string base_clean(sess->cfg.base_url);
+    while (!base_clean.empty() && base_clean.back() == '/') {
+        base_clean.pop_back();
+    }
+    std::snprintf(boot_url, sizeof(boot_url), "%s/api/screen/bootstrap", base_clean.c_str());
+
+    int http_status = 0;
+    std::string resp_body;
+    std::string http_err;
+    bool ok = sync_pinned_http_request(boot_url,
+                                       "POST",
+                                       sess->cfg.token,
+                                       sess->cfg.tls_pin,
+                                       (const uint8_t *)body_json,
+                                       body_len,
+                                       8.0,
+                                       &http_status,
+                                       &resp_body,
+                                       &http_err);
+    std::free(body_json);
+
+    if (!ok || http_status != 200 || resp_body.empty()) {
+        std::string msg = !http_err.empty() ? http_err :
+                          (http_status == 401 ? "Pairing Token Rejected" :
+                           http_status == 503 ? "Screen Streaming Unavailable On This Host" :
+                           "Could Not Bootstrap Live Screen");
+        if (sess->cbs.on_state) {
+            sess->cbs.on_state(sess->cbs.user_ctx, "failed", sess->host_platform, sess->host_name, msg.c_str());
+        }
+        return (http_status == 401) ? MD_ERR_AUTH : MD_ERR_IO;
+    }
+
+    yyjson_doc *rdoc = yyjson_read(resp_body.data(), resp_body.size(), 0);
+    if (!rdoc) {
+        if (sess->cbs.on_state) {
+            sess->cbs.on_state(sess->cbs.user_ctx, "failed", sess->host_platform, sess->host_name, "Invalid Bootstrap Response");
+        }
+        return MD_ERR_PROTOCOL;
+    }
+    yyjson_val *rroot = yyjson_doc_get_root(rdoc);
+    if (!rroot || !yyjson_is_obj(rroot)) {
+        yyjson_doc_free(rdoc);
+        return MD_ERR_PROTOCOL;
+    }
+
+    yyjson_val *v_avail = yyjson_obj_get(rroot, "available");
+    if (!v_avail || !yyjson_get_bool(v_avail)) {
+        yyjson_val *v_err = yyjson_obj_get(rroot, "error");
+        const char *emsg = (v_err && yyjson_is_str(v_err)) ? yyjson_get_str(v_err) : "Live Screen Unavailable";
+        if (sess->cbs.on_state) {
+            sess->cbs.on_state(sess->cbs.user_ctx, "failed", sess->host_platform, sess->host_name, emsg);
+        }
+        yyjson_doc_free(rdoc);
+        return MD_ERR_UNSUPPORTED;
+    }
+
+    yyjson_val *v_port = yyjson_obj_get(rroot, "udpPort");
+    yyjson_val *v_hx = yyjson_obj_get(rroot, "hostX25519Pk");
+    yyjson_val *v_plat = yyjson_obj_get(rroot, "platform");
+    yyjson_val *v_hname = yyjson_obj_get(rroot, "hostName");
+    yyjson_val *v_seq = yyjson_obj_get(rroot, "handshakeSeqFloor");
+    yyjson_val *v_mfps = yyjson_obj_get(rroot, "maxFps");
+    yyjson_val *v_eps = yyjson_obj_get(rroot, "endpoints");
+
+    uint16_t udp_port = (v_port && yyjson_is_uint(v_port)) ? (uint16_t)yyjson_get_uint(v_port) : MD_DEFAULT_PORT;
+    if (!v_hx || !yyjson_is_str(v_hx)) {
+        yyjson_doc_free(rdoc);
+        return MD_ERR_PROTOCOL;
+    }
+
+    uint8_t host_x25519_pk[MD_KEY_LEN];
+    size_t hx_len = 0u;
+    if (md_b64url_decode(yyjson_get_str(v_hx), host_x25519_pk, sizeof(host_x25519_pk), &hx_len) != MD_OK ||
+        hx_len != MD_KEY_LEN) {
+        yyjson_doc_free(rdoc);
+        return MD_ERR_PROTOCOL;
+    }
+
+    uint64_t seq_floor = (v_seq && yyjson_is_uint(v_seq)) ? yyjson_get_uint(v_seq) : 0u;
+    uint16_t max_fps = (v_mfps && yyjson_is_uint(v_mfps)) ? (uint16_t)yyjson_get_uint(v_mfps) : 120u;
+    if (max_fps < 30u || max_fps > 240u) max_fps = 120u;
+
+    pthread_mutex_lock(&sess->mu);
+    if (v_plat && yyjson_is_str(v_plat) && yyjson_get_str(v_plat)[0]) {
+        std::snprintf(sess->host_platform, sizeof(sess->host_platform), "%s", yyjson_get_str(v_plat));
+    }
+    if (v_hname && yyjson_is_str(v_hname) && yyjson_get_str(v_hname)[0]) {
+        std::snprintf(sess->host_name, sizeof(sess->host_name), "%s", yyjson_get_str(v_hname));
+    }
+    sess->host_max_fps = max_fps;
+    pthread_mutex_unlock(&sess->mu);
+
+    /* Build prioritized, deduplicated parallel UDP endpoints (base_url host first, then LAN, then Tailscale). */
+    MdEndpoint paths[MD_MAX_PATHS];
+    size_t path_count = 0u;
+    bool base_is_loopback = false;
+    @autoreleasepool {
+        NSURL *bu = [NSURL URLWithString:[NSString stringWithUTF8String:base_clean.c_str()]];
+        NSString *bhost = bu.host;
+        if (bhost.length > 0) {
+            base_is_loopback = is_loopback_host_str(bhost.UTF8String);
+            MdPathKind bk = is_tailscale_ip_str(bhost.UTF8String) ? MD_PATH_TAILSCALE : MD_PATH_LAN;
+            append_unique_endpoint(paths, &path_count, bhost.UTF8String, udp_port, bk, base_is_loopback);
+        }
+    }
+
+    if (v_eps && yyjson_is_arr(v_eps)) {
+        size_t idx = 0u, max_i = 0u;
+        yyjson_val *item = NULL;
+        /* Pass 1: LAN endpoints */
+        yyjson_arr_foreach(v_eps, idx, max_i, item) {
+            if (!yyjson_is_obj(item)) continue;
+            yyjson_val *vh = yyjson_obj_get(item, "host");
+            yyjson_val *vp = yyjson_obj_get(item, "port");
+            yyjson_val *vk = yyjson_obj_get(item, "kind");
+            if (!vh || !yyjson_is_str(vh)) continue;
+            uint16_t ep_port = (vp && yyjson_is_uint(vp)) ? (uint16_t)yyjson_get_uint(vp) : udp_port;
+            const char *kstr = (vk && yyjson_is_str(vk)) ? yyjson_get_str(vk) : "lan";
+            if (std::strcmp(kstr, "tailscale") != 0 && !is_tailscale_ip_str(yyjson_get_str(vh))) {
+                append_unique_endpoint(paths, &path_count, yyjson_get_str(vh), ep_port, MD_PATH_LAN, base_is_loopback);
+            }
+        }
+        /* Pass 2: Tailscale endpoints */
+        yyjson_arr_foreach(v_eps, idx, max_i, item) {
+            if (!yyjson_is_obj(item)) continue;
+            yyjson_val *vh = yyjson_obj_get(item, "host");
+            yyjson_val *vp = yyjson_obj_get(item, "port");
+            yyjson_val *vk = yyjson_obj_get(item, "kind");
+            if (!vh || !yyjson_is_str(vh)) continue;
+            uint16_t ep_port = (vp && yyjson_is_uint(vp)) ? (uint16_t)yyjson_get_uint(vp) : udp_port;
+            const char *kstr = (vk && yyjson_is_str(vk)) ? yyjson_get_str(vk) : "lan";
+            if (std::strcmp(kstr, "tailscale") == 0 || is_tailscale_ip_str(yyjson_get_str(vh))) {
+                append_unique_endpoint(paths, &path_count, yyjson_get_str(vh), ep_port, MD_PATH_TAILSCALE, base_is_loopback);
+            }
+        }
+    }
+    yyjson_doc_free(rdoc);
+
+    if (path_count == 0u) {
+        if (sess->cbs.on_state) {
+            sess->cbs.on_state(sess->cbs.user_ctx, "failed", sess->host_platform, sess->host_name, "No Reachable UDP Endpoints");
+        }
+        return MD_ERR_SOCKET;
+    }
+
+    if (sess->stopping.load(std::memory_order_acquire)) {
+        return MD_ERR_INVALID_ARG;
+    }
+
+    MdClientTransportConfig tcfg;
+    std::memset(&tcfg, 0, sizeof(tcfg));
+    tcfg.client_identity = &sess->client_id;
+    std::memcpy(tcfg.host_x25519_pk, host_x25519_pk, MD_KEY_LEN);
+    std::snprintf(tcfg.device_name, sizeof(tcfg.device_name), "%s", sess->device_name);
+    tcfg.path_count = path_count;
+    for (size_t i = 0u; i < path_count; ++i) {
+        tcfg.paths[i] = paths[i];
+    }
+    tcfg.initial_stream.target_width = sess->cfg.target_width;
+    tcfg.initial_stream.target_height = sess->cfg.target_height;
+    tcfg.initial_stream.target_fps = std::min(sess->cfg.target_fps, max_fps);
+    tcfg.initial_stream.max_bitrate_kbps = sess->cfg.max_bitrate_kbps;
+    tcfg.initial_stream.codec = sess->cfg.codec;
+    tcfg.initial_stream.preset = sess->cfg.preset;
+    tcfg.initial_stream.hi_dpi = 1u;
+    tcfg.initial_handshake_seq = seq_floor + 1u;
+    tcfg.callbacks.user_ctx = sess;
+    tcfg.callbacks.on_video_frame = viewer_on_video_frame;
+    tcfg.callbacks.on_ctrl_msg = viewer_on_ctrl_msg;
+    tcfg.callbacks.on_session_state = viewer_on_session_state;
+    tcfg.callbacks.on_cursor_pos = viewer_on_cursor_pos;
+
+    MdTransport *tr = NULL;
+    MdStatus tst = md_transport_client_create(&tcfg, &tr);
+    if (tst != MD_OK || !tr) {
+        if (sess->cbs.on_state) {
+            sess->cbs.on_state(sess->cbs.user_ctx, "failed", sess->host_platform, sess->host_name, "Transport Init Failed");
+        }
+        return tst != MD_OK ? tst : MD_ERR_NOMEM;
+    }
+
+    void *lat_tok = md_macos_begin_latency_critical_activity();
+    pthread_mutex_lock(&sess->mu);
+    if (sess->stopping.load(std::memory_order_acquire)) {
+        pthread_mutex_unlock(&sess->mu);
+        if (lat_tok) md_macos_end_latency_critical_activity(lat_tok);
+        md_transport_destroy(tr);
+        return MD_ERR_INVALID_ARG;
+    }
+    sess->transport = tr;
+    sess->latency_token = lat_tok;
+    pthread_mutex_unlock(&sess->mu);
+
+    tst = md_transport_client_connect(tr);
+    if (tst != MD_OK) {
+        if (sess->cbs.on_state) {
+            sess->cbs.on_state(sess->cbs.user_ctx, "failed", sess->host_platform, sess->host_name, "UDP Handshake Failed");
+        }
+        return tst;
+    }
+    (void)md_transport_client_send_ctrl(tr, MD_CTRL_WAKE_DISPLAY, NULL, 0u);
+    return MD_OK;
+}
+
+MdStatus fc_mac_viewer_session_resume(FcMacViewerSession *sess, bool rebind_socket) {
+    if (!sess) return MD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+    return md_transport_client_resume(tr, rebind_socket);
+}
+
+MdStatus fc_mac_viewer_session_send_mouse(FcMacViewerSession *sess,
+                                          const MdMouseEvent *ev,
+                                          bool fast_path) {
+    if (!sess || !ev) return MD_ERR_INVALID_ARG;
+    uint8_t wire[32];
+    size_t wlen = 0u;
+    MdStatus st = md_input_encode_mouse(ev, wire, sizeof(wire), &wlen);
+    if (st != MD_OK) return st;
+
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+
+    if (fast_path) {
+        return md_transport_client_send_mouse_fast(tr, wire, wlen);
+    }
+    return md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_MOUSE, wire, wlen);
+}
+
+MdStatus fc_mac_viewer_session_send_scroll(FcMacViewerSession *sess,
+                                           const MdScrollEvent *ev) {
+    if (!sess || !ev) return MD_ERR_INVALID_ARG;
+    uint8_t wire[32];
+    size_t wlen = 0u;
+    MdStatus st = md_input_encode_scroll(ev, wire, sizeof(wire), &wlen);
+    if (st != MD_OK) return st;
+
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+    return md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_SCROLL, wire, wlen);
+}
+
+MdStatus fc_mac_viewer_session_send_key(FcMacViewerSession *sess,
+                                        const MdKeyEvent *ev) {
+    if (!sess || !ev) return MD_ERR_INVALID_ARG;
+    uint8_t wire[16];
+    size_t wlen = 0u;
+    MdStatus st = md_input_encode_key(ev, wire, sizeof(wire), &wlen);
+    if (st != MD_OK) return st;
+
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+    return md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_KEY, wire, wlen);
+}
+
+MdStatus fc_mac_viewer_session_send_clipboard(FcMacViewerSession *sess,
+                                              const char *utf8,
+                                              size_t len) {
+    if (!sess || !utf8 || len == 0u || len > 262144u) return MD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+    return md_transport_client_send_ctrl(tr, MD_CTRL_CLIPBOARD_TEXT, (const uint8_t *)utf8, len);
+}
+
+MdStatus fc_mac_viewer_session_set_stream_config(FcMacViewerSession *sess,
+                                                 const MdStreamConfig *cfg) {
+    if (!sess || !cfg) return MD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+    return md_transport_client_set_stream_config(tr, cfg);
+}
+
+MdStatus fc_mac_viewer_session_request_idr(FcMacViewerSession *sess) {
+    if (!sess) return MD_ERR_INVALID_ARG;
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    pthread_mutex_unlock(&sess->mu);
+    if (!tr) return MD_ERR_INVALID_ARG;
+    return md_transport_client_request_idr(tr);
+}
+
+void fc_mac_viewer_session_get_telemetry(const FcMacViewerSession *sess,
+                                         MdTelemetrySnapshot *out_snap) {
+    if (!out_snap) return;
+    std::memset(out_snap, 0, sizeof(*out_snap));
+    if (!sess) return;
+    FcMacViewerSession *ms = const_cast<FcMacViewerSession *>(sess);
+    pthread_mutex_lock(&ms->mu);
+    MdTransport *tr = ms->transport;
+    pthread_mutex_unlock(&ms->mu);
+    if (tr) {
+        md_transport_get_telemetry(tr, out_snap);
+    }
+    uint32_t cfps = sess->client_fps_x10.load(std::memory_order_relaxed);
+    if (cfps > 0u) {
+        out_snap->fps_x10 = cfps;
+    }
+}
+
+void fc_mac_viewer_session_get_host_info(const FcMacViewerSession *sess,
+                                         char *out_platform,
+                                         size_t platform_cap,
+                                         char *out_host_name,
+                                         size_t host_cap,
+                                         uint16_t *out_max_fps) {
+    if (!sess) return;
+    FcMacViewerSession *ms = const_cast<FcMacViewerSession *>(sess);
+    pthread_mutex_lock(&ms->mu);
+    if (out_platform && platform_cap > 0u) {
+        std::snprintf(out_platform, platform_cap, "%s", ms->host_platform);
+    }
+    if (out_host_name && host_cap > 0u) {
+        std::snprintf(out_host_name, host_cap, "%s", ms->host_name);
+    }
+    if (out_max_fps) {
+        *out_max_fps = ms->host_max_fps;
+    }
+    pthread_mutex_unlock(&ms->mu);
+}
+
+void fc_mac_viewer_session_disconnect(FcMacViewerSession *sess) {
+    if (!sess) return;
+    sess->stopping.store(true, std::memory_order_release);
+    sess->connected.store(false, std::memory_order_release);
+
+    pthread_mutex_lock(&sess->mu);
+    MdTransport *tr = sess->transport;
+    sess->transport = NULL;
+    void *lat = sess->latency_token;
+    sess->latency_token = NULL;
+    pthread_mutex_unlock(&sess->mu);
+
+    if (tr) {
+        (void)md_transport_client_disconnect(tr);
+        md_transport_stop(tr);
+        md_transport_destroy(tr);
+    }
+    if (lat) {
+        md_macos_end_latency_critical_activity(lat);
+    }
+}
+
+void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
+    if (!sess) return;
+    fc_mac_viewer_session_disconnect(sess);
+    md_identity_wipe(&sess->client_id);
+    pthread_mutex_destroy(&sess->mu);
+    delete sess;
+}
+
+/* =========================================================================
+ * Native AppKit Full-Screen Remote Desktop Canvas + Auto-Hiding Toolbar
+ * ========================================================================= */
+
+@class FcScreenViewerController;
+
+@interface FcRemoteCanvasView : NSView
+@property(nonatomic, weak) FcScreenViewerController *controller;
+@property(nonatomic, strong, readonly) AVSampleBufferDisplayLayer *displayLayer;
+@property(nonatomic, strong, readonly) CALayer *cursorRingLayer;
+@end
+
+@interface FcScreenViewerController : NSObject <NSWindowDelegate> {
+    FcMacViewerConfig _cfg;
+    FcViewerUiEventFn _uiCb;
+    void *_uiCtx;
+
+    FcMacViewerSession *_session;
+    FcAnnexBConverter _converter;
+    pthread_mutex_t _decodeMu;
+    std::atomic<bool> _awaitingKeyframe;
+    std::atomic<bool> _hasShownFirstFrame;
+    std::atomic<uint16_t> _videoW;
+    std::atomic<uint16_t> _videoH;
+    std::atomic<bool> _closing;
+    std::atomic<bool> _isWindowsHost;
+    std::atomic<bool> _swapCmdCtrl;
+    std::atomic<bool> _captureShortcuts;
+    std::atomic<bool> _cursorHighlight;
+    std::atomic<bool> _syncClipboard;
+
+    NSWindow *_window;
+    FcRemoteCanvasView *_canvasView;
+    NSView *_toolbarPill;
+    NSView *_statusDot;
+    NSTextField *_hostLabel;
+    NSTextField *_statsLabel;
+    NSButton *_streamMenuBtn;
+    NSButton *_swapBtn;
+    NSButton *_shortcutBtn;
+    NSButton *_fullScreenBtn;
+    NSButton *_disconnectBtn;
+    NSTextField *_centerStatusLabel;
+
+    NSTimer *_statsTimer;
+    NSTimer *_hideBarTimer;
+    NSTimer *_resizeTimer;
+    BOOL _toolbarVisible;
+    BOOL _cursorHidden;
+    BOOL _enteredInitialFullScreen;
+    NSInteger _lastPasteboardCount;
+    std::set<uint16_t> _heldKeys;
+
+    CFMachPortRef _eventTap;
+    CFRunLoopSourceRef _eventTapSource;
+    id _wakeObserver;
+    dispatch_group_t _connectGroup;
+}
+- (instancetype)initWithConfig:(const FcMacViewerConfig *)cfg
+                    uiCallback:(FcViewerUiEventFn)cb
+                         uiCtx:(void *)ctx;
+- (void)openAndConnect;
+- (void)closeViewer;
+- (void)setCursorHighlightEnabled:(BOOL)enabled;
+- (void)setSyncClipboardEnabled:(BOOL)enabled;
+- (void)handleMouseEvent:(NSEvent *)event kind:(MdMouseAction)action button:(MdMouseButton)btn;
+- (void)handleScrollEvent:(NSEvent *)event;
+- (void)handleKeyEvent:(NSEvent *)event isDown:(BOOL)isDown;
+- (void)handleFlagsChanged:(NSEvent *)event;
+- (void)handlePointerPositionInView:(NSPoint)pt;
+- (void)unhideCursorIfNeeded;
+- (void)revealToolbarAutoHide:(BOOL)autoHide;
+- (void)escapeShortcutCapture;
+- (void)reenableEventTap;
+- (void)updateVideoCursorFromHostX:(uint16_t)nx y:(uint16_t)ny;
+@end
+
+static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
+    return [NSColor colorWithSRGBRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
+}
+
+@implementation FcRemoteCanvasView {
+    AVSampleBufferDisplayLayer *_displayLayer;
+    CALayer *_cursorRingLayer;
+    NSTrackingArea *_trackingArea;
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = NSColor.blackColor.CGColor;
+
+        _displayLayer = [[AVSampleBufferDisplayLayer alloc] init];
+        _displayLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        _displayLayer.backgroundColor = NSColor.blackColor.CGColor;
+        _displayLayer.frame = self.bounds;
+        _displayLayer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [self.layer addSublayer:_displayLayer];
+
+        _cursorRingLayer = [CALayer layer];
+        _cursorRingLayer.bounds = CGRectMake(0, 0, 28, 28);
+        _cursorRingLayer.cornerRadius = 14;
+        _cursorRingLayer.borderWidth = 2.0;
+        _cursorRingLayer.borderColor = fc_rgb(237, 237, 237, 0.85).CGColor;
+        _cursorRingLayer.backgroundColor = fc_rgb(237, 237, 237, 0.14).CGColor;
+        _cursorRingLayer.hidden = YES;
+        [self.layer addSublayer:_cursorRingLayer];
+    }
+    return self;
+}
+
+- (AVSampleBufferDisplayLayer *)displayLayer { return _displayLayer; }
+- (CALayer *)cursorRingLayer { return _cursorRingLayer; }
+
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)canBecomeKeyView { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+
+- (void)layout {
+    [super layout];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _displayLayer.frame = self.bounds;
+    [CATransaction commit];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseMoved |
+                                 NSTrackingMouseEnteredAndExited |
+                                 NSTrackingActiveInKeyWindow |
+                                 NSTrackingInVisibleRect;
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                 options:opts
+                                                   owner:self
+                                                userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    [self.controller handlePointerPositionInView:pt];
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_NONE];
+}
+- (void)mouseDragged:(NSEvent *)event {
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_LEFT];
+}
+- (void)rightMouseDragged:(NSEvent *)event {
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_RIGHT];
+}
+- (void)otherMouseDragged:(NSEvent *)event {
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_MOVE_ABS button:MD_BTN_MIDDLE];
+}
+- (void)mouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_DOWN button:MD_BTN_LEFT];
+}
+- (void)mouseUp:(NSEvent *)event {
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_UP button:MD_BTN_LEFT];
+}
+- (void)rightMouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_DOWN button:MD_BTN_RIGHT];
+}
+- (void)rightMouseUp:(NSEvent *)event {
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_UP button:MD_BTN_RIGHT];
+}
+- (void)otherMouseDown:(NSEvent *)event {
+    [self.window makeFirstResponder:self];
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_DOWN button:MD_BTN_MIDDLE];
+}
+- (void)otherMouseUp:(NSEvent *)event {
+    [self.controller handleMouseEvent:event kind:MD_MOUSE_UP button:MD_BTN_MIDDLE];
+}
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    [self.controller unhideCursorIfNeeded];
+}
+- (void)scrollWheel:(NSEvent *)event {
+    [self.controller handleScrollEvent:event];
+}
+- (void)keyDown:(NSEvent *)event {
+    [self.controller handleKeyEvent:event isDown:YES];
+}
+- (void)keyUp:(NSEvent *)event {
+    [self.controller handleKeyEvent:event isDown:NO];
+}
+- (void)flagsChanged:(NSEvent *)event {
+    [self.controller handleFlagsChanged:event];
+}
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (!self.window.isKeyWindow) return NO;
+    NSEventModifierFlags mods = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+    /* Keep Cmd+Ctrl+F for native Full Screen toggle and Ctrl+Option+Esc as escape hatch. */
+    if (event.keyCode == kVK_Escape &&
+        (mods & NSEventModifierFlagControl) &&
+        (mods & NSEventModifierFlagOption)) {
+        [self.controller escapeShortcutCapture];
+        return YES;
+    }
+    if (event.keyCode == kVK_ANSI_F &&
+        (mods & NSEventModifierFlagCommand) &&
+        (mods & NSEventModifierFlagControl)) {
+        [self.window toggleFullScreen:nil];
+        return YES;
+    }
+    /* Forward Command shortcuts (Cmd+C, Cmd+V, Cmd+W, Cmd+T, Cmd+Z, etc.) directly to the remote host. */
+    if ((mods & NSEventModifierFlagCommand) != 0u) {
+        [self.controller handleKeyEvent:event isDown:YES];
+        [self.controller handleKeyEvent:event isDown:NO];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+
+@end
+
+/* CGEventTap callback for capturing macOS system shortcuts (Cmd+Tab, Cmd+Space, etc.) while focused. */
+static CGEventRef fc_viewer_event_tap_cb(CGEventTapProxy proxy,
+                                         CGEventType type,
+                                         CGEventRef event,
+                                         void *refcon) {
+    (void)proxy;
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)refcon;
+    if (!ctrl) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        [ctrl reenableEventTap];
+        return event;
+    }
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp && type != kCGEventFlagsChanged) {
+        return event;
+    }
+
+    uint16_t kc = (uint16_t)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    CGEventFlags cg_flags = CGEventGetFlags(event);
+
+    /* Guaranteed escape hatch: Ctrl + Option + Esc always releases capture and shows toolbar. */
+    if (type == kCGEventKeyDown && kc == kVK_Escape &&
+        (cg_flags & kCGEventFlagMaskControl) &&
+        (cg_flags & kCGEventFlagMaskAlternate)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [ctrl escapeShortcutCapture];
+        });
+        return NULL;
+    }
+
+    /* Keep Cmd+Ctrl+F for native macOS Full Screen toggle. */
+    if (type == kCGEventKeyDown && kc == kVK_ANSI_F &&
+        (cg_flags & kCGEventFlagMaskCommand) &&
+        (cg_flags & kCGEventFlagMaskControl)) {
+        return event;
+    }
+
+    /* Only intercept when our viewer window is active & key and capture is enabled. */
+    NSEvent *ns_ev = [NSEvent eventWithCGEvent:event];
+    if (!ns_ev) return event;
+
+    BOOL should_intercept = NO;
+    if ([NSApp isActive]) {
+        NSWindow *key_win = [NSApp keyWindow];
+        if (key_win != nil && key_win.delegate == (id<NSWindowDelegate>)ctrl) {
+            should_intercept = YES;
+        }
+    }
+    if (!should_intercept) return event;
+
+    /* Intercept system shortcuts carrying Command (Cmd+Tab, Cmd+Space, Cmd+H, Cmd+Q, Cmd+M). */
+    if ((cg_flags & kCGEventFlagMaskCommand) != 0u &&
+        (kc == kVK_Tab || kc == kVK_Space || kc == kVK_ANSI_H ||
+         kc == kVK_ANSI_Q || kc == kVK_ANSI_M || kc == kVK_ANSI_W)) {
+        uint8_t md_mods = cg_modifiers_to_md(cg_flags);
+        BOOL is_down = (type == kCGEventKeyDown);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (is_down) {
+                [ctrl handleKeyEvent:ns_ev isDown:YES];
+            } else if (type == kCGEventKeyUp) {
+                [ctrl handleKeyEvent:ns_ev isDown:NO];
+            }
+        });
+        (void)md_mods;
+        return NULL;
+    }
+    return event;
+}
+
+static void ui_viewer_on_frame(void *ctx,
+                               const uint8_t *annexb,
+                               size_t len,
+                               uint32_t frame_id,
+                               uint64_t pts_us,
+                               MdVideoCodec codec,
+                               uint16_t width,
+                               uint16_t height,
+                               uint8_t flags);
+static void ui_viewer_on_state(void *ctx,
+                               const char *phase,
+                               const char *platform,
+                               const char *host_name,
+                               const char *error_msg);
+static void ui_viewer_on_clipboard(void *ctx, const char *utf8, size_t len);
+static void ui_viewer_on_cursor(void *ctx, uint16_t nx, uint16_t ny, uint16_t dw, uint16_t dh);
+
+static NSButton *make_toolbar_btn(NSString *title, id target, SEL action, BOOL danger) {
+    NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
+    b.title = title;
+    b.target = target;
+    b.action = action;
+    b.bordered = NO;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 8.0;
+    b.layer.backgroundColor = danger ? fc_rgb(184, 50, 61, 0.22).CGColor : fc_rgb(27, 27, 27, 1.0).CGColor;
+    b.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    NSColor *fg = danger ? fc_rgb(255, 107, 120, 1.0) : fc_rgb(237, 237, 237, 1.0);
+    b.attributedTitle = [[NSAttributedString alloc] initWithString:title
+                                                        attributes:@{
+                                                            NSFontAttributeName : b.font,
+                                                            NSForegroundColorAttributeName : fg
+                                                        }];
+    [b sizeToFit];
+    NSRect f = b.frame;
+    f.size.width += 20.0;
+    f.size.height = 32.0;
+    b.frame = f;
+    return b;
+}
+
+static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
+    b.title = title;
+    b.layer.backgroundColor = active ? fc_rgb(237, 237, 237, 1.0).CGColor : fc_rgb(27, 27, 27, 1.0).CGColor;
+    NSColor *fg = active ? fc_rgb(15, 15, 15, 1.0) : fc_rgb(237, 237, 237, 1.0);
+    b.attributedTitle = [[NSAttributedString alloc] initWithString:title
+                                                        attributes:@{
+                                                            NSFontAttributeName : [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium],
+                                                            NSForegroundColorAttributeName : fg
+                                                        }];
+    [b sizeToFit];
+    NSRect f = b.frame;
+    f.size.width += 20.0;
+    f.size.height = 32.0;
+    b.frame = f;
+}
+
+@implementation FcScreenViewerController
+
+- (instancetype)initWithConfig:(const FcMacViewerConfig *)cfg
+                    uiCallback:(FcViewerUiEventFn)cb
+                         uiCtx:(void *)ctx {
+    self = [super init];
+    if (self) {
+        _cfg = *cfg;
+        _uiCb = cb;
+        _uiCtx = ctx;
+        _session = NULL;
+        pthread_mutex_init(&_decodeMu, NULL);
+        _awaitingKeyframe.store(true, std::memory_order_relaxed);
+        _hasShownFirstFrame.store(false, std::memory_order_relaxed);
+        _videoW.store(cfg->target_width ? cfg->target_width : 1920u, std::memory_order_relaxed);
+        _videoH.store(cfg->target_height ? cfg->target_height : 1080u, std::memory_order_relaxed);
+        _closing.store(false, std::memory_order_relaxed);
+        _isWindowsHost.store(false, std::memory_order_relaxed);
+        _swapCmdCtrl.store(false, std::memory_order_relaxed);
+        _captureShortcuts.store(false, std::memory_order_relaxed);
+        _cursorHighlight.store(cfg->cursor_highlight, std::memory_order_relaxed);
+        _syncClipboard.store(cfg->sync_clipboard, std::memory_order_relaxed);
+        _toolbarVisible = YES;
+        _cursorHidden = NO;
+        _enteredInitialFullScreen = NO;
+        _lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
+        _eventTap = NULL;
+        _eventTapSource = NULL;
+        _connectGroup = dispatch_group_create();
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self teardownResources];
+    pthread_mutex_destroy(&_decodeMu);
+}
+
+- (void)buildWindow {
+    NSScreen *scr = [NSScreen mainScreen];
+    NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
+    CGFloat w = std::min((CGFloat)1440.0, vis.size.width * 0.90);
+    CGFloat h = std::min((CGFloat)900.0, vis.size.height * 0.90);
+    NSRect frame = NSMakeRect(vis.origin.x + (vis.size.width - w) * 0.5,
+                              vis.origin.y + (vis.size.height - h) * 0.5,
+                              w, h);
+
+    NSWindowStyleMask mask = NSWindowStyleMaskTitled |
+                             NSWindowStyleMaskClosable |
+                             NSWindowStyleMaskMiniaturizable |
+                             NSWindowStyleMaskResizable |
+                             NSWindowStyleMaskFullSizeContentView;
+    _window = [[NSWindow alloc] initWithContentRect:frame
+                                          styleMask:mask
+                                            backing:NSBackingStoreBuffered
+                                              defer:NO];
+    _window.delegate = self;
+    _window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _window.backgroundColor = NSColor.blackColor;
+    _window.titleVisibility = NSWindowTitleHidden;
+    _window.titlebarAppearsTransparent = YES;
+    _window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    _window.minSize = NSMakeSize(640, 400);
+    _window.acceptsMouseMovedEvents = YES;
+    _window.title = [NSString stringWithFormat:@"%s - Live Screen",
+                     _cfg.host_name[0] ? _cfg.host_name : "FastControl"];
+
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = NSColor.blackColor.CGColor;
+    _window.contentView = root;
+
+    _canvasView = [[FcRemoteCanvasView alloc] initWithFrame:root.bounds];
+    _canvasView.controller = self;
+    _canvasView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:_canvasView];
+
+    _centerStatusLabel = [NSTextField labelWithString:@"Connecting To Live Screen"];
+    _centerStatusLabel.font = [NSFont systemFontOfSize:16.0 weight:NSFontWeightMedium];
+    _centerStatusLabel.textColor = fc_rgb(237, 237, 237, 0.9);
+    _centerStatusLabel.alignment = NSTextAlignmentCenter;
+    _centerStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [root addSubview:_centerStatusLabel];
+
+    /* DESIGN.md floating top pill toolbar: #131313 fill, 1px #1f1f1f hairline, 12px radius, 44px height. */
+    _toolbarPill = [[NSView alloc] initWithFrame:NSMakeRect(0, h - 56, 720, 44)];
+    _toolbarPill.wantsLayer = YES;
+    _toolbarPill.layer.backgroundColor = fc_rgb(19, 19, 19, 0.96).CGColor;
+    _toolbarPill.layer.borderColor = fc_rgb(31, 31, 31, 1.0).CGColor;
+    _toolbarPill.layer.borderWidth = 1.0;
+    _toolbarPill.layer.cornerRadius = 12.0;
+    [root addSubview:_toolbarPill];
+
+    _statusDot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 8, 8)];
+    _statusDot.wantsLayer = YES;
+    _statusDot.layer.cornerRadius = 4.0;
+    _statusDot.layer.backgroundColor = fc_rgb(233, 176, 79, 1.0).CGColor;
+    [_toolbarPill addSubview:_statusDot];
+
+    _hostLabel = [NSTextField labelWithString:[NSString stringWithUTF8String:_cfg.host_name[0] ? _cfg.host_name : "Computer"]];
+    _hostLabel.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightBold];
+    _hostLabel.textColor = fc_rgb(237, 237, 237, 1.0);
+    [_toolbarPill addSubview:_hostLabel];
+
+    _statsLabel = [NSTextField labelWithString:@"Connecting"];
+    _statsLabel.font = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
+    _statsLabel.textColor = fc_rgb(161, 161, 161, 1.0);
+    [_toolbarPill addSubview:_statsLabel];
+
+    _streamMenuBtn = make_toolbar_btn(@"Stream", self, @selector(onStreamMenu:), NO);
+    [_toolbarPill addSubview:_streamMenuBtn];
+
+    _swapBtn = make_toolbar_btn(@"Swap Cmd/Ctrl", self, @selector(onToggleSwapCmdCtrl:), NO);
+    _swapBtn.hidden = YES;
+    [_toolbarPill addSubview:_swapBtn];
+
+    _shortcutBtn = make_toolbar_btn(@"Shortcuts", self, @selector(onToggleShortcuts:), NO);
+    _shortcutBtn.toolTip = @"Capture System Shortcuts Such As Cmd+Tab. Press Ctrl+Option+Esc To Release.";
+    [_toolbarPill addSubview:_shortcutBtn];
+
+    _fullScreenBtn = make_toolbar_btn(@"Full Screen", self, @selector(onToggleFullScreen:), NO);
+    [_toolbarPill addSubview:_fullScreenBtn];
+
+    _disconnectBtn = make_toolbar_btn(@"Disconnect", self, @selector(onDisconnect:), YES);
+    [_toolbarPill addSubview:_disconnectBtn];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_centerStatusLabel.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
+        [_centerStatusLabel.centerYAnchor constraintEqualToAnchor:root.centerYAnchor]
+    ]];
+
+    [self layoutToolbar];
+}
+
+- (void)layoutToolbar {
+    if (!_window || !_toolbarPill) return;
+    NSRect bounds = _window.contentView.bounds;
+    CGFloat x = 12.0;
+    const CGFloat midY = 22.0;
+
+    if (!_statusDot.hidden) {
+        _statusDot.frame = NSMakeRect(x, midY - 4.0, 8.0, 8.0);
+        x += 16.0;
+    }
+
+    [_hostLabel sizeToFit];
+    _hostLabel.frame = NSMakeRect(x, midY - _hostLabel.frame.size.height * 0.5,
+                                  std::min((CGFloat)160.0, _hostLabel.frame.size.width + 2.0),
+                                  _hostLabel.frame.size.height);
+    x += _hostLabel.frame.size.width + 12.0;
+
+    [_statsLabel sizeToFit];
+    CGFloat statsW = std::max((CGFloat)140.0, std::min((CGFloat)230.0, _statsLabel.frame.size.width + 4.0));
+    _statsLabel.frame = NSMakeRect(x, midY - _statsLabel.frame.size.height * 0.5,
+                                   statsW, _statsLabel.frame.size.height);
+    x += statsW + 12.0;
+
+    NSArray<NSButton *> *btns = @[_streamMenuBtn, _swapBtn, _shortcutBtn, _fullScreenBtn, _disconnectBtn];
+    for (NSButton *b in btns) {
+        if (b.hidden) continue;
+        b.frame = NSMakeRect(x, 6.0, b.frame.size.width, 32.0);
+        x += b.frame.size.width + 8.0;
+    }
+    CGFloat totalW = x + 4.0;
+    BOOL isFS = (_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    CGFloat topMargin = isFS ? 12.0 : 32.0;
+    CGFloat y = _toolbarVisible ? (bounds.size.height - topMargin - 44.0) : (bounds.size.height + 16.0);
+    _toolbarPill.frame = NSMakeRect(std::max((CGFloat)12.0, (bounds.size.width - totalW) * 0.5),
+                                    y, totalW, 44.0);
+}
+
+- (void)openAndConnect {
+    [self buildWindow];
+
+    /* Size initial stream target to the actual display resolution of this Mac. */
+    NSScreen *scr = _window.screen ?: [NSScreen mainScreen];
+    if (scr) {
+        CGFloat scale = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : 2.0;
+        uint16_t maxW = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1920u :
+                        (_cfg.preset == MD_QUALITY_BALANCED) ? 2560u : 3840u;
+        uint16_t maxH = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1080u :
+                        (_cfg.preset == MD_QUALITY_BALANCED) ? 1440u : 2160u;
+        uint16_t pixW = (uint16_t)std::min<double>(maxW, std::round(scr.frame.size.width * scale));
+        uint16_t pixH = (uint16_t)std::min<double>(maxH, std::round(scr.frame.size.height * scale));
+        pixW &= (uint16_t)~1u;
+        pixH &= (uint16_t)~1u;
+        if (pixW >= 640u && pixH >= 400u) {
+            _cfg.target_width = pixW;
+            _cfg.target_height = pixH;
+        }
+    }
+
+    [_window makeKeyAndOrderFront:nil];
+    [_window makeFirstResponder:_canvasView];
+    [NSApp activateIgnoringOtherApps:YES];
+
+    if (_cfg.open_fullscreen && !_enteredInitialFullScreen) {
+        _enteredInitialFullScreen = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+                           if (!self->_closing.load(std::memory_order_acquire) &&
+                               self->_window &&
+                               (self->_window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+                               [self->_window toggleFullScreen:nil];
+                           }
+                       });
+    }
+
+    if (_uiCb) {
+        _uiCb(_uiCtx, true, "connecting", NULL);
+    }
+
+    FcMacViewerCallbacks cbs;
+    std::memset(&cbs, 0, sizeof(cbs));
+    cbs.user_ctx = (__bridge void *)self;
+    cbs.on_frame = ui_viewer_on_frame;
+    cbs.on_state = ui_viewer_on_state;
+    cbs.on_clipboard = ui_viewer_on_clipboard;
+    cbs.on_cursor = ui_viewer_on_cursor;
+
+    MdStatus st = fc_mac_viewer_session_create(&_cfg, &cbs, &_session);
+    if (st != MD_OK || !_session) {
+        _centerStatusLabel.stringValue = @"Could Not Initialize Live Screen";
+        if (_uiCb) _uiCb(_uiCtx, false, "failed", "Could Not Initialize Live Screen");
+        return;
+    }
+
+    __weak FcScreenViewerController *weakSelf = self;
+    _wakeObserver = [[NSWorkspace sharedWorkspace].notificationCenter
+        addObserverForName:NSWorkspaceDidWakeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    FcScreenViewerController *strong = weakSelf;
+                    if (!strong || strong->_closing.load(std::memory_order_acquire)) return;
+                    if (strong->_session) {
+                        (void)fc_mac_viewer_session_resume(strong->_session, true);
+                    }
+                }];
+
+    _statsTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                   target:self
+                                                 selector:@selector(onStatsTick:)
+                                                 userInfo:nil
+                                                  repeats:YES];
+
+    FcMacViewerSession *sess = _session;
+    dispatch_group_async(_connectGroup, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        (void)fc_mac_viewer_session_connect(sess);
+    });
+}
+
+- (void)enqueueVideoFrame:(const uint8_t *)annexb
+                      len:(size_t)len
+                  frameId:(uint32_t)frameId
+                    ptsUs:(uint64_t)ptsUs
+                    codec:(MdVideoCodec)codec
+                    width:(uint16_t)width
+                   height:(uint16_t)height
+                    flags:(uint8_t)flags {
+    (void)frameId;
+    if (_closing.load(std::memory_order_acquire)) return;
+
+    pthread_mutex_lock(&_decodeMu);
+    bool is_key = false;
+    bool fmt_changed = false;
+    CMSampleBufferRef sb = _converter.createSampleBuffer(
+        annexb, len, ptsUs, codec, flags, &is_key, &fmt_changed);
+    uint16_t cw = _converter.width();
+    uint16_t ch = _converter.height();
+    pthread_mutex_unlock(&_decodeMu);
+
+    if (!sb) {
+        if (_awaitingKeyframe.load(std::memory_order_acquire) && _session) {
+            (void)fc_mac_viewer_session_request_idr(_session);
+        }
+        return;
+    }
+
+    if (_awaitingKeyframe.load(std::memory_order_acquire)) {
+        if (!is_key) {
+            CFRelease(sb);
+            return;
+        }
+        _awaitingKeyframe.store(false, std::memory_order_release);
+    }
+
+    uint16_t eff_w = (cw > 0u) ? cw : width;
+    uint16_t eff_h = (ch > 0u) ? ch : height;
+    if (eff_w > 0u && eff_h > 0u) {
+        _videoW.store(eff_w, std::memory_order_relaxed);
+        _videoH.store(eff_h, std::memory_order_relaxed);
+    }
+
+    AVSampleBufferDisplayLayer *layer = _canvasView.displayLayer;
+    if (!layer) {
+        CFRelease(sb);
+        return;
+    }
+    AVSampleBufferVideoRenderer *renderer = layer.sampleBufferRenderer;
+    if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [renderer flush];
+        _awaitingKeyframe.store(true, std::memory_order_release);
+        CFRelease(sb);
+        if (_session) (void)fc_mac_viewer_session_request_idr(_session);
+        return;
+    }
+    if (fmt_changed) {
+        [renderer flush];
+    }
+    [renderer enqueueSampleBuffer:sb];
+    CFRelease(sb);
+
+    if (!_hasShownFirstFrame.exchange(true, std::memory_order_acq_rel)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self->_closing.load(std::memory_order_acquire)) {
+                self->_centerStatusLabel.hidden = YES;
+                [self scheduleToolbarAutoHide];
+            }
+        });
+    }
+}
+
+- (void)handleStatePhase:(NSString *)phase
+                platform:(NSString *)platform
+                hostName:(NSString *)hostName
+                errorMsg:(NSString *)errorMsg {
+    if (_closing.load(std::memory_order_acquire)) return;
+    if (hostName.length > 0) {
+        _hostLabel.stringValue = hostName;
+        _window.title = [NSString stringWithFormat:@"%@ - Live Screen", hostName];
+    }
+    BOOL isWin = [platform isEqualToString:@"windows"];
+    if (isWin && !_isWindowsHost.exchange(true, std::memory_order_acq_rel)) {
+        _swapCmdCtrl.store(true, std::memory_order_release);
+        _swapBtn.hidden = NO;
+        style_toggle_btn(_swapBtn, @"Swap Cmd/Ctrl", YES);
+    }
+
+    if ([phase isEqualToString:@"connected"]) {
+        _statusDot.hidden = YES;
+        _centerStatusLabel.stringValue = @"Waiting For Video Frame";
+        [self layoutToolbar];
+        if (_uiCb) _uiCb(_uiCtx, true, "connected", NULL);
+    } else if ([phase isEqualToString:@"reconnecting"]) {
+        _statusDot.hidden = NO;
+        _statusDot.layer.backgroundColor = fc_rgb(233, 176, 79, 1.0).CGColor;
+        _statsLabel.stringValue = @"Reconnecting";
+        _awaitingKeyframe.store(true, std::memory_order_release);
+        [self revealToolbarAutoHide:NO];
+    } else if ([phase isEqualToString:@"failed"]) {
+        _statusDot.hidden = NO;
+        _statusDot.layer.backgroundColor = fc_rgb(255, 107, 120, 1.0).CGColor;
+        _statsLabel.stringValue = @"Offline";
+        _centerStatusLabel.hidden = NO;
+        _centerStatusLabel.stringValue = errorMsg.length ? errorMsg : @"Could Not Connect To Live Screen";
+        [self revealToolbarAutoHide:NO];
+        if (_uiCb) _uiCb(_uiCtx, true, "failed", errorMsg ? errorMsg.UTF8String : "Could Not Connect");
+    }
+}
+
+- (void)handleRemoteClipboardText:(NSString *)text {
+    if (!_syncClipboard.load(std::memory_order_acquire) || text.length == 0) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:text forType:NSPasteboardTypeString];
+    _lastPasteboardCount = pb.changeCount;
+}
+
+- (void)pollLocalClipboard {
+    if (!_syncClipboard.load(std::memory_order_acquire) || !_session || !_window.isKeyWindow) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSInteger cc = pb.changeCount;
+    if (cc == _lastPasteboardCount) return;
+    _lastPasteboardCount = cc;
+    NSString *str = [pb stringForType:NSPasteboardTypeString];
+    if (str.length == 0) return;
+    NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8.length > 0 && utf8.length <= 262144) {
+        (void)fc_mac_viewer_session_send_clipboard(_session, (const char *)utf8.bytes, utf8.length);
+    }
+}
+
+- (void)onStatsTick:(NSTimer *)timer {
+    (void)timer;
+    if (_closing.load(std::memory_order_acquire) || !_session) return;
+    [self pollLocalClipboard];
+
+    MdTelemetrySnapshot snap;
+    fc_mac_viewer_session_get_telemetry(_session, &snap);
+    if (snap.session_state == MD_STATE_CONNECTED) {
+        uint16_t vw = _videoW.load(std::memory_order_relaxed);
+        uint16_t vh = _videoH.load(std::memory_order_relaxed);
+        const char *codecStr = (snap.codec == MD_CODEC_H264) ? "H.264" : "HEVC";
+        double fps = (double)snap.fps_x10 / 10.0;
+        double rttMs = (double)snap.rtt_us / 1000.0;
+        _statsLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS  %.1f ms  %s  %ux%u",
+                                   fps, rttMs, codecStr, (unsigned)vw, (unsigned)vh];
+        [self layoutToolbar];
+    }
+}
+
+- (void)scheduleToolbarAutoHide {
+    [_hideBarTimer invalidate];
+    _hideBarTimer = [NSTimer scheduledTimerWithTimeInterval:2.2
+                                                     target:self
+                                                   selector:@selector(onAutoHideToolbar:)
+                                                   userInfo:nil
+                                                    repeats:NO];
+}
+
+- (void)onAutoHideToolbar:(NSTimer *)timer {
+    (void)timer;
+    if (_closing.load(std::memory_order_acquire) || !_window) return;
+    if (!_centerStatusLabel.hidden) return;
+    NSPoint mouse = [_window mouseLocationOutsideOfEventStream];
+    if (NSPointInRect(mouse, _toolbarPill.frame)) {
+        [self scheduleToolbarAutoHide];
+        return;
+    }
+    _toolbarVisible = NO;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = 0.18;
+        [self layoutToolbar];
+    }];
+}
+
+- (void)revealToolbarAutoHide:(BOOL)autoHide {
+    [_hideBarTimer invalidate];
+    _hideBarTimer = nil;
+    if (!_toolbarVisible) {
+        _toolbarVisible = YES;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.16;
+            [self layoutToolbar];
+        }];
+    }
+    [self unhideCursorIfNeeded];
+    if (autoHide) {
+        [self scheduleToolbarAutoHide];
+    }
+}
+
+- (void)hideCursorIfNeeded {
+    if (!_cursorHidden && _window.isKeyWindow && [NSApp isActive]) {
+        [NSCursor hide];
+        _cursorHidden = YES;
+    }
+}
+
+- (void)unhideCursorIfNeeded {
+    if (_cursorHidden) {
+        [NSCursor unhide];
+        _cursorHidden = NO;
+    }
+}
+
+- (void)handlePointerPositionInView:(NSPoint)pt {
+    if (!_window || !_canvasView) return;
+    NSRect bounds = _canvasView.bounds;
+    BOOL nearTop = (pt.y >= bounds.size.height - 8.0);
+    BOOL overToolbar = _toolbarVisible && NSPointInRect(pt, NSInsetRect(_toolbarPill.frame, -8.0, -8.0));
+    if (nearTop) {
+        [self revealToolbarAutoHide:YES];
+        return;
+    }
+    if (overToolbar) {
+        [self unhideCursorIfNeeded];
+        return;
+    }
+    double rx = 0, ry = 0, rw = 0, rh = 0;
+    fc_macos_viewer_compute_video_rect(bounds.size.width, bounds.size.height,
+                                       _videoW.load(std::memory_order_relaxed),
+                                       _videoH.load(std::memory_order_relaxed),
+                                       &rx, &ry, &rw, &rh);
+    int32_t nx = 0, ny = 0;
+    bool inside = fc_macos_viewer_map_point(pt.x, pt.y, rx, ry, rw, rh, &nx, &ny);
+    if (inside && _centerStatusLabel.hidden) {
+        [self hideCursorIfNeeded];
+    } else {
+        [self unhideCursorIfNeeded];
+    }
+}
+
+- (void)handleMouseEvent:(NSEvent *)event kind:(MdMouseAction)action button:(MdMouseButton)btn {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    NSPoint pt = [_canvasView convertPoint:event.locationInWindow fromView:nil];
+    if (_toolbarVisible && NSPointInRect(pt, _toolbarPill.frame) &&
+        (action == MD_MOUSE_DOWN || action == MD_MOUSE_UP)) {
+        return;
+    }
+    NSRect bounds = _canvasView.bounds;
+    double rx = 0, ry = 0, rw = 0, rh = 0;
+    fc_macos_viewer_compute_video_rect(bounds.size.width, bounds.size.height,
+                                       _videoW.load(std::memory_order_relaxed),
+                                       _videoH.load(std::memory_order_relaxed),
+                                       &rx, &ry, &rw, &rh);
+    int32_t nx = 0, ny = 0;
+    (void)fc_macos_viewer_map_point(pt.x, pt.y, rx, ry, rw, rh, &nx, &ny);
+
+    MdMouseEvent ev;
+    std::memset(&ev, 0, sizeof(ev));
+    ev.action = (uint8_t)action;
+    ev.button = (uint8_t)btn;
+    ev.click_count = (action == MD_MOUSE_DOWN || action == MD_MOUSE_UP)
+        ? (uint8_t)std::max<NSInteger>(1, std::min<NSInteger>(event.clickCount, 3))
+        : 0u;
+    uint16_t unused_kc = 0u;
+    fc_macos_viewer_translate_key(0u, ns_modifiers_to_md(event.modifierFlags),
+                                  _swapCmdCtrl.load(std::memory_order_relaxed),
+                                  &unused_kc, &ev.modifiers);
+    ev.x = nx;
+    ev.y = ny;
+
+    bool fast = (action == MD_MOUSE_MOVE_ABS);
+    (void)fc_mac_viewer_session_send_mouse(_session, &ev, fast);
+}
+
+- (void)handleScrollEvent:(NSEvent *)event {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    MdScrollEvent ev;
+    std::memset(&ev, 0, sizeof(ev));
+    if (event.hasPreciseScrollingDeltas) {
+        ev.dx_px = (int32_t)std::llround(event.scrollingDeltaX);
+        ev.dy_px = (int32_t)std::llround(event.scrollingDeltaY);
+    } else {
+        ev.dx_px = (int32_t)std::llround(event.scrollingDeltaX * 16.0);
+        ev.dy_px = (int32_t)std::llround(event.scrollingDeltaY * 16.0);
+    }
+    if (ev.dx_px == 0 && ev.dy_px == 0) return;
+
+    uint16_t unused_kc = 0u;
+    fc_macos_viewer_translate_key(0u, ns_modifiers_to_md(event.modifierFlags),
+                                  _swapCmdCtrl.load(std::memory_order_relaxed),
+                                  &unused_kc, &ev.modifiers);
+    if (event.phase == NSEventPhaseBegan) ev.phase = 1u;
+    else if (event.phase == NSEventPhaseChanged) ev.phase = 2u;
+    else if (event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled) ev.phase = 3u;
+    else ev.phase = 0u;
+
+    (void)fc_mac_viewer_session_send_scroll(_session, &ev);
+}
+
+- (void)handleKeyEvent:(NSEvent *)event isDown:(BOOL)isDown {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    MdKeyEvent ev;
+    std::memset(&ev, 0, sizeof(ev));
+    fc_macos_viewer_translate_key((uint16_t)event.keyCode,
+                                  ns_modifiers_to_md(event.modifierFlags),
+                                  _swapCmdCtrl.load(std::memory_order_relaxed),
+                                  &ev.mac_keycode,
+                                  &ev.modifiers);
+    ev.is_down = isDown ? 1u : 0u;
+    if (isDown) _heldKeys.insert(ev.mac_keycode);
+    else _heldKeys.erase(ev.mac_keycode);
+    (void)fc_mac_viewer_session_send_key(_session, &ev);
+}
+
+- (void)handleFlagsChanged:(NSEvent *)event {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    uint16_t raw_kc = (uint16_t)event.keyCode;
+    NSEventModifierFlags f = event.modifierFlags;
+    BOOL down = NO;
+    switch (raw_kc) {
+        case kVK_Shift:
+        case kVK_RightShift:   down = (f & NSEventModifierFlagShift) != 0; break;
+        case kVK_Control:
+        case kVK_RightControl: down = (f & NSEventModifierFlagControl) != 0; break;
+        case kVK_Option:
+        case kVK_RightOption:  down = (f & NSEventModifierFlagOption) != 0; break;
+        case kVK_Command:
+        case kVK_RightCommand: down = (f & NSEventModifierFlagCommand) != 0; break;
+        case kVK_CapsLock:     down = (f & NSEventModifierFlagCapsLock) != 0; break;
+        case kVK_Function:     down = (f & NSEventModifierFlagFunction) != 0; break;
+        default: return;
+    }
+    MdKeyEvent ev;
+    std::memset(&ev, 0, sizeof(ev));
+    fc_macos_viewer_translate_key(raw_kc, ns_modifiers_to_md(f),
+                                  _swapCmdCtrl.load(std::memory_order_relaxed),
+                                  &ev.mac_keycode, &ev.modifiers);
+    ev.is_down = down ? 1u : 0u;
+    if (down) _heldKeys.insert(ev.mac_keycode);
+    else _heldKeys.erase(ev.mac_keycode);
+    (void)fc_mac_viewer_session_send_key(_session, &ev);
+}
+
+- (void)releaseAllHeldKeys {
+    if (!_session || _heldKeys.empty()) {
+        _heldKeys.clear();
+        return;
+    }
+    for (uint16_t kc : _heldKeys) {
+        MdKeyEvent ev;
+        std::memset(&ev, 0, sizeof(ev));
+        ev.mac_keycode = kc;
+        ev.is_down = 0u;
+        ev.modifiers = 0u;
+        (void)fc_mac_viewer_session_send_key(_session, &ev);
+    }
+    _heldKeys.clear();
+}
+
+- (void)updateVideoCursorFromHostX:(uint16_t)nx y:(uint16_t)ny {
+    if (!_canvasView) return;
+    BOOL show = _cursorHighlight.load(std::memory_order_relaxed) && _centerStatusLabel.hidden;
+    if (!show) {
+        if (!_canvasView.cursorRingLayer.hidden) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            _canvasView.cursorRingLayer.hidden = YES;
+            [CATransaction commit];
+        }
+        return;
+    }
+    NSRect bounds = _canvasView.bounds;
+    double rx = 0, ry = 0, rw = 0, rh = 0;
+    fc_macos_viewer_compute_video_rect(bounds.size.width, bounds.size.height,
+                                       _videoW.load(std::memory_order_relaxed),
+                                       _videoH.load(std::memory_order_relaxed),
+                                       &rx, &ry, &rw, &rh);
+    CGFloat px = (CGFloat)(rx + ((double)nx / 65535.0) * rw);
+    CGFloat py = (CGFloat)(ry + (1.0 - ((double)ny / 65535.0)) * rh);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _canvasView.cursorRingLayer.hidden = NO;
+    _canvasView.cursorRingLayer.position = CGPointMake(px, py);
+    [CATransaction commit];
+}
+
+- (void)installEventTapIfWanted {
+    [self removeEventTap];
+    if (!_captureShortcuts.load(std::memory_order_acquire)) return;
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) |
+                       CGEventMaskBit(kCGEventKeyUp) |
+                       CGEventMaskBit(kCGEventFlagsChanged);
+    _eventTap = CGEventTapCreate(kCGSessionEventTap,
+                                 kCGHeadInsertEventTap,
+                                 kCGEventTapOptionDefault,
+                                 mask,
+                                 fc_viewer_event_tap_cb,
+                                 (__bridge void *)self);
+    if (!_eventTap) {
+        _captureShortcuts.store(false, std::memory_order_release);
+        style_toggle_btn(_shortcutBtn, @"Shortcuts", NO);
+        md_host_request_accessibility_permission();
+        return;
+    }
+    _eventTapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _eventTap, 0);
+    CFRunLoopAddSource(CFRunLoopGetMain(), _eventTapSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(_eventTap, true);
+}
+
+- (void)removeEventTap {
+    if (_eventTapSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), _eventTapSource, kCFRunLoopCommonModes);
+        CFRelease(_eventTapSource);
+        _eventTapSource = NULL;
+    }
+    if (_eventTap) {
+        CGEventTapEnable(_eventTap, false);
+        CFMachPortInvalidate(_eventTap);
+        CFRelease(_eventTap);
+        _eventTap = NULL;
+    }
+}
+
+- (void)reenableEventTap {
+    if (_eventTap) {
+        CGEventTapEnable(_eventTap, true);
+    }
+}
+
+- (void)escapeShortcutCapture {
+    if (_captureShortcuts.exchange(false, std::memory_order_acq_rel)) {
+        [self removeEventTap];
+        style_toggle_btn(_shortcutBtn, @"Shortcuts", NO);
+        [self layoutToolbar];
+    }
+    [self revealToolbarAutoHide:YES];
+}
+
+- (void)applyStreamConfigNow {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    MdStreamConfig sc;
+    std::memset(&sc, 0, sizeof(sc));
+    uint16_t maxW = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1920u :
+                    (_cfg.preset == MD_QUALITY_BALANCED) ? 2560u : 3840u;
+    uint16_t maxH = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1080u :
+                    (_cfg.preset == MD_QUALITY_BALANCED) ? 1440u : 2160u;
+    NSScreen *scr = _window.screen ?: [NSScreen mainScreen];
+    CGFloat scale = (scr && scr.backingScaleFactor > 0.0) ? scr.backingScaleFactor : 2.0;
+    NSRect content = _window ? _window.contentView.bounds : NSMakeRect(0, 0, 1920, 1080);
+    sc.target_width = (uint16_t)(std::min<double>(maxW, std::max<double>(960.0, std::round(content.size.width * scale)))) & (uint16_t)~1u;
+    sc.target_height = (uint16_t)(std::min<double>(maxH, std::max<double>(540.0, std::round(content.size.height * scale)))) & (uint16_t)~1u;
+    sc.target_fps = _cfg.target_fps;
+    sc.max_bitrate_kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 8000u :
+                          (_cfg.preset == MD_QUALITY_BALANCED) ? 16000u : 28000u;
+    sc.codec = _cfg.codec;
+    sc.preset = _cfg.preset;
+    sc.hi_dpi = 1u;
+    _awaitingKeyframe.store(true, std::memory_order_release);
+    (void)fc_mac_viewer_session_set_stream_config(_session, &sc);
+}
+
+/* Toolbar Actions */
+
+- (void)onStreamMenu:(id)sender {
+    (void)sender;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Stream"];
+
+    NSMenuItem *qHdr = [[NSMenuItem alloc] initWithTitle:@"Quality" action:nil keyEquivalent:@""];
+    qHdr.enabled = NO;
+    [menu addItem:qHdr];
+    struct { NSString *title; MdQualityPreset preset; } presets[3] = {
+        {@"Crisp Text", MD_QUALITY_CRISP_TEXT},
+        {@"Balanced", MD_QUALITY_BALANCED},
+        {@"Low Bandwidth", MD_QUALITY_LOW_BANDWIDTH}
+    };
+    for (int i = 0; i < 3; ++i) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:presets[i].title
+                                                    action:@selector(onPickPreset:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = (NSInteger)presets[i].preset;
+        it.state = (_cfg.preset == presets[i].preset) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fHdr = [[NSMenuItem alloc] initWithTitle:@"Frame Rate" action:nil keyEquivalent:@""];
+    fHdr.enabled = NO;
+    [menu addItem:fHdr];
+    uint16_t fpsChoices[2] = {60u, 120u};
+    for (int i = 0; i < 2; ++i) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%u FPS", (unsigned)fpsChoices[i]]
+                                                    action:@selector(onPickFps:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = (NSInteger)fpsChoices[i];
+        it.state = (_cfg.target_fps == fpsChoices[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *cHdr = [[NSMenuItem alloc] initWithTitle:@"Codec" action:nil keyEquivalent:@""];
+    cHdr.enabled = NO;
+    [menu addItem:cHdr];
+    NSMenuItem *hevc = [[NSMenuItem alloc] initWithTitle:@"HEVC" action:@selector(onPickCodec:) keyEquivalent:@""];
+    hevc.target = self; hevc.tag = (NSInteger)MD_CODEC_HEVC;
+    hevc.state = (_cfg.codec == MD_CODEC_HEVC) ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:hevc];
+    NSMenuItem *h264 = [[NSMenuItem alloc] initWithTitle:@"H.264" action:@selector(onPickCodec:) keyEquivalent:@""];
+    h264.target = self; h264.tag = (NSInteger)MD_CODEC_H264;
+    h264.state = (_cfg.codec == MD_CODEC_H264) ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:h264];
+
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:_streamMenuBtn];
+}
+
+- (void)onPickPreset:(NSMenuItem *)item {
+    _cfg.preset = (MdQualityPreset)item.tag;
+    [self applyStreamConfigNow];
+}
+
+- (void)onPickFps:(NSMenuItem *)item {
+    _cfg.target_fps = (uint16_t)item.tag;
+    [self applyStreamConfigNow];
+}
+
+- (void)onPickCodec:(NSMenuItem *)item {
+    _cfg.codec = (MdVideoCodec)item.tag;
+    [self applyStreamConfigNow];
+}
+
+- (void)onToggleSwapCmdCtrl:(id)sender {
+    (void)sender;
+    bool next = !_swapCmdCtrl.load(std::memory_order_acquire);
+    _swapCmdCtrl.store(next, std::memory_order_release);
+    style_toggle_btn(_swapBtn, @"Swap Cmd/Ctrl", next ? YES : NO);
+    [self layoutToolbar];
+}
+
+- (void)onToggleShortcuts:(id)sender {
+    (void)sender;
+    bool next = !_captureShortcuts.load(std::memory_order_acquire);
+    _captureShortcuts.store(next, std::memory_order_release);
+    style_toggle_btn(_shortcutBtn, @"Shortcuts", next ? YES : NO);
+    [self layoutToolbar];
+    if (next) [self installEventTapIfWanted];
+    else [self removeEventTap];
+}
+
+- (void)onToggleFullScreen:(id)sender {
+    (void)sender;
+    [_window toggleFullScreen:nil];
+}
+
+- (void)onDisconnect:(id)sender {
+    (void)sender;
+    [self closeViewer];
+}
+
+- (void)setCursorHighlightEnabled:(BOOL)enabled {
+    _cursorHighlight.store(enabled ? true : false, std::memory_order_release);
+    if (!enabled && _canvasView) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_canvasView.cursorRingLayer.hidden = YES;
+        });
+    }
+}
+
+- (void)setSyncClipboardEnabled:(BOOL)enabled {
+    _syncClipboard.store(enabled ? true : false, std::memory_order_release);
+}
+
+/* NSWindowDelegate */
+
+- (void)windowDidResize:(NSNotification *)notification {
+    (void)notification;
+    [self layoutToolbar];
+    [_resizeTimer invalidate];
+    _resizeTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                    target:self
+                                                  selector:@selector(onResizeSettled:)
+                                                  userInfo:nil
+                                                   repeats:NO];
+}
+
+- (void)onResizeSettled:(NSTimer *)timer {
+    (void)timer;
+    _resizeTimer = nil;
+    [self applyStreamConfigNow];
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+    (void)notification;
+    style_toggle_btn(_fullScreenBtn, @"Exit Full Screen", NO);
+    [self layoutToolbar];
+    [self scheduleToolbarAutoHide];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+    (void)notification;
+    style_toggle_btn(_fullScreenBtn, @"Full Screen", NO);
+    [self layoutToolbar];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    [self pollLocalClipboard];
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    [self unhideCursorIfNeeded];
+    [self releaseAllHeldKeys];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self teardownResources];
+}
+
+- (void)teardownResources {
+    if (_closing.exchange(true, std::memory_order_acq_rel)) return;
+
+    [self unhideCursorIfNeeded];
+    [self removeEventTap];
+    [_statsTimer invalidate]; _statsTimer = nil;
+    [_hideBarTimer invalidate]; _hideBarTimer = nil;
+    [_resizeTimer invalidate]; _resizeTimer = nil;
+
+    if (_wakeObserver) {
+        [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:_wakeObserver];
+        _wakeObserver = nil;
+    }
+
+    [self releaseAllHeldKeys];
+
+    if (_canvasView.displayLayer) {
+        [_canvasView.displayLayer.sampleBufferRenderer flush];
+    }
+
+    FcMacViewerSession *sess = _session;
+    _session = NULL;
+    if (sess) {
+        fc_mac_viewer_session_disconnect(sess);
+        FcScreenViewerController *retainedSelf = self;
+        dispatch_group_notify(_connectGroup, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            fc_mac_viewer_session_destroy(sess);
+            (void)retainedSelf;
+        });
+    }
+
+    pthread_mutex_lock(&_decodeMu);
+    _converter.reset();
+    pthread_mutex_unlock(&_decodeMu);
+
+    if (_uiCb) {
+        _uiCb(_uiCtx, false, "closed", NULL);
+        _uiCb = NULL;
+    }
+}
+
+- (void)closeViewer {
+    NSWindow *w = _window;
+    [self teardownResources];
+    if (w) {
+        w.delegate = nil;
+        if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) {
+            [w toggleFullScreen:nil];
+        }
+        [w orderOut:nil];
+        [w close];
+        _window = nil;
+    }
+}
+
+@end
+
+static void ui_viewer_on_frame(void *ctx,
+                               const uint8_t *annexb,
+                               size_t len,
+                               uint32_t frame_id,
+                               uint64_t pts_us,
+                               MdVideoCodec codec,
+                               uint16_t width,
+                               uint16_t height,
+                               uint8_t flags) {
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
+    if (!ctrl) return;
+    [ctrl enqueueVideoFrame:annexb len:len frameId:frame_id ptsUs:pts_us
+                      codec:codec width:width height:height flags:flags];
+}
+
+static void ui_viewer_on_state(void *ctx,
+                               const char *phase,
+                               const char *platform,
+                               const char *host_name,
+                               const char *error_msg) {
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
+    if (!ctrl) return;
+    NSString *p = phase ? [NSString stringWithUTF8String:phase] : @"";
+    NSString *pl = platform ? [NSString stringWithUTF8String:platform] : @"";
+    NSString *hn = host_name ? [NSString stringWithUTF8String:host_name] : @"";
+    NSString *err = error_msg ? [NSString stringWithUTF8String:error_msg] : @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [ctrl handleStatePhase:p platform:pl hostName:hn errorMsg:err];
+    });
+}
+
+static void ui_viewer_on_clipboard(void *ctx, const char *utf8, size_t len) {
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
+    if (!ctrl || !utf8 || len == 0u) return;
+    NSString *text = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+    if (!text) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [ctrl handleRemoteClipboardText:text];
+    });
+}
+
+static void ui_viewer_on_cursor(void *ctx, uint16_t nx, uint16_t ny, uint16_t dw, uint16_t dh) {
+    (void)dw; (void)dh;
+    FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
+    if (!ctrl) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [ctrl updateVideoCursorFromHostX:nx y:ny];
+    });
+}
+
+/* =========================================================================
+ * Singleton Window Entrypoints Called By md_mac_app.mm
+ * ========================================================================= */
+
+static FcScreenViewerController *g_active_viewer = nil;
+
+static void viewer_singleton_ui_cb(void *ctx, bool covered, const char *phase, const char *err) {
+    struct Wrap {
+        FcViewerUiEventFn fn;
+        void *ctx;
+    };
+    Wrap *w = (Wrap *)ctx;
+    if (!w) return;
+    FcViewerUiEventFn fn = w->fn;
+    void *uctx = w->ctx;
+    if (!covered && phase && std::strcmp(phase, "closed") == 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            g_active_viewer = nil;
+        });
+        delete w;
+    }
+    if (fn) fn(uctx, covered, phase, err);
+}
+
+bool fc_mac_viewer_open_window(const FcMacViewerConfig *cfg,
+                               FcViewerUiEventFn on_ui_event,
+                               void *ui_ctx) {
+    if (!cfg) return false;
+    @autoreleasepool {
+        if (g_active_viewer != nil) {
+            [g_active_viewer closeViewer];
+            g_active_viewer = nil;
+        }
+        struct Wrap {
+            FcViewerUiEventFn fn;
+            void *ctx;
+        };
+        Wrap *w = new Wrap{on_ui_event, ui_ctx};
+        g_active_viewer = [[FcScreenViewerController alloc] initWithConfig:cfg
+                                                                uiCallback:viewer_singleton_ui_cb
+                                                                     uiCtx:w];
+        [g_active_viewer openAndConnect];
+        return true;
+    }
+}
+
+void fc_mac_viewer_close_window(void) {
+    @autoreleasepool {
+        if (g_active_viewer != nil) {
+            [g_active_viewer closeViewer];
+            g_active_viewer = nil;
+        }
+    }
+}
+
+bool fc_mac_viewer_is_window_open(void) {
+    return g_active_viewer != nil;
+}
+
+void fc_mac_viewer_set_cursor_highlight(bool enabled) {
+    if (g_active_viewer != nil) {
+        [g_active_viewer setCursorHighlightEnabled:enabled ? YES : NO];
+    }
+}
+
+void fc_mac_viewer_set_sync_clipboard(bool enabled) {
+    if (g_active_viewer != nil) {
+        [g_active_viewer setSyncClipboardEnabled:enabled ? YES : NO];
+    }
+}

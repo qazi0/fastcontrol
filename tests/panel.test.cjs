@@ -373,3 +373,42 @@ test("Windows hosts hide Voice Call and Freefall controls, block call clicks, an
   assert.equal(h.get("callbar").classList.contains("hidden"), true);
   assert.equal(h.toasts.at(-1), "Freefall Is Unavailable On This Computer");
 });
+
+test("macOS desktop client exposes Open Live Screen on right rail, Open In Full Screen switch, and hides phone-only controls", async () => {
+  const winCaps = { agents: true, screen: true, voice: true, clipboard: true, freefall: false, speech: ["whisper"] };
+  const winReport = {
+    rev: 5,
+    platform: "windows",
+    capabilities: winCaps,
+    screen: { available: true, streaming: false, permissions: { screenRecording: true, accessibility: true }, metrics: null },
+    settings: { autoSyncClipboard: true, cursorHighlightGlow: false, mouseMode: "trackpad", sttProvider: "whisper", freefallProvider: "chatgpt:" },
+    speech: { available: true, engines: [{ id: "whisper", label: "Whisper", ready: true }] },
+    freefall: { available: false, provider: "chatgpt:", providers: [] },
+  };
+  const h = harness({ platform: "windows", name: "OMEN", caps: winCaps, report: winReport });
+  h.c.Native.clientPlatform = () => "macos";
+  h.c.Native.screenVersion = () => 2;
+
+  h.c.openPanel("m1", true);
+  await h.settle();
+
+  const ctl = h.part("ctl");
+  assert.match(ctl, /Open In Full Screen/);
+  assert.match(ctl, /Copies Text Between This Mac and the Computer/);
+  assert.doesNotMatch(ctl, /Mouse Mode/);
+  assert.doesNotMatch(ctl, /Dictation Engine/);
+
+  // Toggling Open In Full Screen updates local screenPrefs without mutating host settings over WS.
+  const callsBefore = h.calls.length;
+  h.click("[data-switch]", { switch: "openFullScreen" }, { "aria-checked": "true" });
+  assert.equal(h.calls.length, callsBefore);
+  assert.equal(h.bridge.some((x) => x[0] === "setScreenPrefs" && x[1].openFullScreen === false), true);
+
+  // Desktop Home right rail renders Open Live Screen as the single filled primary button.
+  h.S.view = "home";
+  h.c.renderHomeChrome();
+  const sideHtml = h.get("home-side").innerHTML;
+  assert.match(sideHtml, /class="btn primary" data-do="screen"[^>]*>.*Open Live Screen/);
+  assert.match(sideHtml, /class="btn" data-do="new-chat"[^>]*>.*New Chat/);
+  assert.equal((sideHtml.match(/class="btn primary"/g) || []).length, 1);
+});

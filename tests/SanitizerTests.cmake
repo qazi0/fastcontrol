@@ -71,4 +71,42 @@ if(APPLE AND (NOT DEFINED ENABLE_SCREEN_HOST OR ENABLE_SCREEN_HOST))
         endif()
         add_test(NAME test_screen_macos_leaks COMMAND test_screen_macos_leaks)
     endif()
+
+    if("OBJCXX" IN_LIST _FC_ENABLED_LANGS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mac_viewer.mm")
+        add_executable(test_mac_viewer tests/test_mac_viewer.mm)
+        target_include_directories(test_mac_viewer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/macos")
+        set_target_properties(test_mac_viewer PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_compile_options(test_mac_viewer PRIVATE
+            -Wall
+            -Wextra
+            -Wshadow
+            -Werror
+            -fobjc-arc
+            -fstack-protector-strong
+            ${SANITIZER_FLAGS}
+        )
+        target_link_libraries(test_mac_viewer PRIVATE
+            ${_FC_TEST_LIBS}
+            "-framework AVFoundation"
+            "-framework AppKit"
+            "-framework Carbon"
+            "-framework CoreFoundation"
+            "-framework CoreGraphics"
+            "-framework CoreMedia"
+            "-framework CoreVideo"
+            "-framework Foundation"
+            "-framework QuartzCore"
+            "-framework Security"
+            "-framework VideoToolbox"
+            "-framework WebKit"
+        )
+        if(SANITIZER_FLAGS)
+            target_link_options(test_mac_viewer PRIVATE ${SANITIZER_FLAGS})
+        endif()
+        add_test(NAME test_mac_viewer COMMAND test_mac_viewer)
+    endif()
 endif()

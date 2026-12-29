@@ -311,6 +311,8 @@ if(APPLE AND ENABLE_SCREEN_HOST)
         src/screen/macos/md_windows_macos.mm
         src/screen/macos/md_keychain.mm
         src/screen/macos/md_menubar.mm
+        src/screen/macos/md_viewer_macos.mm
+        src/screen/macos/md_mac_app.mm
     )
     target_include_directories(screen_macos PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -333,6 +335,8 @@ if(APPLE AND ENABLE_SCREEN_HOST)
     target_link_libraries(screen_macos PUBLIC
         third_party
         screen_core
+        OpenSSL::Crypto
+        "-framework AVFoundation"
         "-framework AppKit"
         "-framework ApplicationServices"
         "-framework Carbon"
@@ -344,9 +348,11 @@ if(APPLE AND ENABLE_SCREEN_HOST)
         "-framework Foundation"
         "-framework IOKit"
         "-framework LocalAuthentication"
+        "-framework QuartzCore"
         "-framework ScreenCaptureKit"
         "-framework Security"
         "-framework VideoToolbox"
+        "-framework WebKit"
     )
     if(SANITIZER_FLAGS)
         target_link_options(screen_macos PUBLIC ${SANITIZER_FLAGS})

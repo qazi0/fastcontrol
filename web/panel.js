@@ -22,6 +22,7 @@ let screenPrefs = null, coveredPlace = null;
 // ----------------------------------------------------------- capabilities --
 
 const nativeScreen = () => { try { return !!Native?.openScreen && (Native.screenVersion?.() || 0) >= 1; } catch { return false; } };
+const isDesktopClient = () => { try { return Native?.clientPlatform?.() === "macos"; } catch { return false; } };
 const hostCan = (id, capability) => !!conns.get(id)?.ok && !!conns.get(id).hostCaps?.[capability];
 const isMacHost = (id) => {
   const platform = panelState.data.get(id)?.platform || S.servers.find((s) => s.id === id)?.platform || "";
@@ -178,10 +179,10 @@ function controlsHTML(id) {
     if (panelState.errors.has(id)) return `<h2>Controls</h2><p class="panel-note" role="status"><span>${esc(panelState.errors.get(id))}</span><button type="button" class="btn" data-do="reload">Try Again</button></p>`;
     return `<h2>Controls</h2><div class="group" role="status" aria-label="Loading Controls">${'<div class="skel-row" aria-hidden="true"><span class="skel-lines"><span class="skel-line title"></span></span><span class="skel-time"></span></div>'.repeat(4)}</div>`;
   }
-  const settings = panelSettings(id), phone = nativeScreen(), prefs = phone ? readScreenPrefs() : {};
+  const settings = panelSettings(id), phone = nativeScreen(), desktop = isDesktopClient(), prefs = phone ? readScreenPrefs() : {};
   const engines = data.speech?.engines || [], speech = data.speech || {};
   let html = "";
-  if (phone && engines.length) {
+  if (phone && !desktop && engines.length) {
     const options = engines.map((e) => ({ id: e.id, label: e.id === "parakeet" ? "Parakeet" : e.id === "whisper" ? "Whisper" : e.id === "android" ? "Android" : e.label, disabled: e.ready === false && e.id !== "android", tip: engineTip(id, e.id) }));
     if (!options.some((o) => o.id === "android")) options.push({ id: "android", label: "Android", tip: ENGINE_TIPS.android });
     html += segmentHTML("sttProvider", "Dictation Engine", options, settings.sttProvider || prefs.dictationEngine);
@@ -189,8 +190,9 @@ function controlsHTML(id) {
   if (speech.available === false && speech.installable !== false) {
     html += `<button type="button" class="panel-row" data-do="speech"><span class="panel-copy"><span class="panel-title">${speech.installing ? "Installing Speech Model" : "Install Speech Model"}</span>${speech.error ? `<span class="panel-sub err">${esc(speech.error)}</span>` : ""}</span>${speech.installing ? `<span class="panel-value">${Math.round(Number(speech.progress) || 0)}%</span>` : ""}${I.chev}</button>`;
   }
-  if (phone) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
-  if (hostCan(id, "clipboard")) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between the Phone and the ${hostNoun(id)}`);
+  if (phone && !desktop) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
+  if (desktop && canOpenScreen(id)) html += switchHTML("openFullScreen", "Open In Full Screen", prefs.openFullScreen !== false, "Opens Live Screen In A Native Full Screen Space");
+  if (hostCan(id, "clipboard")) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? "This Mac" : "the Phone"} and the ${hostNoun(id)}`);
   if (phone) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
   const providers = data.freefall?.providers || [];
   if (canFreefall(id) && data.freefall?.available && providers.length) {
@@ -283,10 +285,11 @@ function homeNavHTML() {
 function homeSideHTML(id, screenPrimary) {
   if (!id) return "";
   const c = conns.get(id), server = S.servers.find((s) => s.id === id);
+  const screenBtn = screenPrimary ? `<button type="button" class="btn primary" data-do="screen">${I.mac}Open Live Screen</button>` : "";
   const newChatBtn = `<button type="button" class="btn${screenPrimary ? "" : " primary"}" data-do="new-chat">${I.plus}New Chat</button>`;
   const panelBtn = `<button type="button" class="btn" data-do="open-panel">${PANEL_ICONS.sliders}Control Panel</button>`;
   const offline = c && !c.ok ? offlineHTML(id, c, server) : "";
-  const actionsBlock = `<section class="panel-sec home-side-actions">${offline || (newChatBtn + panelBtn)}</section>`;
+  const actionsBlock = `<section class="panel-sec home-side-actions">${offline || (screenBtn + newChatBtn + panelBtn)}</section>`;
   const ctl = controlsHTML(id);
   const lim = limitsHTML(id);
   return actionsBlock + (ctl ? `<section class="panel-sec">${ctl}</section>` : "") + (lim ? `<section class="panel-sec">${lim}</section>` : "");
@@ -430,7 +433,7 @@ window.renderHomeChrome = () => {
   }
   const side = $("home-side");
   if (side) {
-    const html = homeSideHTML(id, false);
+    const html = homeSideHTML(id, screenReady);
     if (panelState.html.homeSide !== html) {
       const active = side.contains(document.activeElement) ? document.activeElement : null;
       const find = active && ["switch", "seg", "select", "do"].map((k) => active.dataset?.[k] && `[data-${k}="${CSS.escape(active.dataset[k])}"]${active.dataset.value ? `[data-value="${CSS.escape(active.dataset.value)}"]` : ""}`).find(Boolean);
@@ -548,11 +551,17 @@ function setScreenPref(patch) {
 // ----------------------------------------------------------------- events --
 
 function changeSetting(id, key, value) {
+  if (key === "openFullScreen") {
+    setScreenPref({ openFullScreen: !!value });
+    refreshPanel(id);
+    return;
+  }
   // The phone applies pointer and engine choices itself. The computer keeps a
   // copy so its own menu shows the same values.
   if (key === "mouseMode") setScreenPref({ mouseMode: value });
   if (key === "cursorHighlightGlow") setScreenPref({ cursorHighlight: value });
   if (key === "sttProvider") setScreenPref({ dictationEngine: value });
+  if (key === "autoSyncClipboard") setScreenPref({ autoSyncClipboard: !!value });
   buzz(6);
   savePanelSetting(id, { [key]: value });
 }

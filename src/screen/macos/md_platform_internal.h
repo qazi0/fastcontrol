@@ -119,6 +119,132 @@ void md_capture_simulate_stream_error(MdCapturePipeline *pipe);
 void *md_macos_begin_latency_critical_activity(void);
 void md_macos_end_latency_critical_activity(void *token);
 
+/* Shared SPKI SHA-256 certificate pin verification (matches src/tls.c byte-for-byte). */
+bool fc_macos_cert_der_matches_spki_pin(const uint8_t *cert_der,
+                                        size_t cert_der_len,
+                                        const char *expected_pin_hex);
+bool fc_macos_pem_file_spki_pin(const char *cert_pem_path, char out_pin_hex[65]);
+
+#ifdef __OBJC__
+#import <Security/Security.h>
+bool fc_macos_trust_matches_spki_pin(SecTrustRef trust, const char *expected_pin_hex);
+#endif
+
+/* Pure viewer geometry and cross-platform keyboard translation helpers (tested directly). */
+void fc_macos_viewer_compute_video_rect(double view_w,
+                                        double view_h,
+                                        uint16_t video_w,
+                                        uint16_t video_h,
+                                        double *out_x,
+                                        double *out_y,
+                                        double *out_w,
+                                        double *out_h);
+bool fc_macos_viewer_map_point(double px,
+                               double py_bottom_up,
+                               double rx,
+                               double ry,
+                               double rw,
+                               double rh,
+                               int32_t *out_nx,
+                               int32_t *out_ny);
+void fc_macos_viewer_translate_key(uint16_t in_keycode,
+                                   uint8_t in_modifiers,
+                                   bool swap_cmd_ctrl,
+                                   uint16_t *out_keycode,
+                                   uint8_t *out_modifiers);
+
+/* Native macOS full-screen remote viewer session core (UI-independent for headless E2E tests). */
+typedef struct FcMacViewerSession FcMacViewerSession;
+
+typedef struct FcMacViewerConfig {
+    char server_id[64];
+    char base_url[256];
+    char token[128];
+    char tls_pin[65];
+    char host_name[128];
+    char data_dir[512];
+    uint16_t target_width;
+    uint16_t target_height;
+    uint16_t target_fps;
+    uint16_t max_bitrate_kbps;
+    MdVideoCodec codec;
+    MdQualityPreset preset;
+    bool open_fullscreen;
+    bool cursor_highlight;
+    bool sync_clipboard;
+} FcMacViewerConfig;
+
+typedef void (*FcViewerFrameFn)(void *ctx,
+                                const uint8_t *annexb,
+                                size_t len,
+                                uint32_t frame_id,
+                                uint64_t pts_us,
+                                MdVideoCodec codec,
+                                uint16_t width,
+                                uint16_t height,
+                                uint8_t flags);
+typedef void (*FcViewerStateFn)(void *ctx,
+                                const char *phase,
+                                const char *platform,
+                                const char *host_name,
+                                const char *error_msg);
+typedef void (*FcViewerClipboardFn)(void *ctx, const char *utf8, size_t len);
+typedef void (*FcViewerCursorFn)(void *ctx,
+                                 uint16_t norm_x,
+                                 uint16_t norm_y,
+                                 uint16_t disp_w,
+                                 uint16_t disp_h);
+
+typedef struct FcMacViewerCallbacks {
+    void *user_ctx;
+    FcViewerFrameFn on_frame;
+    FcViewerStateFn on_state;
+    FcViewerClipboardFn on_clipboard;
+    FcViewerCursorFn on_cursor;
+} FcMacViewerCallbacks;
+
+MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
+                                      const FcMacViewerCallbacks *cbs,
+                                      FcMacViewerSession **out_sess);
+MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess);
+MdStatus fc_mac_viewer_session_resume(FcMacViewerSession *sess, bool rebind_socket);
+MdStatus fc_mac_viewer_session_send_mouse(FcMacViewerSession *sess,
+                                          const MdMouseEvent *ev,
+                                          bool fast_path);
+MdStatus fc_mac_viewer_session_send_scroll(FcMacViewerSession *sess,
+                                           const MdScrollEvent *ev);
+MdStatus fc_mac_viewer_session_send_key(FcMacViewerSession *sess,
+                                        const MdKeyEvent *ev);
+MdStatus fc_mac_viewer_session_send_clipboard(FcMacViewerSession *sess,
+                                              const char *utf8,
+                                              size_t len);
+MdStatus fc_mac_viewer_session_set_stream_config(FcMacViewerSession *sess,
+                                                 const MdStreamConfig *cfg);
+MdStatus fc_mac_viewer_session_request_idr(FcMacViewerSession *sess);
+void fc_mac_viewer_session_get_telemetry(const FcMacViewerSession *sess,
+                                         MdTelemetrySnapshot *out_snap);
+void fc_mac_viewer_session_get_host_info(const FcMacViewerSession *sess,
+                                         char *out_platform,
+                                         size_t platform_cap,
+                                         char *out_host_name,
+                                         size_t host_cap,
+                                         uint16_t *out_max_fps);
+void fc_mac_viewer_session_disconnect(FcMacViewerSession *sess);
+void fc_mac_viewer_session_destroy(FcMacViewerSession *sess);
+
+/* Native AppKit full-screen remote desktop window controller (singleton active viewer). */
+typedef void (*FcViewerUiEventFn)(void *ctx,
+                                  bool covered,
+                                  const char *phase,
+                                  const char *error_msg);
+bool fc_mac_viewer_open_window(const FcMacViewerConfig *cfg,
+                               FcViewerUiEventFn on_ui_event,
+                               void *ui_ctx);
+void fc_mac_viewer_close_window(void);
+bool fc_mac_viewer_is_window_open(void);
+void fc_mac_viewer_set_cursor_highlight(bool enabled);
+void fc_mac_viewer_set_sync_clipboard(bool enabled);
+
 #ifdef __cplusplus
 }
 #endif
