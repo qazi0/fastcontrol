@@ -1,15 +1,27 @@
 param(
     [string]$DepsDir = "C:\fc-deps",
     [string]$WorkDir = "C:\fc-work",
-    [string]$VsVarsBat = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
-    [string]$ClangClDir = "C:\mingw64\bin",
-    [string]$CMakeBinDir = "C:\Program Files\CMake\bin",
+    [ValidateSet('arm64','amd64')][string]$Architecture,
+    [string]$VsVarsBat = "",
+    [string]$ClangClDir = "",
+    [string]$CMakeBinDir = "",
     [int]$Jobs = [Environment]::ProcessorCount,
     [switch]$Force
 )
 
 $ProgressPreference = "SilentlyContinue"
 $ErrorActionPreference = "Stop"
+
+$NativeArch = switch ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+    "Arm64" { "arm64" }
+    "X64"   { "amd64" }
+    default { throw "Unsupported Windows architecture" }
+}
+if (-not $Architecture) { $Architecture = $NativeArch }
+$VsArchArg = if ($Architecture -eq "arm64") { "arm64" } else { "x64" }
+$OpenSslTarget = if ($Architecture -eq "arm64") { "VC-WIN64-ARM" } else { "VC-WIN64A" }
+$ExpectedPeMachine = if ($Architecture -eq "arm64") { 0xaa64 } else { 0x8664 }
+$CMakeArchName = if ($Architecture -eq "arm64") { "ARM64" } else { "x64" }
 
 # Pinned upstream sources and verified SHA-256 digests
 $OpenSslVer    = "3.5.10"
@@ -32,15 +44,82 @@ $JomSha256     = "d533c1ef49214229681e90196ed2094691e8c4a0a0bef0b2c901debcb56268
 
 if ($Jobs -lt 1) { $Jobs = 4 }
 
-if (-not (Test-Path $VsVarsBat)) {
-    throw "vcvars64.bat not found at $VsVarsBat"
+# Auto-discover Visual Studio vcvarsall.bat via vswhere
+$VsInstallPath = ""
+$VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (Test-Path $VsWhere) {
+    $VsInstallPath = (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+    if (-not $VsInstallPath) {
+        $VsInstallPath = (& $VsWhere -latest -products * -property installationPath | Select-Object -First 1)
+    }
 }
-if (-not (Test-Path (Join-Path $ClangClDir "clang-cl.exe"))) {
-    throw "clang-cl.exe not found in $ClangClDir"
+if (-not $VsVarsBat) {
+    $Candidates = @()
+    if ($VsInstallPath) {
+        $Candidates += (Join-Path $VsInstallPath "VC\Auxiliary\Build\vcvarsall.bat")
+        $Candidates += (Join-Path $VsInstallPath "VC\Auxiliary\Build\vcvars64.bat")
+    }
+    $Candidates += "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat"
+    $Candidates += "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat"
+    $Candidates += "C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat"
+    foreach ($c in $Candidates) {
+        if ($c -and (Test-Path $c)) { $VsVarsBat = $c; break }
+    }
 }
-if (-not (Test-Path (Join-Path $CMakeBinDir "cmake.exe"))) {
-    throw "cmake.exe not found in $CMakeBinDir"
+if (-not $VsVarsBat -or -not (Test-Path $VsVarsBat)) {
+    throw "vcvarsall.bat / vcvars64.bat not found"
 }
+$VsVarsCall = if ($VsVarsBat -like "*vcvarsall.bat") { "`"$VsVarsBat`" $VsArchArg" } else { "`"$VsVarsBat`"" }
+
+# Auto-discover clang-cl.exe
+if (-not $ClangClDir) {
+    $cmd = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $ClangClDir = Split-Path $cmd.Source -Parent
+    } else {
+        $LlvmCandidates = @()
+        if ($VsInstallPath) {
+            if ($Architecture -eq "arm64") { $LlvmCandidates += (Join-Path $VsInstallPath "VC\Tools\Llvm\ARM64\bin") }
+            $LlvmCandidates += (Join-Path $VsInstallPath "VC\Tools\Llvm\x64\bin")
+            $LlvmCandidates += (Join-Path $VsInstallPath "VC\Tools\Llvm\bin")
+        }
+        $LlvmCandidates += "C:\Program Files\LLVM\bin"
+        $LlvmCandidates += "C:\mingw64\bin"
+        foreach ($d in $LlvmCandidates) {
+            if ($d -and (Test-Path (Join-Path $d "clang-cl.exe"))) { $ClangClDir = $d; break }
+        }
+    }
+}
+if (-not $ClangClDir -or -not (Test-Path (Join-Path $ClangClDir "clang-cl.exe"))) {
+    throw "clang-cl.exe not found; install LLVM or Visual Studio ClangCL component"
+}
+
+# Auto-discover cmake.exe
+if (-not $CMakeBinDir) {
+    $cmd = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $CMakeBinDir = Split-Path $cmd.Source -Parent
+    } elseif (Test-Path "C:\Program Files\CMake\bin\cmake.exe") {
+        $CMakeBinDir = "C:\Program Files\CMake\bin"
+    } elseif ($VsInstallPath -and (Test-Path (Join-Path $VsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"))) {
+        $CMakeBinDir = Join-Path $VsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
+    }
+}
+if (-not $CMakeBinDir -or -not (Test-Path (Join-Path $CMakeBinDir "cmake.exe"))) {
+    throw "cmake.exe not found"
+}
+
+$NinjaDir = ""
+$ninjaCmd = Get-Command ninja.exe -ErrorAction SilentlyContinue
+if ($ninjaCmd) {
+    $NinjaDir = Split-Path $ninjaCmd.Source -Parent
+} elseif ($VsInstallPath -and (Test-Path (Join-Path $VsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"))) {
+    $NinjaDir = Join-Path $VsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
+}
+$ExtraPath = @($ClangClDir, $CMakeBinDir, $NinjaDir) | Where-Object { $_ } | Select-Object -Unique
+$ExtraPathStr = $ExtraPath -join ";"
+$HasNinja = [bool]$NinjaDir
+Write-Host "Using arch=$Architecture vcvars=$VsVarsBat clang-cl=$ClangClDir cmake=$CMakeBinDir ninja=$HasNinja"
 
 $DlDir    = Join-Path $WorkDir "dl"
 $ToolsDir = Join-Path $WorkDir "tools"
@@ -100,8 +179,8 @@ function Get-PEImportDlls {
     $Bytes = [IO.File]::ReadAllBytes($ExePath)
     $PE = [BitConverter]::ToInt32($Bytes, 60)
     $Machine = [BitConverter]::ToUInt16($Bytes, $PE + 4)
-    if ($Machine -ne 0x8664) {
-        throw "Expected x64 PE image (0x8664), got 0x$($Machine.ToString('x4'))"
+    if ($Machine -ne $ExpectedPeMachine) {
+        throw "Expected $Architecture PE image (0x$($ExpectedPeMachine.ToString('x4'))), got 0x$($Machine.ToString('x4'))"
     }
     $Count = [BitConverter]::ToUInt16($Bytes, $PE + 6)
     $OptionalSize = [BitConverter]::ToUInt16($Bytes, $PE + 20)
@@ -152,14 +231,19 @@ if ($Force -or -not (Test-Path (Join-Path $ZlibPrefix "lib\zlibstatic.lib"))) {
 
     $ZlibSrc = Join-Path $ZlibWork "zlib-$ZlibVer"
     $ZlibBld = Join-Path $ZlibWork "build"
+    $ZlibGen = if ($HasNinja) {
+        "-G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl"
+    } else {
+        "-A $CMakeArchName -T ClangCL"
+    }
     $ZlibBat = Join-Path $ZlibWork "build.bat"
     @"
 @echo off
-call "$VsVarsBat" >nul
-set "PATH=$ClangClDir;$CMakeBinDir;%PATH%"
-cmake -S "$ZlibSrc" -B "$ZlibBld" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DZLIB_BUILD_EXAMPLES=OFF
+call $VsVarsCall >nul
+set "PATH=$ExtraPathStr;%PATH%"
+cmake -S "$ZlibSrc" -B "$ZlibBld" $ZlibGen -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DZLIB_BUILD_EXAMPLES=OFF
 if errorlevel 1 exit /b 1
-cmake --build "$ZlibBld" --target zlibstatic -j $Jobs
+cmake --build "$ZlibBld" --config Release --target zlibstatic -j $Jobs
 "@ | Set-Content -Path $ZlibBat -Encoding ascii
 
     Invoke-BatchScript -BatPath $ZlibBat -LogPath (Join-Path $ZlibWork "build.log") -StepName "zlib build"
@@ -168,7 +252,9 @@ cmake --build "$ZlibBld" --target zlibstatic -j $Jobs
     New-Item -ItemType Directory -Force -Path (Join-Path $ZlibPrefix "include"), (Join-Path $ZlibPrefix "lib") | Out-Null
     Copy-Item (Join-Path $ZlibSrc "zlib.h") (Join-Path $ZlibPrefix "include\zlib.h") -Force
     Copy-Item (Join-Path $ZlibBld "zconf.h") (Join-Path $ZlibPrefix "include\zconf.h") -Force
-    Copy-Item (Join-Path $ZlibBld "zlibstatic.lib") (Join-Path $ZlibPrefix "lib\zlibstatic.lib") -Force
+    $ZlibLib = Join-Path $ZlibBld "zlibstatic.lib"
+    if (-not (Test-Path $ZlibLib)) { $ZlibLib = Join-Path $ZlibBld "Release\zlibstatic.lib" }
+    Copy-Item $ZlibLib (Join-Path $ZlibPrefix "lib\zlibstatic.lib") -Force
 }
 Write-Host "zlib ready: $(Join-Path $ZlibPrefix 'lib\zlibstatic.lib')"
 
@@ -194,8 +280,8 @@ if ($Force -or -not (Test-Path (Join-Path $SqlitePrefix "lib\sqlite3.lib")) -or 
     $SqliteBat = Join-Path $SqliteWork "build.bat"
     @"
 @echo off
-call "$VsVarsBat" >nul
-set "PATH=$ClangClDir;%PATH%"
+call $VsVarsCall >nul
+set "PATH=$ExtraPathStr;%PATH%"
 clang-cl /nologo /c /MT /O2 /DNDEBUG /DSQLITE_THREADSAFE=1 /DSQLITE_ENABLE_FTS5 /w "$SqlitePrefix\sqlite3.c" /Fo:"$SqliteWork\sqlite3.obj"
 if errorlevel 1 exit /b 1
 lib /nologo /OUT:"$SqlitePrefix\lib\sqlite3.lib" "$SqliteWork\sqlite3.obj"
@@ -241,11 +327,11 @@ if ($Force -or -not (Test-Path (Join-Path $OpenSslPrefix "lib\libssl.lib")) -or 
     $OpenSslBat = Join-Path $OpenSslWork "build.bat"
     @"
 @echo off
-call "$VsVarsBat" >nul
-set "PATH=$JomDir;$PerlDir\perl\bin;$ClangClDir;%PATH%"
+call $VsVarsCall >nul
+set "PATH=$JomDir;$PerlDir\perl\bin;$ExtraPathStr;%PATH%"
 set "CL=/FS"
 cd /d "$OpenSslSrc"
-perl Configure VC-WIN64A no-shared no-tests no-docs no-apps no-legacy no-makedepend --prefix=$OpenSslPrefixFwd --openssldir=$OpenSslPrefixFwd/ssl
+perl Configure $OpenSslTarget no-shared no-tests no-docs no-apps no-legacy no-makedepend --prefix=$OpenSslPrefixFwd --openssldir=$OpenSslPrefixFwd/ssl
 if errorlevel 1 exit /b 1
 jom -j $Jobs build_libs
 if errorlevel 1 exit /b 1
@@ -317,8 +403,8 @@ $VerifyExe = Join-Path $VerifyDir "verify.exe"
 $VerifyBat = Join-Path $VerifyDir "build.bat"
 @"
 @echo off
-call "$VsVarsBat" >nul
-set "PATH=$ClangClDir;%PATH%"
+call $VsVarsCall >nul
+set "PATH=$ExtraPathStr;%PATH%"
 clang-cl /nologo /std:c17 /MT /O2 /W4 /WX /I"$OpenSslPrefix\include" /I"$ZlibPrefix\include" /I"$SqlitePrefix\include" "$VerifyDir\verify.c" /Fe:"$VerifyExe" /link "$OpenSslPrefix\lib\libssl.lib" "$OpenSslPrefix\lib\libcrypto.lib" "$ZlibPrefix\lib\zlibstatic.lib" "$SqlitePrefix\lib\sqlite3.lib" ws2_32.lib crypt32.lib advapi32.lib user32.lib gdi32.lib bcrypt.lib d3d11.lib dxgi.lib
 "@ | Set-Content -Path $VerifyBat -Encoding ascii
 

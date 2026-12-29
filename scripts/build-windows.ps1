@@ -47,9 +47,21 @@ Set-Location $Root
 if (-not $LegacyGo -and -not $env:VSCMD_VER) {
     $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
     $VsPath = if (Test-Path $VsWhere) { (& $VsWhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1) } else { '' }
-    $VcVars = if ($VsPath) { Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat' } else { '' }
-    if ($VcVars -and (Test-Path $VcVars)) {
-        $EnvLines = cmd.exe /c "`"$VcVars`" >nul && set"
+    if (-not $VsPath -and (Test-Path $VsWhere)) {
+        $VsPath = (& $VsWhere -latest -products * -property installationPath | Select-Object -First 1)
+    }
+    $VcVarsAll = if ($VsPath) { Join-Path $VsPath 'VC\Auxiliary\Build\vcvarsall.bat' } else { '' }
+    $VcVars64 = if ($VsPath) { Join-Path $VsPath 'VC\Auxiliary\Build\vcvars64.bat' } else { '' }
+    $VcArch = if ($Architecture -eq 'arm64') { 'arm64' } else { 'x64' }
+    if ($VcVarsAll -and (Test-Path $VcVarsAll)) {
+        $EnvLines = cmd.exe /c "`"$VcVarsAll`" $VcArch >nul && set"
+        foreach ($Line in $EnvLines) {
+            if ($Line -match '^([^=]+)=(.*)$') {
+                [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            }
+        }
+    } elseif ($VcVars64 -and (Test-Path $VcVars64)) {
+        $EnvLines = cmd.exe /c "`"$VcVars64`" >nul && set"
         foreach ($Line in $EnvLines) {
             if ($Line -match '^([^=]+)=(.*)$') {
                 [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
@@ -116,13 +128,13 @@ try {
         }
     } else {
         if (-not (Test-Path (Join-Path $DepsDir 'openssl/lib/libssl.lib'))) {
-            & (Join-Path $Root 'scripts/setup-win-deps.ps1') -DepsDir $DepsDir
+            & (Join-Path $Root 'scripts/setup-win-deps.ps1') -DepsDir $DepsDir -Architecture $Architecture
             if ($LASTEXITCODE -ne 0) { throw 'Windows Dependency Setup Failed' }
         }
         $RelayBuild = Join-Path $Work 'build-c17'
         $DepsCMake = $DepsDir -replace '\\', '/'
         $GeneratorArgs = @()
-        if (Get-Command ninja -ErrorAction SilentlyContinue) {
+        if ((Get-Command ninja -ErrorAction SilentlyContinue) -and (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
             $GeneratorArgs = @('-G', 'Ninja', '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl')
         } else {
             $GeneratorArgs = @('-A', $CMakeArchitecture, '-T', 'ClangCL')

@@ -2136,7 +2136,7 @@ function turnHTML(t, animate = false) {
   });
   flush();
   const foot = [];
-  if (!running && t.durationMs) foot.push(`<span>Worked For ${dur(t.durationMs)}</span>`);
+  if (!running && t.durationMs >= 500) foot.push(`<span>Worked For ${dur(t.durationMs)}</span>`);
   if (t.status === "interrupted") foot.push('<span class="err">Stopped</span>');
   if (t.status === "failed" || t.error) foot.push(`<span class="err">${esc(t.error || "Failed")}</span>`);
   if (t.hasDiff) foot.push(diffPillHTML(t.originalKey || t.key, turnDiffStats(t)));
@@ -3321,7 +3321,7 @@ async function sendText(text, options = {}) {
     });
     return;
   }
-  const takeover = external || !!options.takeoverConfirmed;
+  const takeover = S.provider === "claude" ? !!options.takeoverConfirmed : (external || !!options.takeoverConfirmed);
   const sent={sid:S.sid,id:S.id,provider:S.provider,list:attachments,voiceKey:voiceDraftKey()};
   const sameChat=()=>S.sid===sent.sid&&S.id===sent.id&&S.provider===sent.provider;
   const steering = S.meta && S.meta.running;
@@ -3364,6 +3364,7 @@ async function sendText(text, options = {}) {
       renderActivity();
       openSheet("takeover", {
         computer: serverName(S.sid),
+        reason: a.msg || "",
         onConfirm: () => sendText(text, { ...options, takeoverConfirmed: true }),
       });
       return;
@@ -4135,19 +4136,24 @@ const SHEETS = {
       if (act === "wake") { toast(S.provider === "antigravity" ? "Reconnecting" : S.provider === "grok" ? (m.mode === "external" ? "Taking Over Chat" : "Reconnecting") : S.provider === "claude" ? "Resuming Chat" : "Opening On Computer"); const a = await c.call({ op: "wake", id: S.id }, 20000); if (!a.ok) toast(nice(a.msg)); }
       if (act === "compact") {
         const external = m.mode === "external";
-        const runCompact = async () => {
-          let a = await c.call({ op: "compact", id: S.id, ...(external ? { takeover: true } : {}) }, 60000);
-          if (!a.ok && external && /take over/i.test(a.msg || "")) {
+        const runCompact = async (confirmed = false) => {
+          const takeover = S.provider === "claude" ? confirmed : (external || confirmed);
+          let a = await c.call({ op: "compact", id: S.id, ...(takeover ? { takeover: true } : {}) }, 60000);
+          if (!a.ok && takeover && /take over/i.test(a.msg || "")) {
             const woke = await c.call({ op: "wake", id: S.id }, 20000);
             if (woke.ok) a = await c.call({ op: "compact", id: S.id }, 60000);
             else a = woke;
           }
+          if (!a.ok && a.needsTakeover && !confirmed) {
+            openSheet("takeover", { computer: serverName(S.sid), reason: a.msg || "", onConfirm: () => runCompact(true) });
+            return;
+          }
           toast(a.ok ? "Compacting" : nice(a.msg));
         };
         if (external && m.running) {
-          openSheet("takeover", { computer: serverName(S.sid), onConfirm: runCompact });
+          openSheet("takeover", { computer: serverName(S.sid), onConfirm: () => runCompact(true) });
         } else {
-          await runCompact();
+          await runCompact(false);
         }
       }
       if (act === "archive") {
@@ -4162,9 +4168,12 @@ const SHEETS = {
 
   takeover(sh, opts = {}) {
     const computer = opts.computer || "Your Computer";
+    const lead = opts.reason
+      ? `<p>${esc(opts.reason)}</p>`
+      : `<p>This chat is open in another session on ${esc(computer)}.</p>`;
     sh.innerHTML = `<div class="grip"></div><h2>Continue Here?</h2>` +
-      `<div class="app-update-body"><p>This chat is open in another session on ${esc(computer)}.</p>` +
-      `<p class="hint">Taking over closes that session and resumes the same chat in fastcontrol so only one copy edits your files. Any turn still running there stops.</p></div>` +
+      `<div class="app-update-body">${lead}` +
+      `<p class="hint">Taking over closes that session and resumes the same chat in fastcontrol so only one copy edits your files. Any turn or background helper running there stops.</p></div>` +
       `<div class="sheet-actions"><button type="button" class="btn" data-takeover-cancel>Cancel</button><span class="grow"></span><button type="button" class="btn primary" data-takeover-confirm style="white-space:nowrap">Take Over</button></div>`;
     sh.onclick = (e) => {
       if (e.target.closest("[data-takeover-cancel]")) { closeSheet(); return; }

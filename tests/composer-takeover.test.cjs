@@ -194,7 +194,8 @@ test("Claude external mode hides Managed On Computer banner and handles idle vs 
   assert.equal(calls[0].takeover, true);
   assert.equal(calls[0].text, "continue from phone");
 
-  // 3. Idle external Claude session sends with takeover: true directly without opening a confirmation sheet.
+  // 3. Idle external Claude session sends without takeover: true first so the relay can
+  // auto-handoff when no background helpers are running or return needsTakeover when helpers are active.
   calls.length = 0;
   openedSheet = null;
   ctx.S.meta = { ...ctx.S.meta, mode: "external", running: false };
@@ -204,6 +205,37 @@ test("Claude external mode hides Managed On Computer banner and handles idle vs 
   assert.equal(openedSheet, null);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].op, "send");
-  assert.equal(calls[0].takeover, true);
+  assert.equal(calls[0].takeover, undefined);
   assert.equal(calls[0].text, "idle followup");
+
+  // 4. When the relay reports needsTakeover (e.g., active Claude background helpers),
+  // FastControl opens the takeover confirmation sheet with that reason and only sends
+  // takeover: true after explicit confirmation.
+  calls.length = 0;
+  openedSheet = null;
+  const origCall = connection.call;
+  connection.call = async (msg) => {
+    calls.push(msg);
+    if (!msg.takeover) {
+      return {
+        ok: false,
+        needsTakeover: true,
+        msg: "This Claude Session Has Active Background Helpers On This Computer. Taking Over Will Restart It And Stop Those Helpers",
+      };
+    }
+    return { ok: true, queued: false };
+  };
+  await ctx.sendText("followup while helpers run");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].takeover, undefined);
+  assert.equal(openedSheet?.name, "takeover");
+  assert.match(openedSheet?.opts?.reason || "", /Active Background Helpers/);
+  const sh2 = makeElement("div", "sheet");
+  ctx.TAKEOVER_SHEET.takeover(sh2, openedSheet.opts);
+  assert.match(sh2.innerHTML, /Active Background Helpers/);
+  await openedSheet.opts.onConfirm();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].takeover, true);
+  assert.equal(calls[1].text, "followup while helpers run");
+  connection.call = origCall;
 });

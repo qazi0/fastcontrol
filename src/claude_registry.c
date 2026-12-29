@@ -10,6 +10,7 @@
 #include <dirent.h>
 #endif
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -481,11 +482,127 @@ const ClaudeOwner *claude_registry_find(const ClaudeRegistry *reg, const char *s
     return NULL;
 }
 
+static bool reg_subagent_tail_finished(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return true;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return true;
+    }
+    int64_t start = (int64_t)st.st_size - 16384;
+    if (start < 0) start = 0;
+    size_t want = (size_t)((int64_t)st.st_size - start);
+    char *buf = (char *)malloc(want + 1u);
+    if (!buf) {
+        close(fd);
+        return false;
+    }
+    ssize_t n = pread(fd, buf, want, (off_t)start);
+    close(fd);
+    if (n <= 0) {
+        free(buf);
+        return true;
+    }
+    buf[n] = '\0';
+
+    bool finished = false;
+    size_t pos = 0;
+    size_t total = (size_t)n;
+    while (pos < total) {
+        const char *nl = (const char *)memchr(buf + pos, '\n', total - pos);
+        size_t len = nl ? (size_t)(nl - (buf + pos)) : (total - pos);
+        if (len > 2u) {
+            yyjson_doc *doc = yyjson_read(buf + pos, len, 0);
+            if (doc) {
+                yyjson_val *r = yyjson_doc_get_root(doc);
+                const char *rt = reg_jstr(r, "type");
+                if (strcmp(rt, "user") == 0) {
+                    finished = false;
+                } else if (strcmp(rt, "assistant") == 0) {
+                    yyjson_val *msg = yyjson_obj_get(r, "message");
+                    const char *sr = reg_jstr(msg, "stop_reason");
+                    finished = (strcmp(sr, "end_turn") == 0 || strcmp(sr, "stop_sequence") == 0);
+                } else if (strcmp(rt, "system") == 0) {
+                    const char *sub = reg_jstr(r, "subtype");
+                    if (strcmp(sub, "turn_duration") == 0 || strcmp(sub, "stop_hook_summary") == 0) {
+                        finished = true;
+                    }
+                } else if (strcmp(rt, "result") == 0) {
+                    finished = true;
+                }
+                yyjson_doc_free(doc);
+            }
+        }
+        if (!nl) break;
+        pos = (size_t)(nl - buf) + 1u;
+    }
+    free(buf);
+    return finished;
+}
+
+static bool reg_scan_subagents_active(const char *dir, int64_t owner_started_sec,
+                                      int64_t now_sec, int depth) {
+    if (depth > 8) return false;
+    DIR *d = opendir(dir);
+    if (!d) return false;
+    bool active = false;
+    struct dirent *ent;
+    while (!active && (ent = readdir(d)) != NULL) {
+        const char *name = ent->d_name;
+        if (name[0] == '.') continue;
+        char full[PATH_MAX];
+        int nw = snprintf(full, sizeof(full), "%s/%s", dir, name);
+        if (nw <= 0 || (size_t)nw >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (reg_scan_subagents_active(full, owner_started_sec, now_sec, depth + 1)) {
+                active = true;
+            }
+            continue;
+        }
+        size_t nlen = strlen(name);
+        if (!S_ISREG(st.st_mode) || st.st_size <= 0 || nlen <= 12u ||
+            strncmp(name, "agent-", 6) != 0 || strcmp(name + nlen - 6, ".jsonl") != 0) {
+            continue;
+        }
+        int64_t mtime_sec = STAT_MTIME_SEC(st);
+        if (owner_started_sec > 0 && mtime_sec + 5 < owner_started_sec) continue;
+        if (mtime_sec > now_sec + 60) continue;
+        int64_t age = now_sec - mtime_sec;
+        if (age > 300) continue;
+        if (age <= 15) {
+            if (!reg_subagent_tail_finished(full)) {
+                active = true;
+            }
+        } else if (!reg_subagent_tail_finished(full)) {
+            active = true;
+        }
+    }
+    closedir(d);
+    return active;
+}
+
+bool claude_session_has_active_helpers(const char *session_jsonl_path,
+                                       int64_t owner_started_sec,
+                                       int64_t now_sec) {
+    if (!session_jsonl_path || !session_jsonl_path[0]) return false;
+    size_t plen = strlen(session_jsonl_path);
+    if (plen <= 6u || strcmp(session_jsonl_path + plen - 6, ".jsonl") != 0) return false;
+    char sub_dir[PATH_MAX];
+    int nw = snprintf(sub_dir, sizeof(sub_dir), "%.*s/subagents",
+                      (int)(plen - 6u), session_jsonl_path);
+    if (nw <= 0 || (size_t)nw >= sizeof(sub_dir)) return false;
+    if (now_sec <= 0) now_sec = (int64_t)time(NULL);
+    return reg_scan_subagents_active(sub_dir, owner_started_sec, now_sec, 0);
+}
+
 ClaudeHandoffAction claude_decide_handoff(const ClaudeOwner *owner, bool takeover) {
     if (!owner || owner->kind == CLAUDE_OWNER_NONE || owner->kind == CLAUDE_OWNER_SELF) {
         return CLAUDE_HANDOFF_PROCEED;
     }
-    bool is_idle = (strcmp(owner->status, "idle") == 0);
+    bool is_idle = (strcmp(owner->status, "idle") == 0) && !owner->has_active_helpers;
     if (owner->kind == CLAUDE_OWNER_BG) {
         if (is_idle || takeover) return CLAUDE_HANDOFF_STOP_BG;
         return CLAUDE_HANDOFF_OWNER_BUSY;

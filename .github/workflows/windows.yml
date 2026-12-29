@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['legacy-go/**', 'web/**', 'licenses/**', 'contrib/run-windows.ps1', 'install.ps1', 'scripts/build-windows.ps1', '.github/workflows/windows.yml']
+    paths: ['CMakeLists.txt', 'include/**', 'src/**', 'third_party/**', 'tests/**', 'web/**', 'licenses/**', 'contrib/**', 'install.ps1', 'scripts/embed_web.py', 'scripts/setup-win-deps.ps1', 'scripts/build-windows.ps1', 'scripts/sign-windows.ps1', '.github/workflows/windows.yml']
   pull_request:
-    paths: ['legacy-go/**', 'web/**', 'licenses/**', 'contrib/run-windows.ps1', 'install.ps1', 'scripts/build-windows.ps1', '.github/workflows/windows.yml']
+    paths: ['CMakeLists.txt', 'include/**', 'src/**', 'third_party/**', 'tests/**', 'web/**', 'licenses/**', 'contrib/**', 'install.ps1', 'scripts/embed_web.py', 'scripts/setup-win-deps.ps1', 'scripts/build-windows.ps1', 'scripts/sign-windows.ps1', '.github/workflows/windows.yml']
 permissions:
   contents: read
 concurrency:
@@ -22,28 +22,56 @@ jobs:
           - runner: windows-2022
             arch: amd64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Cache Static Windows C17 Dependencies
+        uses: actions/cache@v4
         with:
-          go-version: '1.23.x'
-      - name: Test Native Windows Contracts
+          path: C:\fc-deps
+          key: fc-win-deps-v1-${{ matrix.arch }}-${{ hashFiles('scripts/setup-win-deps.ps1') }}
+      - name: Provision Static Windows Dependencies (OpenSSL, zlib, SQLite3)
         run: |
-          if (Test-Path legacy-go/web) { Remove-Item legacy-go/web -Recurse -Force }
-          Copy-Item web legacy-go/web -Recurse
-          Push-Location legacy-go
-          try {
-            go vet ./...
+          if (-not (Test-Path 'C:\fc-deps\openssl\lib\libssl.lib')) {
+            ./scripts/setup-win-deps.ps1 -DepsDir 'C:\fc-deps' -Architecture ${{ matrix.arch }}
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            go test ./...
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
-            if (Test-Path legacy-go/web) { Remove-Item legacy-go/web -Recurse -Force }
           }
+      - name: Build And Run Native C17 Windows Tests
+        run: |
+          $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $VsPath = if (Test-Path $VsWhere) { (& $VsWhere -latest -products * -property installationPath | Select-Object -First 1) } else { '' }
+          $VcVarsAll = if ($VsPath) { Join-Path $VsPath 'VC\Auxiliary\Build\vcvarsall.bat' } else { '' }
+          $VcArch = if ('${{ matrix.arch }}' -eq 'arm64') { 'arm64' } else { 'x64' }
+          if ($VcVarsAll -and (Test-Path $VcVarsAll)) {
+            $EnvLines = cmd.exe /c "`"$VcVarsAll`" $VcArch >nul && set"
+            foreach ($Line in $EnvLines) {
+              if ($Line -match '^([^=]+)=(.*)$') {
+                [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+              }
+            }
+          }
+          $CMakeArch = if ('${{ matrix.arch }}' -eq 'arm64') { 'ARM64' } else { 'x64' }
+          $GenArgs = if ((Get-Command ninja -ErrorAction SilentlyContinue) -and (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
+            @('-G', 'Ninja', '-DCMAKE_C_COMPILER=clang-cl', '-DCMAKE_CXX_COMPILER=clang-cl')
+          } else {
+            @('-A', $CMakeArch, '-T', 'ClangCL')
+          }
+          cmake -S . -B build-win-ci @GenArgs `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DFC_WIN_DEPS_DIR=C:/fc-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-win-ci --config Release --target test_core test_session_sync --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $TestCore = if (Test-Path 'build-win-ci/test_core.exe') { 'build-win-ci/test_core.exe' } else { 'build-win-ci/Release/test_core.exe' }
+          $TestSync = if (Test-Path 'build-win-ci/test_session_sync.exe') { 'build-win-ci/test_session_sync.exe' } else { 'build-win-ci/Release/test_session_sync.exe' }
+          & $TestCore
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $TestSync
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item build-win-ci -Recurse -Force -ErrorAction SilentlyContinue
       - name: Build and Inspect Release Artifacts
-        run: ./scripts/build-windows.ps1 -Architecture ${{ matrix.arch }}
+        run: ./scripts/build-windows.ps1 -Architecture ${{ matrix.arch }} -DepsDir 'C:\fc-deps'
       - name: Verify Installer on Windows PowerShell 5.1 (iex)
         shell: powershell
         run: |

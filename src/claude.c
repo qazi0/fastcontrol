@@ -383,8 +383,10 @@ typedef struct ClaudeQueuedMsg {
 typedef struct ClaudeStreamBlock {
     int block_idx;
     char *item_id;
+    char *item_kind;
     StrBuf arg_buf;
     char *def_json;
+    bool finalized;
 } ClaudeStreamBlock;
 
 typedef struct ClaudePublishedTurn {
@@ -1821,6 +1823,7 @@ static void cl_run_free(ClaudeRun *r) {
     free(r->reply_id);
     for (size_t i = 0; i < r->block_count; i++) {
         free(r->blocks[i].item_id);
+        free(r->blocks[i].item_kind);
         strbuf_free(&r->blocks[i].arg_buf);
         free(r->blocks[i].def_json);
     }
@@ -2615,6 +2618,7 @@ static void cl_run_consume_line(ClaudeRun *r, const char *line, size_t len) {
             if (mod[0]) cl_set_str(&r->view->meta.model, mod);
             for (size_t i = 0; i < r->block_count; i++) {
                 free(r->blocks[i].item_id);
+                free(r->blocks[i].item_kind);
                 strbuf_free(&r->blocks[i].arg_buf);
                 free(r->blocks[i].def_json);
             }
@@ -2644,8 +2648,10 @@ static void cl_run_consume_line(ClaudeRun *r, const char *line, size_t len) {
                     ClaudeStreamBlock *sb = &r->blocks[r->block_count++];
                     sb->block_idx = bidx;
                     sb->item_id = cl_strdup(it.id);
+                    sb->item_kind = cl_strdup(it.k);
                     strbuf_init(&sb->arg_buf);
                     sb->def_json = blk ? yyjson_val_write(blk, 0, NULL) : NULL;
+                    sb->finalized = false;
                 }
             }
             ct_item_free(&it);
@@ -2725,7 +2731,79 @@ static void cl_run_consume_line(ClaudeRun *r, const char *line, size_t len) {
             }
         }
     } else if (strcmp(rtype, "assistant") == 0) {
-        ct_apply_record(r->view, m, r->cm->home_dir);
+        /*
+         * Claude CLI stream-json emits one "assistant" record per content block
+         * without apiBlockIndex. Match single-block records against the active
+         * streamed blocks for r->reply_id so block 1 (text) updates msg:1 in place
+         * instead of overwriting msg:0 (thinking) and duplicating the text.
+         */
+        bool handled_streamed = false;
+        yyjson_val *amsg = yyjson_obj_get(m, "message");
+        const char *amid = cl_jstr(amsg, "id");
+        int64_t a_api_idx = 0;
+        bool a_has_api_idx = cl_jnum(m, "apiBlockIndex", &a_api_idx);
+        yyjson_val *acontent = (amsg && yyjson_is_obj(amsg)) ? yyjson_obj_get(amsg, "content") : NULL;
+        if (!a_has_api_idx && amid[0] && r->reply_id && strcmp(amid, r->reply_id) == 0 &&
+            r->block_count > 0 && acontent && yyjson_is_arr(acontent) && yyjson_arr_size(acontent) == 1) {
+            const char *amod = cl_jstr(amsg, "model");
+            if (amod[0]) cl_set_str(&r->view->meta.model, amod);
+            yyjson_val *ausg = yyjson_obj_get(amsg, "usage");
+            if (ausg && yyjson_is_obj(ausg)) {
+                int64_t inp = 0, rd = 0, cr = 0;
+                (void)cl_jnum(ausg, "input_tokens", &inp);
+                (void)cl_jnum(ausg, "cache_read_input_tokens", &rd);
+                (void)cl_jnum(ausg, "cache_creation_input_tokens", &cr);
+                if (inp + rd + cr > 0) r->view->meta.ctx_used = inp + rd + cr;
+            }
+            yyjson_val *blk = yyjson_arr_get(acontent, 0);
+            CtItem it;
+            ct_block_to_item(blk, "", r->cm->home_dir, &it);
+            if (it.k && it.k[0]) {
+                ClaudeStreamBlock *match = NULL;
+                if (it.id && it.id[0]) {
+                    for (size_t i = 0; i < r->block_count; i++) {
+                        if (r->blocks[i].item_id && strcmp(r->blocks[i].item_id, it.id) == 0) {
+                            match = &r->blocks[i];
+                            break;
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < r->block_count; i++) {
+                        if (!r->blocks[i].finalized && r->blocks[i].item_kind &&
+                            strcmp(r->blocks[i].item_kind, it.k) == 0) {
+                            match = &r->blocks[i];
+                            break;
+                        }
+                    }
+                    if (!match) {
+                        for (size_t i = r->block_count; i > 0; i--) {
+                            if (r->blocks[i - 1].item_kind &&
+                                strcmp(r->blocks[i - 1].item_kind, it.k) == 0) {
+                                match = &r->blocks[i - 1];
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (match && match->item_id && match->item_id[0]) {
+                    cl_set_str(&it.id, match->item_id);
+                    match->finalized = true;
+                    ct_upsert_item(r->view, &it);
+                    if (strcmp(it.k, "file") == 0) {
+                        CtTurn *cur_t = ct_current_turn(r->view);
+                        if (cur_t) {
+                            cur_t->has_diff = true;
+                            ct_diff_append(r->view, cur_t->key, it.body ? it.body : "");
+                        }
+                    }
+                    handled_streamed = true;
+                }
+            }
+            ct_item_free(&it);
+        }
+        if (!handled_streamed) {
+            ct_apply_record(r->view, m, r->cm->home_dir);
+        }
     } else if (strcmp(rtype, "user") == 0) {
         yyjson_val *msg = yyjson_obj_get(m, "message");
         yyjson_val *content = msg ? yyjson_obj_get(msg, "content") : NULL;
@@ -7175,12 +7253,14 @@ static ClaudeRun *cl_get_or_resume_run(ClaudeManager *cm, const char *id, bool t
         return run;
     }
     char cwd[PATH_MAX] = {0};
+    char entry_path[PATH_MAX] = {0};
     char emodel[160] = {0}, eeffort[64] = {0}, eperm[64] = {0};
     bool has_entry = false;
     for (size_t i = 0; i < cm->entry_count; i++) {
         if (strcmp(cm->entries[i].id, id) == 0) {
             has_entry = true;
             snprintf(cwd, sizeof(cwd), "%s", cm->entries[i].info.cwd ? cm->entries[i].info.cwd : "");
+            if (cm->entries[i].path) snprintf(entry_path, sizeof(entry_path), "%s", cm->entries[i].path);
             if (cm->entries[i].meta.model) snprintf(emodel, sizeof(emodel), "%s", cm->entries[i].meta.model);
             if (cm->entries[i].meta.effort) snprintf(eeffort, sizeof(eeffort), "%s", cm->entries[i].meta.effort);
             if (cm->entries[i].meta.permission_mode) snprintf(eperm, sizeof(eperm), "%s", cm->entries[i].meta.permission_mode);
@@ -7200,6 +7280,30 @@ static ClaudeRun *cl_get_or_resume_run(ClaudeManager *cm, const char *id, bool t
     }
 
     if (has_owner) {
+        if (!owner_copy.has_active_helpers && entry_path[0]) {
+            int64_t owner_start_sec = owner_copy.proc_start_sec > 0
+                                          ? owner_copy.proc_start_sec
+                                          : (owner_copy.started_at_ms / 1000LL);
+            int64_t owner_start_ms = owner_copy.started_at_ms > 0
+                                         ? owner_copy.started_at_ms
+                                         : (owner_start_sec * 1000LL);
+            CtWorkRef *refs = NULL;
+            size_t ref_count = 0;
+            cl_snapshot_work_refs(cm, entry_path, &refs, &ref_count);
+            for (size_t ri = 0; ri < ref_count; ri++) {
+                if (refs[ri].state && strcmp(refs[ri].state, "running") == 0 &&
+                    (owner_start_ms <= 0 || refs[ri].at == 0 || refs[ri].at + 5000 >= owner_start_ms)) {
+                    owner_copy.has_active_helpers = true;
+                    break;
+                }
+            }
+            cl_work_refs_free(refs, ref_count);
+            if (!owner_copy.has_active_helpers &&
+                claude_session_has_active_helpers(entry_path, owner_start_sec, 0)) {
+                owner_copy.has_active_helpers = true;
+            }
+        }
+
         ClaudeHandoffAction act = claude_decide_handoff(&owner_copy, takeover);
         if (act == CLAUDE_HANDOFF_OWNER_BUSY) {
             if (out_conflict) {
@@ -7208,10 +7312,18 @@ static ClaudeRun *cl_get_or_resume_run(ClaudeManager *cm, const char *id, bool t
                          owner_copy.kind == CLAUDE_OWNER_BG ? "background" : "interactive");
                 out_conflict->owner_pid = owner_copy.pid;
                 snprintf(out_conflict->status, sizeof(out_conflict->status), "%s",
-                         owner_copy.status[0] ? owner_copy.status : "running");
+                         owner_copy.has_active_helpers
+                             ? "helpers_running"
+                             : (owner_copy.status[0] ? owner_copy.status : "running"));
                 out_conflict->can_take_over = true;
             }
-            snprintf(err_buf, err_cap, "This Session Is Active On The Mac. Stop And Take Over To Continue");
+            if (owner_copy.has_active_helpers) {
+                snprintf(err_buf, err_cap,
+                         "This Claude Session Has Active Background Helpers On This Computer. "
+                         "Taking Over Will Restart It And Stop Those Helpers");
+            } else {
+                snprintf(err_buf, err_cap, "This Session Is Active On The Mac. Stop And Take Over To Continue");
+            }
             return NULL;
         }
         if (act == CLAUDE_HANDOFF_STOP_BG ||

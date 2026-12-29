@@ -1346,10 +1346,76 @@ static void test_claude_native_registry_and_handoff(void) {
     CHECK(claude_decide_handoff(&cli_owner, true) == CLAUDE_HANDOFF_FORCE_TAKEOVER,
           "terminal CLI owner with takeover=true must return FORCE_TAKEOVER");
 
+    /* Active background helpers must block silent auto-handoff even when status == "idle" */
+    ClaudeOwner desktop_helpers = *o_live;
+    desktop_helpers.has_active_helpers = true;
+    CHECK(claude_decide_handoff(&desktop_helpers, false) == CLAUDE_HANDOFF_OWNER_BUSY,
+          "idle claude-desktop with active helpers must require explicit takeover");
+    CHECK(claude_decide_handoff(&desktop_helpers, true) == CLAUDE_HANDOFF_FORCE_TAKEOVER,
+          "idle claude-desktop with active helpers and takeover=true must return FORCE_TAKEOVER");
+
+    ClaudeOwner bg_helpers = *o_bg_idle;
+    bg_helpers.has_active_helpers = true;
+    CHECK(claude_decide_handoff(&bg_helpers, false) == CLAUDE_HANDOFF_OWNER_BUSY,
+          "idle bg agent with active helpers must require explicit takeover");
+    CHECK(claude_decide_handoff(&bg_helpers, true) == CLAUDE_HANDOFF_STOP_BG,
+          "idle bg agent with active helpers and takeover=true must stop bg agent");
+
+    /* Disk subagent helper detection: finished vs in-flight */
+    char sess_jsonl[512], sess_dir[512], sub_dir[512], agent_file[512];
+    snprintf(sess_jsonl, sizeof(sess_jsonl), "%s/sess-helpers.jsonl", dir);
+    snprintf(sess_dir, sizeof(sess_dir), "%s/sess-helpers", dir);
+    snprintf(sub_dir, sizeof(sub_dir), "%s/sess-helpers/subagents", dir);
+    snprintf(agent_file, sizeof(agent_file), "%s/agent-helper01.jsonl", sub_dir);
+    CHECK(write_text_file(sess_jsonl, "{\"type\":\"user\"}\n"), "write sess_jsonl failed");
+    CHECK(!claude_session_has_active_helpers(sess_jsonl, child_start_sec - 5, 0),
+          "session without subagents dir must report no active helpers");
+    CHECK(mkdir(sess_dir, 0700) == 0 && mkdir(sub_dir, 0700) == 0, "mkdir subagents failed");
+    CHECK(write_text_file(
+              agent_file,
+              "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n"),
+          "write finished subagent failed");
+    CHECK(!claude_session_has_active_helpers(sess_jsonl, child_start_sec - 5, 0),
+          "finished subagent with end_turn must not report active helpers");
+    CHECK(write_text_file(
+              agent_file,
+              "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\n"
+              "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"ok\"}]}}\n"),
+          "write active subagent failed");
+    CHECK(claude_session_has_active_helpers(sess_jsonl, child_start_sec - 5, 0),
+          "in-flight subagent without end_turn must report active helpers");
+    unlink(agent_file);
+    rmdir(sub_dir);
+    rmdir(sess_dir);
+    unlink(sess_jsonl);
+
     /* PID safety checks */
     CHECK(!claude_pid_safe_to_signal(0), "PID 0 must never be safe to signal");
     CHECK(!claude_pid_safe_to_signal(1), "PID 1 must never be safe to signal");
     CHECK(!claude_pid_safe_to_signal(-1), "PID -1 must never be safe to signal");
+
+    /* Verify ct_apply_record deduplicates single-block assistant records lacking apiBlockIndex */
+    {
+        char dup_path[512];
+        snprintf(dup_path, sizeof(dup_path), "%s/stream-dedup.jsonl", dir);
+        const char *dup_jsonl =
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-29T12:59:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"apiBlockIndex\":0,\"message\":{\"id\":\"msg_dup_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"checking\"}]}}\n"
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"apiBlockIndex\":1,\"message\":{\"id\":\"msg_dup_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The session restarted and stopped helpers.\"}]}}\n"
+            "{\"type\":\"assistant\",\"uuid\":\"a3\",\"message\":{\"id\":\"msg_dup_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The session restarted and stopped helpers.\"}]}}\n";
+        CHECK(write_text_file(dup_path, dup_jsonl), "write dup_jsonl failed");
+        size_t tr_len = 0;
+        char *tr_json = claude_transcript_parse_file_json(dup_path, 10, &tr_len);
+        CHECK(tr_json != NULL && tr_len > 0, "claude_transcript_parse_file_json failed");
+        const char *first_hit = strstr(tr_json, "The session restarted and stopped helpers.");
+        CHECK(first_hit != NULL, "assistant text missing from transcript");
+        CHECK(strstr(first_hit + 1, "The session restarted and stopped helpers.") == NULL,
+              "single-block assistant without apiBlockIndex must not duplicate streamed text");
+        CHECK(strstr(tr_json, "\"k\":\"reasoning\"") != NULL,
+              "single-block assistant without apiBlockIndex must not clobber thinking block at :0");
+        free(tr_json);
+        unlink(dup_path);
+    }
 
     claude_registry_free(&reg);
 

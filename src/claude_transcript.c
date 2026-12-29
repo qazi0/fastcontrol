@@ -1624,6 +1624,7 @@ void ct_apply_record(CtTranscript *tr, yyjson_val *r, const char *home_dir) {
             bool has_api_idx = ct_jnum(r, "apiBlockIndex", &api_idx);
             yyjson_val *content = yyjson_obj_get(msg, "content");
             if (content && yyjson_is_arr(content)) {
+                size_t arr_n = yyjson_arr_size(content);
                 size_t idx, max_i;
                 yyjson_val *blk;
                 yyjson_arr_foreach(content, idx, max_i, blk) {
@@ -1633,6 +1634,55 @@ void ct_apply_record(CtTranscript *tr, yyjson_val *r, const char *home_dir) {
                     CtItem it;
                     ct_block_to_item(blk, id_buf, home_dir, &it);
                     if (it.k && it.k[0]) {
+                        /*
+                         * When a single-block assistant record lacks apiBlockIndex and
+                         * shares a message id with earlier blocks in the current turn,
+                         * avoid clobbering a different block kind at <base>:0 or
+                         * duplicating an already-streamed <base>:N block of the same kind.
+                         */
+                        if (!has_api_idx && arr_n == 1 && base[0] && it.id && strcmp(it.id, id_buf) == 0) {
+                            CtTurn *cur = ct_current_turn(tr);
+                            if (cur) {
+                                size_t base_len = strlen(base);
+                                const char *reuse_id = NULL;
+                                bool slot0_conflict = false;
+                                int64_t max_slot = -1;
+                                for (size_t ii = 0; ii < cur->item_count; ii++) {
+                                    const CtItem *ex = &cur->items[ii];
+                                    if (!ex->id || strncmp(ex->id, base, base_len) != 0 ||
+                                        ex->id[base_len] != ':') {
+                                        continue;
+                                    }
+                                    char *ep = NULL;
+                                    long long slot = strtoll(ex->id + base_len + 1, &ep, 10);
+                                    if (ep && *ep == '\0' && slot >= 0 && (int64_t)slot > max_slot) {
+                                        max_slot = (int64_t)slot;
+                                    }
+                                    if (strcmp(ex->id, id_buf) == 0 &&
+                                        (!ex->k || strcmp(ex->k, it.k) != 0)) {
+                                        slot0_conflict = true;
+                                    }
+                                    if (ex->k && strcmp(ex->k, it.k) == 0) {
+                                        const char *et = ex->text ? ex->text : "";
+                                        const char *nt = it.text ? it.text : "";
+                                        size_t el = strlen(et);
+                                        size_t nl = strlen(nt);
+                                        if ((el == nl && strcmp(et, nt) == 0) ||
+                                            (el > 0 && nl > el && memcmp(nt, et, el) == 0) ||
+                                            (nl > 0 && el > nl && memcmp(et, nt, nl) == 0)) {
+                                            reuse_id = ex->id;
+                                        }
+                                    }
+                                }
+                                if (reuse_id) {
+                                    ct_set_str(&it.id, reuse_id);
+                                } else if (slot0_conflict) {
+                                    char alt_id[256];
+                                    snprintf(alt_id, sizeof(alt_id), "%s:%" PRId64, base, max_slot + 1);
+                                    ct_set_str(&it.id, alt_id);
+                                }
+                            }
+                        }
                         ct_upsert_item(tr, &it);
                         if (strcmp(it.k, "file") == 0) {
                             CtTurn *cur = ct_current_turn(tr);

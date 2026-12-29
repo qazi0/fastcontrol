@@ -36,6 +36,7 @@ typedef struct ClaudeOwner {
     pid_t pid;
     int64_t started_at_ms;
     int64_t proc_start_sec;
+    bool has_active_helpers;
 } ClaudeOwner;
 
 typedef struct ClaudeRegistry {
@@ -66,6 +67,11 @@ void claude_registry_merge_agents_json(ClaudeRegistry *reg, const char *json, si
 
 /* Lookup owner for a session_id (returns NULL if unowned) */
 const ClaudeOwner *claude_registry_find(const ClaudeRegistry *reg, const char *session_id);
+
+/* Check whether a Claude session has recently active in-flight subagent helpers */
+bool claude_session_has_active_helpers(const char *session_jsonl_path,
+                                       int64_t owner_started_sec,
+                                       int64_t now_sec);
 
 /* Decide single-writer handoff action for op: "send" / "wake" */
 ClaudeHandoffAction claude_decide_handoff(const ClaudeOwner *owner, bool takeover);
