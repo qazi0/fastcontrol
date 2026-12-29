@@ -2223,6 +2223,14 @@ function transcriptClick(e) {
   const t = e.target;
   const retry=t.closest('.image-preview.image-error');
   if(retry) {retry.classList.remove('image-error');retry.querySelector('.image-state')?.remove();const image=retry.querySelector('img');image.hidden=false;retry.disabled=true;loadRelayImage(image);return;}
+  const swarmBtn = t.closest("[data-open-swarm]");
+  if (swarmBtn) {
+    const root = swarmBtn.closest(".agent-feed");
+    const sid = root?.dataset.server || S.sid;
+    const tid = root?.dataset.thread || S.id;
+    window.openSwarm?.(sid, tid, true, S.provider || "antigravity");
+    return;
+  }
   const image = t.closest("[data-image]");
   if (image) { const img = image.querySelector("img"); openSheet("image", { src: image.dataset.image, path: img?.dataset.relayImage, server: img?.dataset.server }); return; }
   if (t.id === "earlier") { t.innerHTML = loadingHTML("Loading Earlier Messages"); t.disabled = true; conn().send({ op: "more", id: S.id }); return; }
@@ -2337,14 +2345,22 @@ function stepHTML(s, t, key, active = false) {
     case "search": icon = I.globe; label = "Searched " + esc(s.title); break;
     case "agent": if (window.agentStepHTML) return window.agentStepHTML(s,t,key); icon = I.agent; label = "Subagent " + esc(s.title); break;
     case "error": return `<div class="step err"><div class="step-h">${I.warn}<span class="lbl">${esc(s.text)}</span></div></div>`;
-    case "info": return (s.text ? `<div class="step info"><div class="step-h"><span class="lbl">${esc(s.text)}</span></div></div>` : "") + imagesHTML(s.images) + audioHTMLs(s.audio);
+    case "info": return (s.text && !hiddenTool(s) ? `<div class="step info"><div class="step-h"><span class="lbl">${esc(s.text)}</span></div></div>` : "") + imagesHTML(s.images) + audioHTMLs(s.audio);
     default: return imagesHTML(s.images) + audioHTMLs(s.audio);
   }
   const tog = body ? ` data-tog="${esc(key)}"` : "";
   return `<div class="step${open}"><button class="step-h"${tog}>${icon}<span class="lbl${running || active ? " step-progress" : ""}">${label}</span>${x}</button>${body ? `<div class="step-b">${open ? body : ""}</div>` : ""}${imagesHTML(s.images)}${audioHTMLs(s.audio)}</div>`;
 }
 
-function hiddenTool(it) { return it?.k === "tool" && (it.title || "").replace(/__/g, ".").endsWith("cua_repl.js"); }
+function hiddenTool(it) {
+  if (!it) return false;
+  if (it.k === "tool" && (it.title || "").replace(/__/g, ".").endsWith("cua_repl.js")) return true;
+  if (it.k === "info" && !it.images?.length && !it.audio?.length) {
+    const text = String(it.text || "").trim();
+    if (/^(?:\[Message\]\s+(?:timestamp=|[^\n]*(?:sender=|priority=MESSAGE_PRIORITY_))|<SYSTEM_MESSAGE>|The following is a <SYSTEM_MESSAGE>)/i.test(text)) return true;
+  }
+  return false;
+}
 function messageHTML(text, markdown = false, streaming = false) {
   const prose = value => markdown ? md(value) : esc(value);
   const render = parts => parts.map(part => {
@@ -2825,6 +2841,7 @@ function md(src, context = {}) {
     .replace(/`([^`\n]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[\s(])\*([^*\n]+)\*/g, "$1<i>$2</i>")
+    .replace(/\[([^\]]+)\]\((sidecar:\/\/swarm[^)\s]*)\)/gi, '<button type="button" class="link-btn swarm-inline-open" data-open-swarm="$2">$1</button>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<code title="$2">$1</code>')
     .replace(/\u0001(\d+)\u0001/g, (_, n) => images[+n] || "");

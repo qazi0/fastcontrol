@@ -714,6 +714,33 @@ static void host_set_latency_activity(ScreenHost *sh, bool active) {
     }
 }
 
+static bool host_should_use_macos_444(const MdStreamConfig *cfg) {
+    if (!cfg || cfg->codec != MD_CODEC_HEVC) {
+        return false;
+    }
+    if ((cfg->hi_dpi & MD_STREAM_FLAG_CHROMA_444) == 0u) {
+        return false;
+    }
+    /* Keep Retina displays (>1920x1200) on zero-copy 4:2:0 hardware encode so M1/M2 Macs
+     * stay at 60-90 FPS without VideoToolbox 4:4:4 software/hybrid stalls. */
+    uint32_t w = cfg->target_width ? cfg->target_width : 1920u;
+    uint32_t h = cfg->target_height ? cfg->target_height : 1080u;
+    return ((uint64_t)w * (uint64_t)h) <= (1920ULL * 1200ULL);
+}
+
+static void host_send_native_client_cursor_mode(ScreenHost *sh) {
+    if (!sh || !sh->transport) {
+        return;
+    }
+    /* fmt=0 tells desktop viewers the macOS host disabled baked-in showsCursor so the viewer
+     * renders its native local hardware cursor at 0 ms latency with zero double cursor. */
+    uint8_t buf[14];
+    memset(buf, 0, sizeof(buf));
+    buf[0] = 1u; /* visible */
+    buf[1] = 0u; /* fmt=0: native OS cursor */
+    (void)md_transport_host_send_ctrl(sh->transport, MD_CTRL_CURSOR_SHAPE, buf, sizeof(buf));
+}
+
 static void host_destroy_capture_locked_release(ScreenHost *sh) {
     pthread_mutex_lock(&sh->lock);
     MdCapturePipeline *cap = sh->capture;
@@ -771,9 +798,9 @@ static void *host_bg_thread_main(void *arg) {
                                           host_on_encoded_frame,
                                           sh,
                                           &new_cap) == MD_OK) {
-                        md_capture_set_chroma_444(new_cap,
-                            (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
-                            cfg_snap.codec == MD_CODEC_HEVC);
+                        bool want_client_cursor = (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u;
+                        md_capture_set_chroma_444(new_cap, host_should_use_macos_444(&cfg_snap));
+                        md_capture_set_client_cursor(new_cap, want_client_cursor);
                         pthread_mutex_lock(&sh->lock);
                         sh->capture = new_cap;
                         pthread_mutex_unlock(&sh->lock);
@@ -792,6 +819,9 @@ static void *host_bg_thread_main(void *arg) {
                     host_publish_effective_focus(sh, cur_wid, cur_cropped);
                     if (sh->transport) {
                         md_transport_host_set_active_codec(sh->transport, md_capture_get_effective_codec(cap));
+                        if ((cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u) {
+                            host_send_native_client_cursor_mode(sh);
+                        }
                     }
                     (void)md_capture_force_keyframe(cap);
                     retry_backoff_us = 250000u;
@@ -818,9 +848,9 @@ static void *host_bg_thread_main(void *arg) {
                 if (abr_fps >= 15u && abr_fps < eff_fps) {
                     eff_fps = (uint16_t)abr_fps;
                 }
-                md_capture_set_chroma_444(cap,
-                    (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
-                    cfg_snap.codec == MD_CODEC_HEVC);
+                bool want_client_cursor = (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u;
+                md_capture_set_chroma_444(cap, host_should_use_macos_444(&cfg_snap));
+                md_capture_set_client_cursor(cap, want_client_cursor);
                 MdStatus reconf_st = md_capture_reconfigure(cap,
                                                             cfg_snap.codec,
                                                             cfg_snap.target_width,
@@ -835,6 +865,9 @@ static void *host_bg_thread_main(void *arg) {
                 }
                 if (sh->transport) {
                     md_transport_host_set_active_codec(sh->transport, eff_codec);
+                    if (want_client_cursor) {
+                        host_send_native_client_cursor_mode(sh);
+                    }
                 }
                 bool req_crop = (cfg_snap.crop_to_window != 0u) && (cfg_snap.focus_window_id != 0u);
                 uint32_t req_wid = req_crop ? cfg_snap.focus_window_id : 0u;

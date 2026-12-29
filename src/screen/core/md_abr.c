@@ -61,9 +61,9 @@ void md_abr_init(MdAbrController *abr,
     abr->target_fps = abr->base_fps;
     if (path_kind == MD_PATH_TAILSCALE || path_kind == MD_PATH_UNKNOWN) {
         abr->target_kbps = 6000u;
-    } else if (max_bitrate_kbps >= 24000u) {
-        abr->target_kbps = 24000u;
     } else {
+        /* Start LAN at 14 Mbps so Wi-Fi-to-Wi-Fi paths never cold-start into AP bufferbloat;
+         * wired sub-2.5 ms Ethernet ramps up quickly to 50-55 Mbps. */
         abr->target_kbps = 14000u;
     }
     md_abr_apply_bounds(abr, abr->configured_max_kbps);
@@ -129,21 +129,35 @@ bool md_abr_on_feedback(MdAbrController *abr,
     }
     abr->loss_permille = loss_permille;
 
-    /* Normal home Wi-Fi fluctuates 5-60 ms; treat sustained AP bufferbloat (RTT >= 140 ms on LAN
-     * or > 3x baseline + 50 ms) or packet loss >= 4% as congestion for bitrate adaptation.
-     * Keep target_fps locked at base_fps (120 FPS) across RTT jitter (matching LightDesk),
-     * stepping FPS down only under sustained severe packet loss (>= 15%). */
-    uint32_t abs_bloat_us = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
-                                ? 220000u
-                                : 140000u;
+    /* Distinguish clean wired Ethernet (<2.5 ms baseline RTT) from shared Wi-Fi LAN (>=2.5 ms):
+     * Wi-Fi-to-Wi-Fi shares half-duplex airtime and fills AP queues rapidly above ~22 Mbps,
+     * whereas wired Ethernet safely sustains 50-55 Mbps crisp text. */
+    bool is_tailscale = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN);
+    bool is_wifi_lan = (!is_tailscale && abr->min_rtt_us >= 2500u);
+    uint32_t eff_max_kbps = abr->max_kbps;
+    if (is_wifi_lan && eff_max_kbps > 22000u) {
+        eff_max_kbps = 22000u;
+    }
+    if (abr->target_kbps > eff_max_kbps) {
+        abr->target_kbps = eff_max_kbps;
+        abr->ceiling_clamped = true;
+    }
+
+    /* Detect AP queuing delay early on LAN (>= 65 ms absolute or > 2x baseline + 20 ms)
+     * so shared Wi-Fi links drain immediately instead of spiraling into multi-second bloat.
+     * Keep target_fps locked at base_fps across RTT jitter, stepping FPS down only under
+     * sustained severe packet loss (>= 15%). */
+    uint32_t abs_bloat_us = is_tailscale ? 220000u : 65000u;
+    uint32_t rel_slack_us = is_tailscale ? 50000u : 20000u;
     bool rtt_spike = (rtt_us >= abs_bloat_us) ||
-                     (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 3u + 50000u);
-    bool severe_bloat = (rtt_us >= 260000u) || (loss_permille >= 150u);
+                     (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 2u + rel_slack_us);
+    bool severe_bloat = (rtt_us >= (is_tailscale ? 260000u : 150000u)) || (loss_permille >= 150u);
     bool congested = (loss_permille >= 40u) || rtt_spike;
+    uint64_t cong_cooldown_us = severe_bloat ? 300000u : 450000u;
 
     if (congested) {
         abr->clean_streak = 0u;
-        if (now_us >= abr->last_congestion_us + 500000u) {
+        if (now_us >= abr->last_congestion_us + cong_cooldown_us) {
             if (loss_permille >= 150u) {
                 if (abr->congested_streak < 255u) {
                     abr->congested_streak++;
@@ -151,32 +165,36 @@ bool md_abr_on_feedback(MdAbrController *abr,
             } else {
                 abr->congested_streak = 0u;
             }
-            uint32_t drop_pct = severe_bloat ? 30u : 20u;
+            uint32_t drop_pct = severe_bloat ? 40u : 25u;
             uint32_t reduced = abr->target_kbps - (abr->target_kbps * drop_pct) / 100u;
             if (reduced < abr->min_kbps) {
                 reduced = abr->min_kbps;
             }
             abr->target_kbps = reduced;
             /* Step capture FPS only under sustained severe RF loss (>= 15% for >= 2s),
-             * never on Wi-Fi RTT jitter alone so 120 FPS stays fluid. */
+             * never on Wi-Fi RTT jitter alone so high FPS stays fluid. */
             if (loss_permille >= 150u && abr->congested_streak >= 4u && abr->base_fps >= 60u) {
                 abr->target_fps = (abr->base_fps > 60u && abr->target_fps > 60u) ? 60u : 30u;
             }
             abr->last_congestion_us = now_us;
         }
-    } else if (loss_permille < 20u && rtt_us < 110000u &&
+    } else if (loss_permille < 20u &&
+               rtt_us < (is_tailscale ? 110000u : 45000u) &&
+               !(abr->min_rtt_us > 0u && !is_tailscale && rtt_us > abr->min_rtt_us + 12000u) &&
                now_us >= abr->last_congestion_us + 650000u &&
                now_us >= abr->last_update_us + 350000u) {
         abr->congested_streak = 0u;
         if (abr->clean_streak < 255u) {
             abr->clean_streak++;
         }
-        uint32_t step = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN)
+        uint32_t step = is_tailscale
                           ? 600u
-                          : ((rtt_us > 0u && rtt_us < 30000u && loss_permille < 10u) ? 4000u : 2000u);
+                          : ((!is_wifi_lan && rtt_us > 0u && rtt_us < 2500u && loss_permille < 10u)
+                                 ? 4000u
+                                 : 1500u);
         uint32_t grown = abr->target_kbps + step;
-        if (grown > abr->max_kbps) {
-            grown = abr->max_kbps;
+        if (grown > eff_max_kbps) {
+            grown = eff_max_kbps;
         }
         abr->target_kbps = grown;
         /* Restore user-selected capture FPS quickly (~0.7s of clean link) once loss clears. */
@@ -190,7 +208,7 @@ bool md_abr_on_feedback(MdAbrController *abr,
     uint32_t diff_kbps = (abr->target_kbps > abr->last_notified_kbps)
                            ? (abr->target_kbps - abr->last_notified_kbps)
                            : (abr->last_notified_kbps - abr->target_kbps);
-    bool clamped_down = abr->ceiling_clamped || (abr->last_notified_kbps > abr->max_kbps);
+    bool clamped_down = abr->ceiling_clamped || (abr->last_notified_kbps > eff_max_kbps);
     bool meaningful = clamped_down ||
                       (abr->target_fps != abr->last_notified_fps) ||
                       (abr->last_notified_kbps == 0u) ||

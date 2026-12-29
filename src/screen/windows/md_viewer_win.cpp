@@ -1703,6 +1703,20 @@ struct FcWinViewerWindow {
             if (pointer_in_video && !toolbar_visible) SetCursor(nullptr);
             return;
         }
+        if (p.fmt == 0u) {
+            if (remote_cursor) {
+                DestroyIcon((HICON)remote_cursor);
+                remote_cursor = nullptr;
+            }
+            remote_cursor_shape_id = 0u;
+            has_client_cursor = true;
+            remote_cursor_visible = true;
+            setCursorHidden(false);
+            if (pointer_in_video && !toolbar_visible) {
+                SetCursor(LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW)));
+            }
+            return;
+        }
         if (p.fmt != 1u || p.width == 0u || p.height == 0u || p.width > 128u || p.height > 128u ||
             p.bgra.size() < (size_t)p.width * (size_t)p.height * 4u) {
             return;
@@ -2303,8 +2317,10 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         case WM_SETCURSOR: {
             if (LOWORD(lParam) == HTCLIENT && win->has_client_cursor &&
                 win->pointer_in_video && !win->toolbar_visible && win->first_frame.load()) {
-                if (win->remote_cursor_visible && win->remote_cursor) {
-                    SetCursor(win->remote_cursor);
+                if (win->remote_cursor_visible) {
+                    SetCursor(win->remote_cursor
+                                  ? win->remote_cursor
+                                  : LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW)));
                 } else {
                     SetCursor(nullptr);
                 }
@@ -2350,7 +2366,11 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             if (win->has_client_cursor) {
                 win->setCursorHidden(false);
                 if (inside && !win->toolbar_visible && win->first_frame.load()) {
-                    SetCursor(win->remote_cursor_visible ? win->remote_cursor : nullptr);
+                    SetCursor(win->remote_cursor_visible
+                                  ? (win->remote_cursor
+                                         ? win->remote_cursor
+                                         : LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW)))
+                                  : nullptr);
                 } else {
                     SetCursor(LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW)));
                 }

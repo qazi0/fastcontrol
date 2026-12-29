@@ -184,4 +184,18 @@ test('turnHTML cleans Antigravity user bubbles and omits system-only wakeup bubb
   // Only one .u bubble rendered (the system-only wakeup was skipped, and the real user bubble is not marked steer).
   assert.equal((html.match(/class="u/g) || []).length, 1);
   assert.doesNotMatch(html, /class="u steer"/);
+
+  // Raw Antigravity subagent [Message] timestamp=... system wakeups are hidden while normal info rows stay visible.
+  const infoHtml = renderer.turnHTML({
+    key: 'step-1',
+    status: 'inProgress',
+    items: [
+      { id: 's1', k: 'info', text: '[Message] timestamp=2026-12-29T17:12:39Z sender=c71ca715-25e1-48bb-be7d-e1d91be6bec3 priority=MESSAGE_PRIORITY_HIGH content=Done' },
+      { id: 's2', k: 'info', text: '[Message] timestamp=2026-12-29T17:12:40Z sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #12' },
+      { id: 's3', k: 'info', text: 'Context compacted' },
+    ],
+  });
+  assert.doesNotMatch(infoHtml, /timestamp=2026-12-29|MESSAGE_PRIORITY_HIGH|c71ca715/);
+  assert.equal(renderer.hiddenTool({ k: 'info', text: '[Message] timestamp=2026-12-29T17:12:39Z sender=abc priority=MESSAGE_PRIORITY_HIGH' }), true);
+  assert.equal(renderer.hiddenTool({ k: 'info', text: 'Context compacted' }), false);
 });

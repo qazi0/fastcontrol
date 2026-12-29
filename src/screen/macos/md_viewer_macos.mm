@@ -2019,6 +2019,24 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     if (fmt_changed) {
         [renderer flush];
     }
+    if (!renderer.isReadyForMoreMediaData) {
+        if (is_key) {
+            [renderer flush];
+        } else {
+            CFRelease(sb);
+            if (_session) {
+                uint64_t now_us = md_now_us();
+                uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
+                if (now_us >= prev_us + 500000u &&
+                    _lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+                    [renderer flush];
+                    _awaitingKeyframe.store(true, std::memory_order_release);
+                    (void)fc_mac_viewer_session_request_idr(_session);
+                }
+            }
+            return;
+        }
+    }
     [renderer enqueueSampleBuffer:sb];
     CFRelease(sb);
 
@@ -2206,6 +2224,15 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     if (!visible) {
         _hasClientCursor = YES;
         _remoteCursorVisible = NO;
+        [self applyActiveCursor];
+        return;
+    }
+    if (fmt == 0u) {
+        /* Host disabled baked-in cursor and delegated rendering to the local native OS cursor. */
+        _hasClientCursor = YES;
+        _remoteCursorVisible = YES;
+        _remoteCursor = nil;
+        _remoteCursorShapeId = 0u;
         [self applyActiveCursor];
         return;
     }

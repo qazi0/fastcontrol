@@ -31,6 +31,11 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <spawn.h>
+#include <sys/wait.h>
+extern char **environ;
+#endif
 #endif
 
 #ifndef O_BINARY
@@ -661,11 +666,75 @@ static void handle_pair_exchange_post(Hub *hub, const HttpRequest *req, HttpResp
     resp->owns_body = true;
 }
 
+#ifndef _WIN32
+static _Atomic bool g_relay_restart_pending = false;
+
+static void *deferred_relay_restart_thread(void *arg) {
+    (void)arg;
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 150000000L; /* 150 ms so HTTP 200 flushes before restart */
+    (void)nanosleep(&ts, NULL);
+#ifdef __APPLE__
+    char target[64];
+    (void)snprintf(target, sizeof(target), "gui/%u/com.fastcontrol", (unsigned)getuid());
+    char *const argv[] = {
+        (char *)"/bin/launchctl",
+        (char *)"kickstart",
+        (char *)"-k",
+        target,
+        NULL
+    };
+    pid_t child = 0;
+    if (posix_spawn(&child, "/bin/launchctl", NULL, NULL, argv, environ) == 0 && child > 0) {
+        int st = 0;
+        if (waitpid(child, &st, 0) > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            return NULL;
+        }
+    }
+#endif
+    (void)kill(getpid(), SIGTERM);
+    return NULL;
+}
+#endif
+
+static void handle_relay_restart_post(HttpResponse *resp) {
+#ifdef _WIN32
+    resp_set_json_error(resp, 501, "Restart Not Needed On Windows", NULL);
+#else
+    if (!atomic_exchange(&g_relay_restart_pending, true)) {
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, deferred_relay_restart_thread, NULL) == 0) {
+            (void)pthread_detach(tid);
+        } else {
+            atomic_store(&g_relay_restart_pending, false);
+            resp_set_json_error(resp, 500, "Could Not Schedule Restart", NULL);
+            return;
+        }
+    }
+    const char *ok_json = "{\"ok\":true,\"restarting\":true}";
+    size_t jlen = strlen(ok_json);
+    char *copy = (char *)malloc(jlen + 1u);
+    if (!copy) {
+        resp_set_json_error(resp, 500, "Out Of Memory", NULL);
+        return;
+    }
+    memcpy(copy, ok_json, jlen + 1u);
+    resp->status = 200;
+    snprintf(resp->content_type, sizeof(resp->content_type), "application/json");
+    snprintf(resp->extra_headers, sizeof(resp->extra_headers), "Cache-Control: no-store\r\n");
+    resp->body = (uint8_t *)copy;
+    resp->body_len = jlen;
+    resp->owns_body = true;
+#endif
+}
+
 static bool is_api_cors_route(const char *path) {
     return strcmp(path, "/auth") == 0 ||
            strcmp(path, "/pairing") == 0 ||
            strcmp(path, "/api/pair/code") == 0 ||
            strcmp(path, "/api/pair/exchange") == 0 ||
+           strcmp(path, "/api/relay/restart") == 0 ||
            strcmp(path, "/usage") == 0 ||
            strcmp(path, "/image") == 0 ||
            strcmp(path, "/audio") == 0 ||
@@ -741,6 +810,7 @@ static bool validate_api_method(const char *path, const char *method, const char
     if (strcmp(path, "/api/control-panel/settings") == 0 ||
         strcmp(path, "/api/pair/code") == 0 ||
         strcmp(path, "/api/pair/exchange") == 0 ||
+        strcmp(path, "/api/relay/restart") == 0 ||
         strcmp(path, "/api/screen/bootstrap") == 0 ||
         strcmp(path, "/api/screen/devices/revoke") == 0 ||
         strcmp(path, "/api/screen/focus") == 0 ||
@@ -1667,6 +1737,8 @@ static void *conn_worker_main(void *arg) {
                 handle_pair_code_post(srv->hub, &resp);
             } else if (strcmp(req.path, "/api/pair/exchange") == 0) {
                 handle_pair_exchange_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/relay/restart") == 0) {
+                handle_relay_restart_post(&resp);
             } else if (strcmp(req.path, "/usage") == 0) {
                 UsageManager *um = hub_usage(srv->hub);
                 if (um) {

@@ -212,13 +212,25 @@ test("Refined Option A Home Screen icon button states, All Computers fallback, a
   assert.match(screenBtn.attrs["aria-label"], /Work Mac/);
   assert.match(h.get("computer-switch").innerHTML, /All Computers/);
 
-  // 3. Permission missing shifts Screen icon to amber dot and opens Control Panel on click.
+  // 3. Permission missing shifts Screen icon to amber dot, opens Control Panel, and offers Restart FastControl.
+  const permFetches = [];
   const perm = harness({ report: { ...REPORT, screen: { ...REPORT.screen, permissions: { screenRecording: false, accessibility: true } } } });
+  perm.c.fetch = async (url, init) => { permFetches.push([url, init?.method || "GET"]); return { ok: true, json: async () => ({ ...REPORT, screen: { ...REPORT.screen, permissions: { screenRecording: false, accessibility: true } } }) }; };
   perm.c.renderHomeChrome();
   await perm.settle();
   assert.equal(perm.get("home-screen-btn").classList.contains("ready"), false);
   assert.equal(perm.get("home-screen-btn").dataset.homeScreenAct, "panel");
   assert.match(perm.get("home-screen-btn").innerHTML, /dot wait/);
+  assert.match(perm.get("home-side").innerHTML, /then restart FastControl so macOS applies it/);
+  assert.match(perm.get("home-side").innerHTML, /data-do="restart-relay"[^>]*>.*Restart FastControl/);
+  assert.equal((perm.get("home-side").innerHTML.match(/class="btn primary"/g) || []).length, 1);
+  perm.c.openPanel("m1", true);
+  await perm.settle();
+  assert.match(perm.part("act"), /then restart FastControl so macOS applies it/);
+  assert.match(perm.part("act"), /data-do="restart-relay"[^>]*>.*Restart FastControl/);
+  perm.click("[data-do]", { do: "restart-relay" });
+  await perm.settle();
+  assert.ok(permFetches.some(([u, m]) => u.endsWith("/api/relay/restart") && m === "POST"));
 
   // 4. Offline shows red dot and triggers reconnect on click.
   const off = harness({ ok: false });

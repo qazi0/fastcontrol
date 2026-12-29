@@ -143,6 +143,7 @@ struct CaptureConfigSnapshot {
     uint32_t focus_window_id;
     bool crop_to_window;
     bool chroma_444;
+    bool client_cursor;
 };
 
 struct MdCapturePipeline {
@@ -156,6 +157,8 @@ struct MdCapturePipeline {
     bool crop_to_window;
     bool chroma_444;
     bool enc_chroma_444;
+    bool client_cursor;
+    bool applied_client_cursor;
 
     MdEncodedFrameCallback cb;
     void *cb_ctx;
@@ -329,20 +332,22 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
             }
             CGDisplayModeRelease(dmode);
         }
-        if (snap.target_width == 0u || snap.target_height == 0u) {
-            out_w = even_clamp(phys_w, 640u, 3840u);
-            out_h = even_clamp(phys_h, 480u, 2160u);
-        } else {
-            double disp_aspect = (phys_h > 0.0) ? (phys_w / phys_h) : (16.0 / 9.0);
-            double desired_w = std::min(phys_w, (double)snap.target_width);
-            double desired_h = desired_w / disp_aspect;
-            if (desired_h > (double)snap.target_height) {
-                desired_h = (double)snap.target_height;
-                desired_w = desired_h * disp_aspect;
-            }
-            out_w = even_clamp(desired_w, 320u, 3840u);
-            out_h = even_clamp(desired_h, 240u, 2160u);
+        /* Cap full-display macOS capture to 2560x1600 max so M1/M2 Retina Macs stay at
+         * 60-90 FPS (~13 ms encode) instead of saturating VideoToolbox and Wi-Fi at 3.5K. */
+        double max_disp_w = 2560.0;
+        double max_disp_h = 1600.0;
+        double disp_aspect = (phys_h > 0.0) ? (phys_w / phys_h) : (16.0 / 10.0);
+        double req_w = (snap.target_width == 0u) ? phys_w : std::min(phys_w, (double)snap.target_width);
+        double req_h = (snap.target_height == 0u) ? phys_h : std::min(phys_h, (double)snap.target_height);
+        double desired_w = std::min(req_w, max_disp_w);
+        double desired_h = desired_w / disp_aspect;
+        double cap_h = std::min(req_h, max_disp_h);
+        if (desired_h > cap_h) {
+            desired_h = cap_h;
+            desired_w = desired_h * disp_aspect;
         }
+        out_w = even_clamp(desired_w, 320u, 2560u);
+        out_h = even_clamp(desired_h, 240u, 1600u);
     }
 
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
@@ -352,13 +357,13 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
                           ? kCVPixelFormatType_32BGRA
                           : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     cfg.colorSpaceName = kCGColorSpaceSRGB;
-    cfg.showsCursor = YES;
+    cfg.showsCursor = snap.client_cursor ? NO : YES;
     cfg.scalesToFit = YES;
     if (@available(macOS 14.0, *)) {
         cfg.captureResolution = SCCaptureResolutionBest;
     }
     uint16_t safe_fps = (snap.fps >= 10u && snap.fps <= 120u) ? snap.fps : 120u;
-    cfg.queueDepth = (safe_fps > 60u) ? 5 : 3;
+    cfg.queueDepth = 3;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)safe_fps);
 
     *out_filter = filter;
@@ -686,6 +691,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
         snap.focus_window_id = pipe->focus_window_id;
         snap.crop_to_window = pipe->crop_to_window;
         snap.chroma_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
+        snap.client_cursor = pipe->client_cursor;
         pthread_mutex_unlock(&pipe->lock);
 
         if (has_stale) {
@@ -734,6 +740,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
         pipe->reconfiguring = false;
         pipe->abr_fps_sync_scheduled = false;
         pipe->desired_fps = snap.fps;
+        pipe->applied_client_cursor = snap.client_cursor;
         pipe->running.store(true, std::memory_order_release);
         publish_effective_state_locked(pipe);
         pthread_mutex_unlock(&pipe->lock);
@@ -836,6 +843,8 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->crop_to_window = false;
         pipe->chroma_444 = false;
         pipe->enc_chroma_444 = false;
+        pipe->client_cursor = false;
+        pipe->applied_client_cursor = false;
         pipe->cb = cb;
         pipe->cb_ctx = cb_ctx;
         pipe->next_frame_id.store(1u, std::memory_order_relaxed);
@@ -869,6 +878,13 @@ void md_capture_set_chroma_444(MdCapturePipeline *pipe, bool chroma_444) {
     if (!pipe) return;
     pthread_mutex_lock(&pipe->lock);
     pipe->chroma_444 = chroma_444;
+    pthread_mutex_unlock(&pipe->lock);
+}
+
+void md_capture_set_client_cursor(MdCapturePipeline *pipe, bool client_cursor) {
+    if (!pipe) return;
+    pthread_mutex_lock(&pipe->lock);
+    pipe->client_cursor = client_cursor;
     pthread_mutex_unlock(&pipe->lock);
 }
 
@@ -965,6 +981,7 @@ MdStatus md_capture_set_focus_window(MdCapturePipeline *pipe, uint32_t window_id
                 prev_snap.focus_window_id = pipe->focus_window_id;
                 prev_snap.crop_to_window = pipe->crop_to_window;
                 prev_snap.chroma_444 = (pipe->chroma_444 && pipe->codec == MD_CODEC_HEVC);
+                prev_snap.client_cursor = pipe->client_cursor;
 
                 candidate = prev_snap;
                 candidate.focus_window_id = (crop && window_id != 0u) ? window_id : 0u;
@@ -1084,9 +1101,12 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 new_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : pipe->bitrate_kbps;
 
                 bool req_444 = (pipe->chroma_444 && codec == MD_CODEC_HEVC);
+                bool req_client_cursor = pipe->client_cursor;
                 codec_changed = (pipe->codec != codec || pipe->enc_chroma_444 != req_444);
                 dims_changed = (new_w != pipe->target_width || new_h != pipe->target_height);
-                stream_cfg_changed = dims_changed || (new_fps != pipe->fps) || (pipe->enc_chroma_444 != req_444);
+                stream_cfg_changed = dims_changed || (new_fps != pipe->fps) ||
+                                     (pipe->enc_chroma_444 != req_444) ||
+                                     (pipe->applied_client_cursor != req_client_cursor);
                 val_w = (pipe->encoder != NULL && pipe->enc_width >= 64u && !dims_changed)
                             ? pipe->enc_width
                             : new_w;
@@ -1100,6 +1120,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 candidate.focus_window_id = pipe->focus_window_id;
                 candidate.crop_to_window = pipe->crop_to_window;
                 candidate.chroma_444 = req_444;
+                candidate.client_cursor = req_client_cursor;
                 active_stream = pipe->stream;
                 is_running = pipe->running.load(std::memory_order_acquire);
                 pthread_mutex_unlock(&pipe->lock);
@@ -1187,6 +1208,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                     pipe->fps = new_fps;
                     pipe->desired_fps = new_fps;
                     pipe->bitrate_kbps = new_kbps;
+                    pipe->applied_client_cursor = candidate.client_cursor;
                     if (dims_changed) {
                         pipe->focus_epoch += 1u;
                         stale_pb = pipe->last_pixel_buffer;
@@ -1197,6 +1219,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                     if (install_validated && pipe->running.load(std::memory_order_acquire)) {
                         pipe->encoder = validated_enc;
                         pipe->enc_codec = codec;
+                        pipe->enc_chroma_444 = req_444;
                         pipe->enc_width = val_w;
                         pipe->enc_height = val_h;
                         pipe->force_next_idr = true;
@@ -1221,6 +1244,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                     pipe->fps = new_fps;
                     pipe->desired_fps = new_fps;
                     pipe->bitrate_kbps = new_kbps;
+                    pipe->applied_client_cursor = candidate.client_cursor;
                     if (dims_changed) {
                         pipe->focus_epoch += 1u;
                         stale_pb = pipe->last_pixel_buffer;
@@ -1370,6 +1394,7 @@ MdStatus md_capture_set_bitrate(MdCapturePipeline *pipe, uint32_t bitrate_kbps, 
                                     snap.focus_window_id = p->focus_window_id;
                                     snap.crop_to_window = p->crop_to_window;
                                     snap.chroma_444 = (p->chroma_444 && p->codec == MD_CODEC_HEVC);
+                                    snap.client_cursor = p->client_cursor;
                                     active_stream = p->stream;
                                     ok_to_update = true;
                                 } else {

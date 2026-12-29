@@ -155,3 +155,23 @@ test("loadRelayImage() tolerates img.decode() rejection on animated WebP/GIF onc
   assert.equal(img.hidden, false);
   assert.equal(attrs["aria-label"], "Open Image");
 });
+
+test("md() converts sidecar://swarm links into clickable Swarm UI buttons handled by transcriptClick", () => {
+  const h = createMdHarness();
+  const html = h.md("Monitor progress: [Open the Swarm UI](sidecar://swarm/swarm_board/?auto_open=false)");
+  assert.match(html, /<button type="button" class="link-btn swarm-inline-open" data-open-swarm="sidecar:\/\/swarm\/swarm_board\/\?auto_open=false">Open the Swarm UI<\/button>/);
+  assert.doesNotMatch(html, /<code title="sidecar:\/\/swarm/);
+
+  const calls = [];
+  const clickCtx = vm.createContext({
+    S: { sid: "dev-mac", id: "conv-123", provider: "antigravity", turns: [], open: new Set() },
+    window: { openSwarm: (...args) => calls.push(args) },
+  });
+  const clickStart = appSource.indexOf("function transcriptClick(e)");
+  const clickEnd = appSource.indexOf("feed.addEventListener(\"click\", transcriptClick);");
+  vm.runInContext(appSource.slice(clickStart, clickEnd), clickCtx);
+
+  const btn = { closest: (sel) => (sel === "[data-open-swarm]" ? btn : null) };
+  clickCtx.transcriptClick({ target: btn });
+  assert.deepEqual(calls, [["dev-mac", "conv-123", true, "antigravity"]]);
+});

@@ -35,6 +35,7 @@ MdStatus md_hw_encoder_create(MdVideoCodec codec,
                               MdHardwareEncoder **out_enc);
 bool md_hw_encoder_is_chroma_444(const MdHardwareEncoder *enc);
 void md_capture_set_chroma_444(MdCapturePipeline *pipe, bool chroma_444);
+void md_capture_set_client_cursor(MdCapturePipeline *pipe, bool client_cursor);
 
 #ifdef __OBJC__
 MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,

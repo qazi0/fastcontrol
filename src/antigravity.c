@@ -3040,6 +3040,25 @@ static bool agy_text_matches_pending(const char *step_text, const AgyPendingSend
     return (strncmp(st, pt, plen) == 0 || strstr(st, pt) != NULL);
 }
 
+static bool agy_is_internal_agent_wakeup_msg(const char *s) {
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    if (*s == '\0') return false;
+    if (strncasecmp(s, "The following is a <SYSTEM_MESSAGE>", 35u) == 0 ||
+        strncasecmp(s, "<SYSTEM_MESSAGE>", 16u) == 0) {
+        return true;
+    }
+    if (strncmp(s, "[Message]", 9u) == 0 && (s[9] == ' ' || s[9] == '\t')) {
+        const char *p = s + 10;
+        if (strncmp(p, "timestamp=", 10u) == 0 ||
+            strstr(p, "sender=") != NULL ||
+            strstr(p, "priority=MESSAGE_PRIORITY_") != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void agy_convert_steps_to_view(
     const AgyWatch *w,
     const char *title_hint,
@@ -3445,7 +3464,12 @@ static void agy_convert_steps_to_view(
                 memset(&bag, 0, sizeof(bag));
                 agy_collect_media_arr(yyjson_obj_get(sm, "media"), home_dir, &bag);
                 agy_collect_content_blocks(yyjson_obj_get(ri, "contentBlocks"), home_dir, &bag);
-                if (msg[0] != '\0' || rt[0] != '\0' || bag.image_count > 0u || bag.audio_count > 0u) {
+                bool suppress_wakeup = agy_is_internal_agent_wakeup_msg(msg) &&
+                                       rt[0] == '\0' &&
+                                       bag.image_count == 0u &&
+                                       bag.audio_count == 0u;
+                if (!suppress_wakeup &&
+                    (msg[0] != '\0' || rt[0] != '\0' || bag.image_count > 0u || bag.audio_count > 0u)) {
                     AgyItem it;
                     memset(&it, 0, sizeof(it));
                     char iid[48];
@@ -3455,7 +3479,7 @@ static void agy_convert_steps_to_view(
                     if (rt[0] != '\0') {
                         it.title = agy_clip_plain(rt, 160u);
                     }
-                    if (msg[0] != '\0') {
+                    if (msg[0] != '\0' && !agy_is_internal_agent_wakeup_msg(msg)) {
                         it.text = agy_clip_head(msg, AGY_MAX_TOOL_BODY);
                     }
                     agy_media_bag_move_to_item(&bag, &it);
@@ -5539,9 +5563,9 @@ static bool agy_read_offline_transcript(
                                 it.status = agy_strdup("failed");
                                 (void)agy_turn_add_item(cur, &it);
                             }
-                        } else if (cont_s[0] != '\0') {
+                        } else if (cont_s[0] != '\0' && !agy_is_internal_agent_wakeup_msg(cont_s)) {
                             char *cl = agy_clean_user_text(cont_s);
-                            if (cl && cl[0] != '\0') {
+                            if (cl && cl[0] != '\0' && !agy_is_internal_agent_wakeup_msg(cl)) {
                                 if (!cur) cur = agy_turns_push(&turns, &turn_count, &turn_cap, step_key, ts_ms);
                                 if (cur) {
                                     AgyItem it;

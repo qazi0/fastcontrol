@@ -155,9 +155,16 @@ function actionsHTML(id) {
   const mine = voiceCallState.active && voiceCallState.server === id, dictating = panelState.dictating === id;
   let html = "";
   if (canOpenScreen(id)) {
-    html += missing
-      ? `<p class="panel-note" role="status"><span class="dot wait"></span><span>Allow ${missing} for FastControl in System Settings on ${esc(serverName(id))}.</span></p>`
-      : `<button type="button" class="btn primary" data-do="screen">${I.mac}Open Live Screen</button>`;
+    if (missing) {
+      const guidance = missing === "Screen Recording"
+        ? `Allow Screen Recording for FastControl in System Settings on ${esc(serverName(id))}, then restart FastControl so macOS applies it.`
+        : `Allow Accessibility for FastControl in System Settings on ${esc(serverName(id))}, then restart FastControl if it does not update.`;
+      const busy = panelState.restarting === id;
+      html += `<p class="panel-note" role="status"><span class="dot wait"></span><span>${guidance}</span></p>` +
+        `<button type="button" class="btn primary" data-do="restart-relay"${busy ? " disabled" : ""}>${PANEL_ICONS.retry}${busy ? "Restarting FastControl" : "Restart FastControl"}</button>`;
+    } else {
+      html += `<button type="button" class="btn primary" data-do="screen">${I.mac}Open Live Screen</button>`;
+    }
   }
   // The phone ends its own stream before showing this page, so this is always another device.
   if (screen?.streaming && screen.metrics) {
@@ -293,11 +300,20 @@ function homeNavHTML() {
 function homeSideHTML(id, screenPrimary) {
   if (!id) return "";
   const c = conns.get(id), server = S.servers.find((s) => s.id === id);
+  const data = panelState.data.get(id), perms = data?.screen?.permissions || {};
+  const missing = data?.screen && perms.screenRecording === false ? "Screen Recording" : data?.screen && perms.accessibility === false ? "Accessibility" : "";
+  const showPermRestart = !!(c?.ok && canOpenScreen(id) && missing);
+  const busy = panelState.restarting === id;
+  const permBlock = showPermRestart
+    ? `<p class="panel-note" role="status"><span class="dot wait"></span><span>Allow ${missing} in System Settings on ${esc(serverName(id))}, then restart FastControl so macOS applies it.</span></p>` +
+      `<button type="button" class="btn primary" data-do="restart-relay"${busy ? " disabled" : ""}>${PANEL_ICONS.retry}${busy ? "Restarting FastControl" : "Restart FastControl"}</button>`
+    : "";
   const screenBtn = screenPrimary ? `<button type="button" class="btn primary" data-do="screen">${I.mac}Open Live Screen</button>` : "";
-  const newChatBtn = `<button type="button" class="btn${screenPrimary ? "" : " primary"}" data-do="new-chat">${I.plus}New Chat</button>`;
+  const hasPrimary = screenPrimary || showPermRestart;
+  const newChatBtn = `<button type="button" class="btn${hasPrimary ? "" : " primary"}" data-do="new-chat">${I.plus}New Chat</button>`;
   const panelBtn = `<button type="button" class="btn" data-do="open-panel">${PANEL_ICONS.sliders}Control Panel</button>`;
   const offline = c && !c.ok ? offlineHTML(id, c, server) : "";
-  const actionsBlock = `<section class="panel-sec home-side-actions">${offline || (screenBtn + newChatBtn + panelBtn)}</section>`;
+  const actionsBlock = `<section class="panel-sec home-side-actions">${offline || (permBlock + screenBtn + newChatBtn + panelBtn)}</section>`;
   const ctl = controlsHTML(id);
   const lim = limitsHTML(id);
   return actionsBlock + (ctl ? `<section class="panel-sec">${ctl}</section>` : "") + (lim ? `<section class="panel-sec">${lim}</section>` : "");
@@ -555,6 +571,36 @@ function setScreenPref(patch) {
   screenPrefs = { ...readScreenPrefs(), ...patch };
   try { Native?.setScreenPrefs?.(JSON.stringify(screenPrefs)); } catch {}
 }
+async function restartRelay(id) {
+  const c = conns.get(id);
+  if (!c?.ok || panelState.restarting === id) return;
+  panelState.restarting = id;
+  refreshPanel(id);
+  try {
+    const r = await fetch(c.base + "/api/relay/restart", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + c.s.token },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) {
+      throw Error(r.status === 404 ? `Restart FastControl On ${serverName(id)} To Apply Permission` : "Could Not Restart FastControl");
+    }
+    toast(`Restarting FastControl On ${serverName(id)}`);
+    setTimeout(() => {
+      if (panelState.restarting === id) panelState.restarting = "";
+      panelState.data.delete(id);
+      c.paused = false;
+      c.backoff = 300;
+      c.connect(true);
+      loadPanel(id);
+      refreshPanel(id);
+    }, 2200);
+  } catch (err) {
+    if (panelState.restarting === id) panelState.restarting = "";
+    toast(nice(err?.message || `Restart FastControl On ${serverName(id)} To Apply Permission`));
+    refreshPanel(id);
+  }
+}
 
 // ----------------------------------------------------------------- events --
 
@@ -593,6 +639,9 @@ function panelAction(button, id) {
       refreshPanel(id);
       break;
     case "reconnect": if (c) { c.paused = false; c.backoff = 300; c.connect(true); } break;
+    case "restart-relay":
+      restartRelay(id);
+      break;
     case "recover": recoverComputer(id, button.dataset.helper, button.dataset.peer); break;
     case "reload": panelState.errors.delete(id); refreshPanel(id); loadPanel(id); break;
     case "speech": openSheet("speech", { server: id, panel: true }); break;

@@ -30,6 +30,7 @@ struct MdHardwareEncoder {
 
     std::atomic<bool> force_idr;
     std::atomic<bool> destroyed;
+    std::atomic<uint32_t> in_flight;
     bool using_hardware;
     bool chroma_444;
 
@@ -140,7 +141,14 @@ static void vt_output_callback(void *output_callback_ref_con,
         uint32_t frame_id = meta ? meta->frame_id : 0u;
         delete meta;
 
-        if (!enc || enc->destroyed.load(std::memory_order_acquire)) {
+        if (!enc) {
+            return;
+        }
+        uint32_t prev_inf = enc->in_flight.load(std::memory_order_relaxed);
+        while (prev_inf > 0u &&
+               !enc->in_flight.compare_exchange_weak(prev_inf, prev_inf - 1u, std::memory_order_acq_rel)) {
+        }
+        if (enc->destroyed.load(std::memory_order_acquire)) {
             return;
         }
         if (status != noErr) {
@@ -394,6 +402,7 @@ MdStatus md_hw_encoder_create_ex(MdVideoCodec codec,
         enc->cb_ctx = cb_ctx;
         enc->force_idr.store(true, std::memory_order_relaxed);
         enc->destroyed.store(false, std::memory_order_relaxed);
+        enc->in_flight.store(0u, std::memory_order_relaxed);
         enc->using_hardware = false;
         enc->chroma_444 = (chroma_444 && codec == MD_CODEC_HEVC);
         enc->annexb_buf = NULL;
@@ -408,7 +417,7 @@ MdStatus md_hw_encoder_create_ex(MdVideoCodec codec,
                                         : kCMVideoCodecType_H264;
 
         OSType src_pix_fmt = enc->chroma_444
-                                 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+                                 ? kCVPixelFormatType_32BGRA
                                  : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 
         NSMutableDictionary *encoder_spec = [NSMutableDictionary dictionary];
@@ -564,6 +573,12 @@ MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
         bool pending_idr = enc->force_idr.exchange(false, std::memory_order_acq_rel);
         bool want_idr = force_keyframe || pending_idr;
 
+        /* Cap in-flight async frames so a slower Apple Silicon encoder never queues up
+         * hundreds of milliseconds of stale frames when capture FPS exceeds encode FPS. */
+        if (!want_idr && enc->in_flight.load(std::memory_order_acquire) >= 2u) {
+            return MD_ERR_BUSY;
+        }
+
         NSDictionary *frame_props = nil;
         if (want_idr) {
             frame_props = @{ (id)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES };
@@ -578,6 +593,7 @@ MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
         CMTime dur = CMTimeMake(1, (int32_t)enc->fps);
         VTEncodeInfoFlags info_flags = 0u;
 
+        enc->in_flight.fetch_add(1u, std::memory_order_acq_rel);
         OSStatus err = VTCompressionSessionEncodeFrame(enc->session,
                                                        pixel_buf,
                                                        pts,
@@ -586,6 +602,10 @@ MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
                                                        meta,
                                                        &info_flags);
         if (err != noErr) {
+            uint32_t prev_inf = enc->in_flight.load(std::memory_order_relaxed);
+            while (prev_inf > 0u &&
+                   !enc->in_flight.compare_exchange_weak(prev_inf, prev_inf - 1u, std::memory_order_acq_rel)) {
+            }
             delete meta;
             return MD_ERR_IO;
         }
