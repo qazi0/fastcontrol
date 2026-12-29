@@ -1449,6 +1449,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
         (void)WaitForSingleObject(pipe->op_done_event, 2000u);
     } else {
         pipe->bitrate_dirty.store(true, std::memory_order_release);
+        pipe->force_idr.store(true, std::memory_order_release);
         SetEvent(pipe->wake_event);
     }
     return MD_OK;

@@ -1628,6 +1628,7 @@ struct FcWinViewerWindow {
     std::atomic<bool> closing{false};
     std::atomic<bool> first_frame{false};
     std::atomic<bool> awaiting_keyframe{true};
+    std::atomic<uint64_t> last_idr_req_us{0};
     std::atomic<uint16_t> video_w{1920u};
     std::atomic<uint16_t> video_h{1080u};
     std::atomic<bool> swap_ctrl_cmd{true};
@@ -1884,7 +1885,17 @@ struct FcWinViewerWindow {
             awaiting_keyframe.store(true, std::memory_order_release);
         }
         if (awaiting_keyframe.load(std::memory_order_acquire)) {
-            if ((flags & MD_VIDEO_FLAG_KEYFRAME) == 0u) return;
+            if ((flags & MD_VIDEO_FLAG_KEYFRAME) == 0u) {
+                if (session) {
+                    uint64_t now_us = md_now_us();
+                    uint64_t prev_us = last_idr_req_us.load(std::memory_order_relaxed);
+                    if (now_us >= prev_us + 250000u &&
+                        last_idr_req_us.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+                        (void)fc_win_viewer_session_request_idr(session);
+                    }
+                }
+                return;
+            }
             awaiting_keyframe.store(false, std::memory_order_release);
         }
         IMFSample *sample = decoder.decode(annexb, len, pts_us);

@@ -1280,6 +1280,7 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
     FcAnnexBConverter _converter;
     pthread_mutex_t _decodeMu;
     std::atomic<bool> _awaitingKeyframe;
+    std::atomic<uint64_t> _lastIdrReqUs;
     std::atomic<bool> _hasShownFirstFrame;
     std::atomic<uint16_t> _videoW;
     std::atomic<uint16_t> _videoH;
@@ -1309,6 +1310,9 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
     BOOL _toolbarVisible;
     BOOL _cursorHidden;
     BOOL _enteredInitialFullScreen;
+    BOOL _enteringFullScreen;
+    BOOL _exitingFullScreen;
+    BOOL _pendingCloseAfterExitFS;
     NSInteger _lastPasteboardCount;
     std::set<uint16_t> _heldKeys;
 
@@ -1621,6 +1625,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _session = NULL;
         pthread_mutex_init(&_decodeMu, NULL);
         _awaitingKeyframe.store(true, std::memory_order_relaxed);
+        _lastIdrReqUs.store(0u, std::memory_order_relaxed);
         _hasShownFirstFrame.store(false, std::memory_order_relaxed);
         _videoW.store(cfg->target_width ? cfg->target_width : 1920u, std::memory_order_relaxed);
         _videoH.store(cfg->target_height ? cfg->target_height : 1080u, std::memory_order_relaxed);
@@ -1633,6 +1638,9 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _toolbarVisible = YES;
         _cursorHidden = NO;
         _enteredInitialFullScreen = NO;
+        _enteringFullScreen = NO;
+        _exitingFullScreen = NO;
+        _pendingCloseAfterExitFS = NO;
         _lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
         _eventTap = NULL;
         _eventTapSource = NULL;
@@ -1666,6 +1674,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                                           styleMask:mask
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
+    _window.releasedWhenClosed = NO;
     _window.delegate = self;
     _window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _window.backgroundColor = NSColor.blackColor;
@@ -1802,6 +1811,17 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         }
     }
 
+    /* Seed applied stream config so the initial full-screen resize does not trigger a redundant reconfigure. */
+    std::memset(&_appliedStreamCfg, 0, sizeof(_appliedStreamCfg));
+    _appliedStreamCfg.target_width = _cfg.target_width;
+    _appliedStreamCfg.target_height = _cfg.target_height;
+    _appliedStreamCfg.target_fps = _cfg.target_fps;
+    _appliedStreamCfg.max_bitrate_kbps = _cfg.max_bitrate_kbps;
+    _appliedStreamCfg.codec = _cfg.codec;
+    _appliedStreamCfg.preset = _cfg.preset;
+    _appliedStreamCfg.hi_dpi = 1u;
+    _hasAppliedStreamCfg = YES;
+
     [_window makeKeyAndOrderFront:nil];
     [_window makeFirstResponder:_canvasView];
     [NSApp activateIgnoringOtherApps:YES];
@@ -1885,7 +1905,12 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 
     if (!sb) {
         if (_awaitingKeyframe.load(std::memory_order_acquire) && _session) {
-            (void)fc_mac_viewer_session_request_idr(_session);
+            uint64_t now_us = md_now_us();
+            uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
+            if (now_us >= prev_us + 250000u &&
+                _lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+                (void)fc_mac_viewer_session_request_idr(_session);
+            }
         }
         return;
     }
@@ -1893,6 +1918,14 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     if (_awaitingKeyframe.load(std::memory_order_acquire)) {
         if (!is_key) {
             CFRelease(sb);
+            if (_session) {
+                uint64_t now_us = md_now_us();
+                uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
+                if (now_us >= prev_us + 250000u &&
+                    _lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+                    (void)fc_mac_viewer_session_request_idr(_session);
+                }
+            }
             return;
         }
         _awaitingKeyframe.store(false, std::memory_order_release);
@@ -2321,10 +2354,17 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _appliedStreamCfg.preset == sc.preset) {
         return;
     }
+    bool codecChanged = (!_hasAppliedStreamCfg || _appliedStreamCfg.codec != sc.codec);
     _appliedStreamCfg = sc;
     _hasAppliedStreamCfg = YES;
-    _awaitingKeyframe.store(true, std::memory_order_release);
+    if (codecChanged) {
+        _awaitingKeyframe.store(true, std::memory_order_release);
+        _lastIdrReqUs.store(md_now_us(), std::memory_order_relaxed);
+    }
     (void)fc_mac_viewer_session_set_stream_config(_session, &sc);
+    if (codecChanged) {
+        (void)fc_mac_viewer_session_request_idr(_session);
+    }
 }
 
 /* Toolbar Actions */
@@ -2457,17 +2497,56 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     [self applyStreamConfigNow];
 }
 
+- (void)windowWillEnterFullScreen:(NSNotification *)notification {
+    (void)notification;
+    _enteringFullScreen = YES;
+}
+
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
     (void)notification;
+    _enteringFullScreen = NO;
+    if (_pendingCloseAfterExitFS && _window) {
+        if (!_exitingFullScreen) {
+            _exitingFullScreen = YES;
+            [_window toggleFullScreen:nil];
+        }
+        return;
+    }
     style_toggle_btn(_fullScreenBtn, @"Exit Full Screen", NO);
     [self layoutToolbar];
     [self scheduleToolbarAutoHide];
 }
 
+- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
+    (void)window;
+    _enteringFullScreen = NO;
+    if (_pendingCloseAfterExitFS) {
+        [self finishWindowClose];
+    }
+}
+
+- (void)windowWillExitFullScreen:(NSNotification *)notification {
+    (void)notification;
+    _exitingFullScreen = YES;
+}
+
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
     (void)notification;
+    _exitingFullScreen = NO;
+    if (_pendingCloseAfterExitFS) {
+        [self finishWindowClose];
+        return;
+    }
     style_toggle_btn(_fullScreenBtn, @"Full Screen", NO);
     [self layoutToolbar];
+}
+
+- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+    (void)window;
+    _exitingFullScreen = NO;
+    if (_pendingCloseAfterExitFS) {
+        [self finishWindowClose];
+    }
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
@@ -2527,18 +2606,57 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     }
 }
 
-- (void)closeViewer {
+static NSMutableSet<FcScreenViewerController *> *fc_exiting_viewers(void) {
+    static NSMutableSet<FcScreenViewerController *> *s_set = nil;
+    if (!s_set) {
+        s_set = [NSMutableSet set];
+    }
+    return s_set;
+}
+
+- (void)finishWindowClose {
+    _pendingCloseAfterExitFS = NO;
+    _enteringFullScreen = NO;
+    _exitingFullScreen = NO;
     NSWindow *w = _window;
-    [self teardownResources];
+    _window = nil;
     if (w) {
         w.delegate = nil;
-        if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) {
-            [w toggleFullScreen:nil];
-        }
         [w orderOut:nil];
         [w close];
-        _window = nil;
     }
+    [fc_exiting_viewers() removeObject:self];
+}
+
+- (void)closeViewer {
+    [self teardownResources];
+    NSWindow *w = _window;
+    if (!w) {
+        [fc_exiting_viewers() removeObject:self];
+        return;
+    }
+    BOOL isFS = ((w.styleMask & NSWindowStyleMaskFullScreen) != 0);
+    if (isFS || _enteringFullScreen || _exitingFullScreen) {
+        /* Never call [NSWindow close] synchronously while AppKit's full-screen transition
+         * controller is active; wait for windowDidExitFullScreen: to prevent SIGSEGV in
+         * -[_NSExitFullScreenTransitionController dealloc]. */
+        _pendingCloseAfterExitFS = YES;
+        [fc_exiting_viewers() addObject:self];
+        if (isFS && !_exitingFullScreen) {
+            _exitingFullScreen = YES;
+            [w toggleFullScreen:nil];
+        }
+        __weak FcScreenViewerController *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+                           FcScreenViewerController *strong = weakSelf;
+                           if (strong && strong->_pendingCloseAfterExitFS) {
+                               [strong finishWindowClose];
+                           }
+                       });
+        return;
+    }
+    [self finishWindowClose];
 }
 
 @end

@@ -948,10 +948,13 @@ static uint16_t clamp_fps(uint32_t fps) {
 static uint32_t compute_vbv_bits(uint32_t bitrate_kbps, uint16_t fps) {
     uint64_t bps = (uint64_t)bitrate_kbps * 1000ULL;
     uint64_t per_frame = bps / (uint64_t)(fps > 0u ? fps : 60u);
-    /* Tight single-frame VBV prevents LAN/Wi-Fi keyframe microbursts. */
-    uint64_t vbv = per_frame;
-    if (vbv < 65536ULL) vbv = 65536ULL; /* 8 KB floor at very low bitrates */
-    if (vbv > bps) vbv = bps;
+    /* Allow crisp 200-400 KB desktop IDR keyframes without crushing QP on 120 FPS VBV. */
+    uint64_t vbv = per_frame * 8ULL;
+    uint64_t min_vbv = (bitrate_kbps >= 6000u) ? 2000000ULL : 512000ULL; /* 250 KB at >=6 Mbps */
+    if (vbv < min_vbv) vbv = min_vbv;
+    uint64_t max_vbv = bps / 2ULL; /* Cap at 500 ms buffer */
+    if (max_vbv < min_vbv) max_vbv = min_vbv;
+    if (vbv > max_vbv) vbv = max_vbv;
     if (vbv > 0x7fffffffULL) vbv = 0x7fffffffULL;
     return (uint32_t)vbv;
 }
@@ -1139,10 +1142,11 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
         return false;
     }
 
-    const GUID preset_candidates[3] = {nvenc::kPresetP1Guid, nvenc::kPresetP2Guid, nvenc::kPresetP3Guid};
+    /* Prefer P3 LOW_LATENCY for crisp desktop text (<2.5 ms on Turing/Ampere+), falling back to P2/P1. */
+    const GUID preset_candidates[3] = {nvenc::kPresetP3Guid, nvenc::kPresetP2Guid, nvenc::kPresetP1Guid};
     const nvenc::NV_ENC_TUNING_INFO tuning_candidates[2] = {
-        nvenc::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-        nvenc::NV_ENC_TUNING_INFO_LOW_LATENCY
+        nvenc::NV_ENC_TUNING_INFO_LOW_LATENCY,
+        nvenc::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
     };
 
     nvenc::NV_ENC_PRESET_CONFIG preset_cfg{};
@@ -1191,19 +1195,26 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
     enc->nv_cfg.frameIntervalP = 1; /* IPPP, zero B-frames */
     enc->nv_cfg.frameFieldMode = nvenc::NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
+    uint32_t max_kbps = clamp_bitrate_kbps((enc->bitrate_kbps * 3u) / 2u);
     enc->nv_cfg.rcParams.version = nvenc::kRcParamsVer;
-    enc->nv_cfg.rcParams.rateControlMode = nvenc::NV_ENC_PARAMS_RC_CBR;
+    enc->nv_cfg.rcParams.rateControlMode = nvenc::NV_ENC_PARAMS_RC_VBR;
     enc->nv_cfg.rcParams.averageBitRate = enc->bitrate_kbps * 1000u;
-    enc->nv_cfg.rcParams.maxBitRate = enc->bitrate_kbps * 1000u;
+    enc->nv_cfg.rcParams.maxBitRate = max_kbps * 1000u;
     enc->nv_cfg.rcParams.vbvBufferSize = compute_vbv_bits(enc->bitrate_kbps, enc->fps);
     enc->nv_cfg.rcParams.vbvInitialDelay = enc->nv_cfg.rcParams.vbvBufferSize;
     enc->nv_cfg.rcParams.multiPass = nvenc::NV_ENC_MULTI_PASS_DISABLED;
     enc->nv_cfg.rcParams.zeroReorderDelay = 1u;
     enc->nv_cfg.rcParams.enableLookahead = 0u;
     enc->nv_cfg.rcParams.lookaheadDepth = 0u;
-    enc->nv_cfg.rcParams.enableAQ = 0u;
+    /* Spatial AQ on HEVC is unsupported on Turing (GTX 16xx) and fails nvEncInitializeEncoder. */
+    enc->nv_cfg.rcParams.enableAQ = (enc->codec == MD_CODEC_H264) ? 1u : 0u;
+    enc->nv_cfg.rcParams.aqStrength = (enc->codec == MD_CODEC_H264) ? 8u : 0u;
     enc->nv_cfg.rcParams.enableTemporalAQ = 0u;
-    enc->nv_cfg.rcParams.lowDelayKeyFrameScale = 1u;
+    enc->nv_cfg.rcParams.enableMinQP = 1u;
+    enc->nv_cfg.rcParams.minQP = {12u, 14u, 12u};
+    enc->nv_cfg.rcParams.enableMaxQP = 1u;
+    enc->nv_cfg.rcParams.maxQP = {30u, 32u, 24u};
+    enc->nv_cfg.rcParams.lowDelayKeyFrameScale = 0u;
 
     if (enc->codec == MD_CODEC_HEVC) {
         auto &hc = enc->nv_cfg.encodeCodecConfig.hevcConfig;
@@ -1269,6 +1280,14 @@ static bool nvenc_try_init(MdWinEncoder *enc) {
     enc->nv_init.tuningInfo = chosen_tuning;
 
     nvenc::NVENCSTATUS st = enc->nv_fn.nvEncInitializeEncoder(enc->nv_enc, &enc->nv_init);
+    if (st != nvenc::NV_ENC_SUCCESS) {
+        /* Retry with optional AQ/QP clamps cleared before ever falling back to MFT. */
+        enc->nv_cfg.rcParams.enableAQ = 0u;
+        enc->nv_cfg.rcParams.aqStrength = 0u;
+        enc->nv_cfg.rcParams.enableMinQP = 0u;
+        enc->nv_cfg.rcParams.enableMaxQP = 0u;
+        st = enc->nv_fn.nvEncInitializeEncoder(enc->nv_enc, &enc->nv_init);
+    }
     if (st != nvenc::NV_ENC_SUCCESS) {
         nvenc_cleanup(enc);
         return false;
@@ -1413,8 +1432,9 @@ static MdStatus nvenc_reconfigure(MdWinEncoder *enc, uint32_t bitrate_kbps, uint
         enc->fps = clamp_fps(fps);
     }
 
+    uint32_t max_kbps = clamp_bitrate_kbps((enc->bitrate_kbps * 3u) / 2u);
     enc->nv_cfg.rcParams.averageBitRate = enc->bitrate_kbps * 1000u;
-    enc->nv_cfg.rcParams.maxBitRate = enc->bitrate_kbps * 1000u;
+    enc->nv_cfg.rcParams.maxBitRate = max_kbps * 1000u;
     enc->nv_cfg.rcParams.vbvBufferSize = compute_vbv_bits(enc->bitrate_kbps, enc->fps);
     enc->nv_cfg.rcParams.vbvInitialDelay = enc->nv_cfg.rcParams.vbvBufferSize;
     enc->nv_init.frameRateNum = enc->fps;

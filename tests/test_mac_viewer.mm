@@ -176,6 +176,7 @@ struct LiveProbeState {
     std::atomic<bool> failed{false};
     std::atomic<uint32_t> frames{0};
     std::atomic<uint32_t> decoded{0};
+    std::atomic<uint32_t> first_idr_bytes{0};
     std::atomic<bool> hw_decode{false};
     std::atomic<uint16_t> width{0};
     std::atomic<uint16_t> height{0};
@@ -199,6 +200,9 @@ static void probe_on_frame(void *ctx,
     LiveProbeState *st = (LiveProbeState *)ctx;
     if (!st) return;
     st->frames.fetch_add(1u, std::memory_order_relaxed);
+    if ((flags & MD_VIDEO_FLAG_KEYFRAME) != 0u && st->first_idr_bytes.load(std::memory_order_relaxed) == 0u) {
+        st->first_idr_bytes.store((uint32_t)len, std::memory_order_relaxed);
+    }
     if (width > 0u) st->width.store(width, std::memory_order_relaxed);
     if (height > 0u) st->height.store(height, std::memory_order_relaxed);
 
@@ -391,9 +395,35 @@ static void run_optional_remote_live_e2e(void) {
     EXPECT_TRUE(cst == MD_OK, "remote viewer connect");
 
     uint64_t first_frame_us = 0u;
+    bool sent_reconfig = false;
+    uint32_t frames_before_reconfig = 0u;
     for (int i = 0; i < 60; ++i) {
-        if (probe.frames.load(std::memory_order_relaxed) > 0u && first_frame_us == 0u) {
+        uint32_t f = probe.frames.load(std::memory_order_relaxed);
+        if (f > 0u && first_frame_us == 0u) {
             first_frame_us = md_now_us() - t0;
+        }
+        /* Simulate full-screen resize reconfigure + mouse sweep mid-stream to prove zero freeze. */
+        if (!sent_reconfig && f >= 3u) {
+            sent_reconfig = true;
+            frames_before_reconfig = f;
+            MdStreamConfig sc;
+            std::memset(&sc, 0, sizeof(sc));
+            sc.target_width = 1920u;
+            sc.target_height = 1080u;
+            sc.target_fps = 120u;
+            sc.max_bitrate_kbps = 28000u;
+            sc.codec = MD_CODEC_HEVC;
+            sc.preset = MD_QUALITY_CRISP_TEXT;
+            sc.hi_dpi = 1u;
+            (void)fc_mac_viewer_session_set_stream_config(sess, &sc);
+        }
+        if (sent_reconfig && (i % 2 == 0)) {
+            MdMouseEvent mev;
+            std::memset(&mev, 0, sizeof(mev));
+            mev.action = MD_MOUSE_MOVE_ABS;
+            mev.x = 20000 + (i * 250);
+            mev.y = 32768;
+            (void)fc_mac_viewer_session_send_mouse(sess, &mev, true);
         }
         if (probe.failed.load(std::memory_order_acquire)) break;
         usleep(50000);
@@ -401,23 +431,28 @@ static void run_optional_remote_live_e2e(void) {
 
     MdTelemetrySnapshot snap;
     fc_mac_viewer_session_get_telemetry(sess, &snap);
-    std::printf("[LIVE_REMOTE_E2E] host=%s platform=%s connected=%d first_frame_ms=%.1f frames=%u decoded=%u hw_decode=%d res=%ux%u rtt_ms=%.2f fps=%.1f path=%d\n",
+    std::printf("[LIVE_REMOTE_E2E] host=%s platform=%s connected=%d first_frame_ms=%.1f idr_kb=%.1f frames=%u post_reconfig=%u decoded=%u hw_decode=%d res=%ux%u rtt_ms=%.2f cap_enc_ms=%.2f fps=%.1f path=%d\n",
                 probe.host_name.c_str(),
                 probe.platform.c_str(),
                 (int)probe.connected.load(),
                 (double)first_frame_us / 1000.0,
+                (double)probe.first_idr_bytes.load() / 1024.0,
                 (unsigned)probe.frames.load(),
+                (unsigned)(probe.frames.load() > frames_before_reconfig ? probe.frames.load() - frames_before_reconfig : 0u),
                 (unsigned)probe.decoded.load(),
                 (int)probe.hw_decode.load(),
                 (unsigned)probe.width.load(),
                 (unsigned)probe.height.load(),
                 (double)snap.rtt_us / 1000.0,
+                (double)snap.capture_encode_us / 1000.0,
                 (double)snap.fps_x10 / 10.0,
                 (int)snap.active_path);
 
     EXPECT_TRUE(probe.connected.load(std::memory_order_acquire), "remote live host connected");
     EXPECT_TRUE(probe.decoded.load(std::memory_order_relaxed) >= 1u, "remote live host decoded real hardware HEVC frames");
     EXPECT_TRUE(probe.hw_decode.load(std::memory_order_relaxed), "remote live host used Apple Silicon hardware decoder");
+    EXPECT_TRUE(sent_reconfig && probe.frames.load(std::memory_order_relaxed) >= frames_before_reconfig + 5u,
+                "remote live host kept streaming smoothly after mid-stream reconfigure + mouse movement");
 
     fc_mac_viewer_session_disconnect(sess);
     fc_mac_viewer_session_destroy(sess);
