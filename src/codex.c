@@ -7263,6 +7263,7 @@ typedef struct AsyncOpTask {
     char method[128];
     char decision[64];
     char option_id[128];
+    char turn_id[128];
     char query[512];
     char send_mode[32];
     char cwd[PATH_MAX];
@@ -8680,6 +8681,9 @@ static void *async_op_thread_main(void *arg) {
         yyjson_mut_val *p = yyjson_mut_obj(pdoc);
         yyjson_mut_doc_set_root(pdoc, p);
         yyjson_mut_obj_add_strcpy(pdoc, p, "threadId", t->id);
+        if (t->turn_id[0] != '\0') {
+            yyjson_mut_obj_add_strcpy(pdoc, p, "lastTurnId", t->turn_id);
+        }
         yyjson_mut_obj_add_bool(pdoc, p, "excludeTurns", true);
         yyjson_mut_obj_add_bool(pdoc, p, "deferGoalContinuation", true);
         bool ok = codex_metadata_action(cx, "thread/fork", p, child_id, sizeof(child_id), err_buf, sizeof(err_buf));
@@ -9394,6 +9398,7 @@ static AsyncOpTask *make_async_task(CodexEngine *cx,
         qval = jstr(root, "q");
     }
     snprintf(t->query, sizeof(t->query), "%s", qval);
+    snprintf(t->turn_id, sizeof(t->turn_id), "%s", jstr(root, "turnId"));
     snprintf(t->send_mode, sizeof(t->send_mode), "%s", jstr(root, "mode"));
     snprintf(t->cwd, sizeof(t->cwd), "%s", jstr(root, "cwd"));
     t->text = cx_dup(jstr(root, "text"));

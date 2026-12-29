@@ -116,10 +116,18 @@ if ($ninjaCmd) {
 } elseif ($VsInstallPath -and (Test-Path (Join-Path $VsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"))) {
     $NinjaDir = Join-Path $VsInstallPath "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 }
-$ExtraPath = @($ClangClDir, $CMakeBinDir, $NinjaDir) | Where-Object { $_ } | Select-Object -Unique
+$NasmDir = ""
+$nasmCmd = Get-Command nasm.exe -ErrorAction SilentlyContinue
+if ($nasmCmd) {
+    $NasmDir = Split-Path $nasmCmd.Source -Parent
+} elseif (Test-Path "C:\Program Files\NASM\nasm.exe") {
+    $NasmDir = "C:\Program Files\NASM"
+}
+$OpenSslAsmFlag = if ($Architecture -eq "amd64" -and -not $NasmDir) { "no-asm" } else { "" }
+$ExtraPath = @($ClangClDir, $CMakeBinDir, $NinjaDir, $NasmDir) | Where-Object { $_ } | Select-Object -Unique
 $ExtraPathStr = $ExtraPath -join ";"
 $HasNinja = [bool]$NinjaDir
-Write-Host "Using arch=$Architecture vcvars=$VsVarsBat clang-cl=$ClangClDir cmake=$CMakeBinDir ninja=$HasNinja"
+Write-Host "Using arch=$Architecture vcvars=$VsVarsBat clang-cl=$ClangClDir cmake=$CMakeBinDir ninja=$HasNinja nasm=$([bool]$NasmDir)"
 
 $DlDir    = Join-Path $WorkDir "dl"
 $ToolsDir = Join-Path $WorkDir "tools"
@@ -331,7 +339,7 @@ call $VsVarsCall >nul
 set "PATH=$JomDir;$PerlDir\perl\bin;$ExtraPathStr;%PATH%"
 set "CL=/FS"
 cd /d "$OpenSslSrc"
-perl Configure $OpenSslTarget no-shared no-tests no-docs no-apps no-legacy no-makedepend --prefix=$OpenSslPrefixFwd --openssldir=$OpenSslPrefixFwd/ssl
+perl Configure $OpenSslTarget $OpenSslAsmFlag no-shared no-tests no-docs no-apps no-legacy no-makedepend --prefix=$OpenSslPrefixFwd --openssldir=$OpenSslPrefixFwd/ssl
 if errorlevel 1 exit /b 1
 jom -j $Jobs build_libs
 if errorlevel 1 exit /b 1

@@ -230,6 +230,9 @@ void ct_work_summary_free(CtWorkSummary *s);
 bool ct_work_summary_read(const char *path, CtWorkSummary *out);
 bool ct_fork_file(const char *path, const char *source_id, const char *title,
                      char out_child[37], char *err_buf, size_t err_cap);
+bool ct_fork_file_at(const char *path, const char *source_id, const char *title,
+                     const char *up_to_turn_key,
+                     char out_child[37], char *err_buf, size_t err_cap);
 
 /* --- String & memory helpers --- */
 
@@ -2545,7 +2548,37 @@ static bool ct_write_all_fd(int fd, const void *data, size_t len) {
     return true;
 }
 
-bool ct_fork_file(const char *path, const char *source_id, const char *title,
+static bool ct_record_starts_user_turn(yyjson_val *r, const char **out_turn_key) {
+    if (out_turn_key) *out_turn_key = "";
+    if (!r || !yyjson_is_obj(r)) return false;
+    if (strcmp(ct_jstr(r, "type"), "user") != 0) return false;
+    if (ct_jbool(r, "isMeta") || ct_jbool(r, "isSidechain")) return false;
+    yyjson_val *msg = yyjson_obj_get(r, "message");
+    yyjson_val *content = (msg && yyjson_is_obj(msg)) ? yyjson_obj_get(msg, "content") : NULL;
+    char *text = ct_claude_text(content);
+    bool has_text = (text && text[0] != '\0');
+    free(text);
+    bool has_media = false;
+    if (!has_text && content && yyjson_is_arr(content)) {
+        size_t idx, max_i;
+        yyjson_val *b;
+        yyjson_arr_foreach(content, idx, max_i, b) {
+            const char *bt = ct_jstr(b, "type");
+            if (ct_str_contains_ci(bt, "image") || ct_str_contains_ci(bt, "audio")) {
+                has_media = true;
+                break;
+            }
+        }
+    }
+    if (!has_text && !has_media) return false;
+    const char *key = ct_jstr(r, "uuid");
+    if (!key[0]) key = ct_jstr(r, "promptId");
+    if (out_turn_key) *out_turn_key = key;
+    return key[0] != '\0';
+}
+
+bool ct_fork_file_at(const char *path, const char *source_id, const char *title,
+                     const char *up_to_turn_key,
                      char out_child[37], char *err_buf, size_t err_cap) {
     struct stat before;
     if (lstat(path, &before) != 0 || !S_ISREG(before.st_mode) || before.st_size == 0) {
@@ -2569,57 +2602,76 @@ bool ct_fork_file(const char *path, const char *source_id, const char *title,
     size_t node_count = 0, node_cap = 0;
     char last_uuid[128] = {0};
     size_t messages = 0;
+    bool has_target_turn = (up_to_turn_key && up_to_turn_key[0] != '\0');
+    bool seen_target_turn = false;
+    bool hit_cut = false;
+    size_t line_idx = 0;
+    size_t cut_line = SIZE_MAX;
 
-    /* Pass 1: collect UUID graph */
+    /* Pass 1: collect UUID graph (stopping before the next user turn when up_to_turn_key is set) */
     char *rbuf = (char *)malloc(65536);
     StrBuf lbuf;
     strbuf_init(&lbuf);
     int64_t pos_file = 0;
-    while (rbuf && pos_file < limit) {
+    while (!hit_cut && rbuf && pos_file < limit) {
         size_t want = 65536;
         if ((int64_t)want > limit - pos_file) want = (size_t)(limit - pos_file);
         ssize_t n = read(fd, rbuf, want);
         if (n <= 0) break;
         pos_file += n;
         size_t pos = 0;
-        while (pos < (size_t)n) {
+        while (!hit_cut && pos < (size_t)n) {
             const char *nl = (const char *)memchr(rbuf + pos, '\n', (size_t)n - pos);
             size_t seg = nl ? (size_t)(nl - (rbuf + pos)) : ((size_t)n - pos);
             if (lbuf.len + seg <= CT_MAX_LINE_BYTES) strbuf_append(&lbuf, rbuf + pos, seg);
             if (nl) {
+                size_t cur_line = line_idx++;
                 if (lbuf.len > 2) {
                     yyjson_doc *doc = yyjson_read(lbuf.data, lbuf.len, 0);
                     if (doc) {
                         yyjson_val *r = yyjson_doc_get_root(doc);
-                        const char *rt = ct_jstr(r, "type");
-                        const char *uid = ct_jstr(r, "uuid");
-                        if (ct_fork_type_ok(rt) && uid[0] && !ct_jbool(r, "isSidechain")) {
-                            ForkNode *fn = ct_fork_find(nodes, node_count, uid);
-                            if (!fn) {
-                                if (node_count >= node_cap) {
-                                    size_t ncap = node_cap ? node_cap * 2 : 64;
-                                    ForkNode *nn = (ForkNode *)realloc(nodes, ncap * sizeof(ForkNode));
-                                    if (nn) {
-                                        nodes = nn;
-                                        node_cap = ncap;
+                        if (has_target_turn) {
+                            const char *tkey = "";
+                            if (ct_record_starts_user_turn(r, &tkey)) {
+                                if (seen_target_turn) {
+                                    cut_line = cur_line;
+                                    hit_cut = true;
+                                } else if (strcmp(tkey, up_to_turn_key) == 0) {
+                                    seen_target_turn = true;
+                                }
+                            }
+                        }
+                        if (!hit_cut) {
+                            const char *rt = ct_jstr(r, "type");
+                            const char *uid = ct_jstr(r, "uuid");
+                            if (ct_fork_type_ok(rt) && uid[0] && !ct_jbool(r, "isSidechain")) {
+                                ForkNode *fn = ct_fork_find(nodes, node_count, uid);
+                                if (!fn) {
+                                    if (node_count >= node_cap) {
+                                        size_t ncap = node_cap ? node_cap * 2 : 64;
+                                        ForkNode *nn = (ForkNode *)realloc(nodes, ncap * sizeof(ForkNode));
+                                        if (nn) {
+                                            nodes = nn;
+                                            node_cap = ncap;
+                                        }
+                                    }
+                                    if (node_count < node_cap) {
+                                        fn = &nodes[node_count++];
+                                        memset(fn, 0, sizeof(*fn));
+                                        fn->old_uuid = ct_strdup(uid);
+                                        char nu[37];
+                                        random_uuid(nu);
+                                        fn->new_uuid = ct_strdup(nu);
                                     }
                                 }
-                                if (node_count < node_cap) {
-                                    fn = &nodes[node_count++];
-                                    memset(fn, 0, sizeof(*fn));
-                                    fn->old_uuid = ct_strdup(uid);
-                                    char nu[37];
-                                    random_uuid(nu);
-                                    fn->new_uuid = ct_strdup(nu);
+                                if (fn) {
+                                    ct_set_str(&fn->parent_uuid, ct_jstr(r, "parentUuid"));
+                                    fn->is_progress = (strcmp(rt, "progress") == 0);
                                 }
-                            }
-                            if (fn) {
-                                ct_set_str(&fn->parent_uuid, ct_jstr(r, "parentUuid"));
-                                fn->is_progress = (strcmp(rt, "progress") == 0);
-                            }
-                            if (strcmp(rt, "progress") != 0) {
-                                snprintf(last_uuid, sizeof(last_uuid), "%s", uid);
-                                messages++;
+                                if (strcmp(rt, "progress") != 0) {
+                                    snprintf(last_uuid, sizeof(last_uuid), "%s", uid);
+                                    messages++;
+                                }
                             }
                         }
                         yyjson_doc_free(doc);
@@ -2650,6 +2702,10 @@ bool ct_fork_file(const char *path, const char *source_id, const char *title,
     random_uuid(out_child);
     char dir[PATH_MAX];
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *bslash = strrchr(path, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
     if (slash) {
         size_t dlen = (size_t)(slash - path);
         if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
@@ -2681,23 +2737,25 @@ bool ct_fork_file(const char *path, const char *source_id, const char *title,
     char now_str[40];
     ct_format_utc_now(now_str);
 
-    /* Pass 2: rewrite rows with fresh UUIDs and parent links */
+    /* Pass 2: rewrite rows with fresh UUIDs and parent links (stopping at cut_line) */
     (void)lseek(fd, 0, SEEK_SET);
     lbuf.len = 0;
     pos_file = 0;
+    line_idx = 0;
     bool write_ok = true;
-    while (write_ok && rbuf && pos_file < limit) {
+    while (write_ok && rbuf && pos_file < limit && line_idx < cut_line) {
         size_t want = 65536;
         if ((int64_t)want > limit - pos_file) want = (size_t)(limit - pos_file);
         ssize_t n = read(fd, rbuf, want);
         if (n <= 0) break;
         pos_file += n;
         size_t pos = 0;
-        while (write_ok && pos < (size_t)n) {
+        while (write_ok && pos < (size_t)n && line_idx < cut_line) {
             const char *nl = (const char *)memchr(rbuf + pos, '\n', (size_t)n - pos);
             size_t seg = nl ? (size_t)(nl - (rbuf + pos)) : ((size_t)n - pos);
             if (lbuf.len + seg <= CT_MAX_LINE_BYTES) strbuf_append(&lbuf, rbuf + pos, seg);
             if (nl) {
+                line_idx++;
                 if (lbuf.len > 2) {
                     yyjson_doc *idoc = yyjson_read(lbuf.data, lbuf.len, 0);
                     if (idoc) {
@@ -2823,4 +2881,9 @@ bool ct_fork_file(const char *path, const char *source_id, const char *title,
     unlink(tmp_path);
 #endif
     return true;
+}
+
+bool ct_fork_file(const char *path, const char *source_id, const char *title,
+                     char out_child[37], char *err_buf, size_t err_cap) {
+    return ct_fork_file_at(path, source_id, title, NULL, out_child, err_buf, err_cap);
 }

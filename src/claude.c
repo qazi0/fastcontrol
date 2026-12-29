@@ -226,6 +226,9 @@ extern void ct_work_summary_free(CtWorkSummary *s);
 extern bool ct_work_summary_read(const char *path, CtWorkSummary *out);
 extern bool ct_fork_file(const char *path, const char *source_id, const char *title,
                             char out_child[37], char *err_buf, size_t err_cap);
+extern bool ct_fork_file_at(const char *path, const char *source_id, const char *title,
+                            const char *up_to_turn_key,
+                            char out_child[37], char *err_buf, size_t err_cap);
 
 /* --- Constants --- */
 
@@ -8236,9 +8239,10 @@ static void *cl_async_op_thread(void *arg) {
             ClaudePref p;
             cl_get_pref(cm, id, &p);
             const char *t0 = (p.title && p.title[0]) ? p.title : (base_title[0] ? base_title : "Chat");
+            const char *turn_key = cl_jstr(v, "turnKey");
             char ftitle[512];
             snprintf(ftitle, sizeof(ftitle), "%s (fork)", t0);
-            ok = ct_fork_file(path, id, ftitle, child, err_buf, sizeof(err_buf));
+            ok = ct_fork_file_at(path, id, ftitle, turn_key, child, err_buf, sizeof(err_buf));
             if (ok) {
                 cl_set_str(&p.title, ftitle);
                 cl_set_str(&p.parent_id, id);

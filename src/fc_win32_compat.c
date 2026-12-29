@@ -1571,29 +1571,35 @@ static int fc_stat_impl(const char *path, struct fc_stat *st, bool follow_links)
     fc_filetime_to_unix(&fad.ftLastWriteTime, &st->st_mtime, &st->st_mtime_nsec);
     fc_filetime_to_unix(&fad.ftCreationTime, &st->st_ctime, NULL);
 
-    /* When following a symlink, refresh target attributes/size/ino via handle if accessible. */
-    if (follow_links && is_reparse) {
+    /* Populate st_dev/st_ino (and symlink target attributes when following links) via handle. */
+    {
+        DWORD open_flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if (!follow_links && is_reparse) {
+            open_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
         HANDLE h = CreateFileW(wpath, 0,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+                               NULL, OPEN_EXISTING, open_flags, NULL);
         if (h != INVALID_HANDLE_VALUE) {
             BY_HANDLE_FILE_INFORMATION info;
             if (GetFileInformationByHandle(h, &info)) {
                 st->st_dev = (uint64_t)info.dwVolumeSerialNumber;
                 st->st_ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
                 st->st_nlink = (short)info.nNumberOfLinks;
-                st->st_size = (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow);
-                fc_filetime_to_unix(&info.ftLastWriteTime, &st->st_mtime, &st->st_mtime_nsec);
-                if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-                    st->st_mode = (unsigned short)(_S_IFDIR | 0755);
-                } else {
-                    unsigned short perms = ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0u)
-                                               ? 0444u
-                                               : 0644u;
-                    if (fc_path_has_exec_ext(path)) {
-                        perms |= 0111u;
+                if (follow_links && is_reparse) {
+                    st->st_size = (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow);
+                    fc_filetime_to_unix(&info.ftLastWriteTime, &st->st_mtime, &st->st_mtime_nsec);
+                    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+                        st->st_mode = (unsigned short)(_S_IFDIR | 0755);
+                    } else {
+                        unsigned short perms = ((info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0u)
+                                                   ? 0444u
+                                                   : 0644u;
+                        if (fc_path_has_exec_ext(path)) {
+                            perms |= 0111u;
+                        }
+                        st->st_mode = (unsigned short)(_S_IFREG | perms);
                     }
-                    st->st_mode = (unsigned short)(_S_IFREG | perms);
                 }
             }
             CloseHandle(h);

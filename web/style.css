@@ -389,8 +389,16 @@ button.sec { min-height: 48px; }
 .steps.open > .steps-sum .chev { transform: rotate(90deg); }
 .steps > .steps-body { display: none; padding-left: 4px; }
 .steps.open > .steps-body { display: block; }
-.foot { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; margin-top: 8px; font-size: var(--t-meta); color: var(--faint); font-variant-numeric: tabular-nums; }
+.foot { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 4px; font-size: var(--t-meta); color: var(--faint); font-variant-numeric: tabular-nums; }
 .foot .err { color: var(--error); }
+.foot-acts { display: inline-flex; align-items: center; gap: 4px; margin-left: -12px; }
+.turn-act { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 44px; min-height: 44px; padding: 0 12px; border-radius: var(--r-sm); font-size: var(--t-meta); font-weight: 500; line-height: 16px; color: var(--muted); transition: background 100ms var(--ease), color 100ms var(--ease); }
+.turn-act.icon-only { width: 44px; padding: 0; }
+.turn-act .ico { width: 16px; height: 16px; flex: none; }
+.turn-act:hover { background: var(--raised); color: var(--ink); }
+.turn-act:active { background: var(--high); color: var(--ink); }
+.turn-act.copied { color: var(--live); }
+.turn-act:disabled { opacity: 0.55; pointer-events: none; }
 .link-btn { display: inline-flex; align-items: center; color: var(--ink); font-weight: 500; font-size: var(--t-body); text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 4px; min-height: 44px; }
 .jump { position: absolute; left: 0; right: 0; display: flex; justify-content: center; pointer-events: none; transform: translateY(-60px); height: 0; z-index: 2; }
 .jump .chip { pointer-events: auto; background: var(--high); color: var(--ink); }

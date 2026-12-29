@@ -1417,6 +1417,56 @@ static void test_claude_native_registry_and_handoff(void) {
         unlink(dup_path);
     }
 
+    /* Verify point-in-time turn fork (ct_fork_file_at) truncates cleanly after target turn */
+    {
+        extern bool ct_fork_file_at(const char *path, const char *source_id, const char *title,
+                                    const char *up_to_turn_key,
+                                    char out_child[37], char *err_buf, size_t err_cap);
+        char multi_path[512];
+        snprintf(multi_path, sizeof(multi_path), "%s/multi-turn-fork.jsonl", dir);
+        const char *multi_jsonl =
+            "{\"type\":\"user\",\"uuid\":\"turn-u1\",\"parentUuid\":null,\"timestamp\":\"2026-12-29T12:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"first question\"}}\n"
+            "{\"type\":\"assistant\",\"uuid\":\"turn-a1\",\"parentUuid\":\"turn-u1\",\"timestamp\":\"2026-12-29T12:00:02.000Z\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"first answer\"}]}}\n"
+            "{\"type\":\"user\",\"uuid\":\"turn-u2\",\"parentUuid\":\"turn-a1\",\"timestamp\":\"2026-12-29T12:01:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"second question\"}}\n"
+            "{\"type\":\"assistant\",\"uuid\":\"turn-a2\",\"parentUuid\":\"turn-u2\",\"timestamp\":\"2026-12-29T12:01:02.000Z\",\"message\":{\"id\":\"m2\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"second answer\"}]}}\n"
+            "{\"type\":\"user\",\"uuid\":\"turn-u3\",\"parentUuid\":\"turn-a2\",\"timestamp\":\"2026-12-29T12:02:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"third question\"}}\n"
+            "{\"type\":\"assistant\",\"uuid\":\"turn-a3\",\"parentUuid\":\"turn-u3\",\"timestamp\":\"2026-12-29T12:02:02.000Z\",\"message\":{\"id\":\"m3\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"third answer\"}]}}\n";
+        CHECK(write_text_file(multi_path, multi_jsonl), "write multi_jsonl failed");
+
+        char child1[37] = {0}, err1[256] = {0};
+        CHECK(ct_fork_file_at(multi_path, "src-multi", "Multi (fork)", "turn-u1",
+                              child1, err1, sizeof(err1)),
+              "ct_fork_file_at(turn-u1) failed");
+        char fork1_path[512];
+        snprintf(fork1_path, sizeof(fork1_path), "%s/%s.jsonl", dir, child1);
+        size_t f1_len = 0;
+        char *f1_json = claude_transcript_parse_file_json(fork1_path, 10, &f1_len);
+        CHECK(f1_json != NULL && f1_len > 0, "parse fork1 jsonl failed");
+        CHECK(strstr(f1_json, "first question") != NULL && strstr(f1_json, "first answer") != NULL,
+              "fork at turn 1 must preserve turn 1 content");
+        CHECK(strstr(f1_json, "second question") == NULL && strstr(f1_json, "third answer") == NULL,
+              "fork at turn 1 must exclude turns after turn 1");
+        CHECK(strstr(f1_json, "\"parentId\":\"src-multi\"") != NULL,
+              "fork at turn 1 must record forkedFrom source session");
+        free(f1_json);
+        unlink(fork1_path);
+
+        char child_full[37] = {0}, err_full[256] = {0};
+        CHECK(ct_fork_file_at(multi_path, "src-multi", "Multi Full (fork)", "turn-u3",
+                              child_full, err_full, sizeof(err_full)),
+              "ct_fork_file_at(turn-u3) failed");
+        char fork3_path[512];
+        snprintf(fork3_path, sizeof(fork3_path), "%s/%s.jsonl", dir, child_full);
+        size_t f3_len = 0;
+        char *f3_json = claude_transcript_parse_file_json(fork3_path, 10, &f3_len);
+        CHECK(f3_json != NULL && f3_len > 0, "parse fork3 jsonl failed");
+        CHECK(strstr(f3_json, "first answer") != NULL && strstr(f3_json, "third answer") != NULL,
+              "fork at last turn must preserve all turns");
+        free(f3_json);
+        unlink(fork3_path);
+        unlink(multi_path);
+    }
+
     claude_registry_free(&reg);
 
     /* Release child process and clean up */

@@ -35,6 +35,7 @@ const I = {
   mac: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
   diff: svg('<path d="M12 3v8M8 7h8M8 17h8M5 21h14"/>'),
   copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 012-2h10"/>'),
+  fork: svg('<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5a6 6 0 01-6 6H6"/>', "sm"),
   share: svg('<path d="M4 12v7a2 2 0 002 2h12a2 2 0 002-2v-7M16 6l-4-4-4 4M12 2v13"/>'),
   download: svg('<path d="M12 3v12M7 10l5 5 5-5M4 16v4h16v-4"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
@@ -1560,8 +1561,10 @@ $("p-new").onclick = () => {
 function activateConcreteProvider(provider) {
   if (!PROVIDERS.includes(provider)) return;
   S.provider = provider;
-  $("provider-switch").innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
-  $("ask").querySelector("span").textContent = "Ask " + providerShortName(provider);
+  const providerSwitch = $("provider-switch");
+  if (providerSwitch) providerSwitch.innerHTML = `<span>${esc(providerName(provider))}</span>${I.down}`;
+  const askSpan = $("ask")?.querySelector("span");
+  if (askSpan) askSpan.textContent = "Ask " + providerShortName(provider);
   for (const c of conns.values()) {
     const cache = c.byProvider[provider] || {};
     c.threads = cache.threads || store.get("threads:" + c.s.id + ":" + provider, []);
@@ -2006,6 +2009,50 @@ document.addEventListener("visibilitychange", () => {
 reducedMotion.addEventListener("change", () => { if (reducedMotion.matches) { show(S.view); revealResponses(performance.now()); } });
 const waitingHTML = () => '<div class="reply-wait" role="status"><span class="thinking">Thinking</span></div>';
 
+function turnLastAssistantText(t) {
+  const items = t?.items || [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it && it.k === "assistant" && typeof it.text === "string" && it.text.trim()) {
+      return it.text.trim();
+    }
+  }
+  return "";
+}
+
+async function forkConversation(source, opts = {}) {
+  if (voiceState.phase !== "idle") {
+    toast("Finish Recording Before Opening A Fork");
+    return false;
+  }
+  const c = conns.get(source.server) || conn();
+  if (!c) return false;
+  const payload = { op: "fork", id: source.id, provider: source.provider };
+  if (opts.turnKey) payload.turnKey = opts.turnKey;
+  if (opts.turnId) payload.turnId = opts.turnId;
+  const result = await c.call(payload, 90000);
+  if (!result.ok) {
+    toast(nice(result.msg));
+    return false;
+  }
+  c.send({ op: "threads", provider: source.provider });
+  const open = () => {
+    if (voiceState.phase !== "idle") {
+      toast("Finish Recording Before Opening This Chat");
+      return;
+    }
+    const reuse = !!S.sheet;
+    if (reuse) closeSheet(true);
+    if (S.provider !== source.provider) selectProvider(source.provider, false);
+    if (reuse) history.replaceState({ view: "thread", sid: source.server, id: result.thread, provider: source.provider }, "");
+    openThread(source.server, result.thread, !reuse);
+  };
+  const stillHere = S.id === source.id && S.sid === source.server && S.provider === source.provider;
+  if (stillHere && (!opts.fromMenu || S.sheet === "menu")) open();
+  else toast("Fork Created", open);
+  return true;
+}
+
 function transcriptClick(e) {
   const t = e.target;
   const retry=t.closest('.image-preview.image-error');
@@ -2014,6 +2061,50 @@ function transcriptClick(e) {
   if (image) { const img = image.querySelector("img"); openSheet("image", { src: image.dataset.image, path: img?.dataset.relayImage, server: img?.dataset.server }); return; }
   if (t.id === "earlier") { t.innerHTML = loadingHTML("Loading Earlier Messages"); t.disabled = true; conn().send({ op: "more", id: S.id }); return; }
   if (t.classList.contains("copy")) { copyText(t.parentElement.querySelector("code").textContent); return; }
+  const copyBtn = t.closest("[data-copy-turn]");
+  if (copyBtn) {
+    const turnEl = copyBtn.closest(".turn");
+    const key = copyBtn.dataset.copyTurn || turnEl?.dataset.key || "";
+    const turnData = S.turns.find((v) => v.key === key || v.originalKey === key);
+    let text = turnLastAssistantText(turnData);
+    if (!text && turnEl) {
+      const proses = turnEl.querySelectorAll(".prose");
+      for (let i = proses.length - 1; i >= 0; i--) {
+        const s = (proses[i].innerText || proses[i].textContent || "").trim();
+        if (s) { text = s; break; }
+      }
+    }
+    if (text) {
+      copyText(text);
+      copyBtn.classList.add("copied");
+      copyBtn.innerHTML = I.check;
+      clearTimeout(copyBtn._copyTimer);
+      copyBtn._copyTimer = setTimeout(() => {
+        if (copyBtn.isConnected) {
+          copyBtn.classList.remove("copied");
+          copyBtn.innerHTML = I.copy;
+        }
+      }, 1500);
+    }
+    return;
+  }
+  const forkBtn = t.closest("[data-fork-turn]");
+  if (forkBtn) {
+    if (forkBtn.disabled) return;
+    const source = { server: S.sid, id: S.id, provider: S.provider };
+    const turnKey = forkBtn.dataset.forkTurn || "";
+    const turnId = forkBtn.dataset.forkTurnId || "";
+    const prevHTML = forkBtn.innerHTML;
+    forkBtn.disabled = true;
+    forkBtn.innerHTML = loadingHTML("Forking");
+    forkConversation(source, { turnKey, turnId }).then((ok) => {
+      if (!ok && forkBtn.isConnected) {
+        forkBtn.disabled = false;
+        forkBtn.innerHTML = prevHTML;
+      }
+    });
+    return;
+  }
   const tog = t.closest("[data-tog]");
   if (tog) {
     const box = tog.parentElement, k = tog.dataset.tog;
@@ -2136,6 +2227,24 @@ function turnHTML(t, animate = false) {
   });
   flush();
   const foot = [];
+  if (!running) {
+    const turnRef = t.originalKey || t.key || "";
+    const turnId = t.turnId || "";
+    const copyable = typeof turnLastAssistantText === "function" ? turnLastAssistantText(t) : "";
+    const canForkChat = !S.meta?.readOnly && !t.agentParent;
+    const turnsList = Array.isArray(S.turns) ? S.turns : [];
+    const supportsPointFork = S.provider === "claude" || (S.provider === "codex" && !!turnId);
+    const isLastTurn = turnsList.length > 0 && turnsList[turnsList.length - 1]?.key === t.key;
+    const actions = [];
+    if (copyable && I?.copy) {
+      actions.push(`<button type="button" class="turn-act icon-only" data-copy-turn="${esc(turnRef)}" aria-label="Copy Message" title="Copy Message">${I.copy}</button>`);
+    }
+    if (canForkChat && I?.fork && (supportsPointFork || isLastTurn)) {
+      const forkTitle = supportsPointFork && !isLastTurn ? "Fork Chat From This Turn" : "Fork Chat";
+      actions.push(`<button type="button" class="turn-act" data-fork-turn="${esc(turnRef)}"${turnId ? ` data-fork-turn-id="${esc(turnId)}"` : ""} aria-label="${esc(forkTitle)}" title="${esc(forkTitle)}">${I.fork}<span>Fork</span></button>`);
+    }
+    if (actions.length) foot.push(`<span class="foot-acts">${actions.join("")}</span>`);
+  }
   if (!running && t.durationMs >= 500) foot.push(`<span>Worked For ${dur(t.durationMs)}</span>`);
   if (t.status === "interrupted") foot.push('<span class="err">Stopped</span>');
   if (t.status === "failed" || t.error) foot.push(`<span class="err">${esc(t.error || "Failed")}</span>`);
@@ -4093,7 +4202,7 @@ const SHEETS = {
     const m = S.meta || {}, { used, max, known } = contextMetrics(m);
     const t = findThread(S.sid, S.id);
     sh.innerHTML = `<div class="grip"></div>` +
-      (!m.readOnly ? mi("rename", I.edit, "Rename Chat") + mi("fork", I.copy, "Fork Chat") : "") +
+      (!m.readOnly ? mi("rename", I.edit, "Rename Chat") + mi("fork", I.fork, "Fork Chat") : "") +
       mi("diff", I.diff, "View Latest Changes") +
       mi("compact", I.squash, "Compact Context", known ? `${Math.round((used || 0) / max * 100)}% Used` : "") +
       (m.mode !== "live" && canWake(m, S.provider) ? mi("wake", I.mac, wakeActionLabel(m, S.provider)) : "") +
@@ -4110,20 +4219,10 @@ const SHEETS = {
       if(act==='agents'){openSheet('agents',{server:S.sid,parent:S.id,provider:S.provider});return;}
       if(act==='panel'){window.openPanel(S.sid,true);return;}
       if(act==='fork'){
-        if(voiceState.phase!=='idle'){toast('Finish Recording Before Opening A Fork');return;}
         const source={server:S.sid,id:S.id,provider:S.provider};
         b.disabled=true;b.innerHTML=loadingHTML('Creating Fork');
-        const result=await c.call({op:'fork',id:source.id,provider:source.provider},90000);
-        if(!result.ok){if(b.isConnected){b.disabled=false;b.innerHTML=`${I.copy}<span class="txt">Fork Chat</span>`;}toast(nice(result.msg));return;}
-        c.send({op:'threads',provider:source.provider});
-        const open=()=>{
-          if(voiceState.phase!=='idle'){toast('Finish Recording Before Opening This Chat');return;}
-          const reuse=!!S.sheet;if(reuse)closeSheet(true);
-          if(S.provider!==source.provider)selectProvider(source.provider,false);
-          if(reuse)history.replaceState({view:'thread',sid:source.server,id:result.thread,provider:source.provider},'');
-          openThread(source.server,result.thread,!reuse);
-        };
-        if(S.sheet==='menu' && S.id===source.id && S.sid===source.server && S.provider===source.provider)open();else toast('Fork Created',open);
+        const ok=await forkConversation(source,{fromMenu:true});
+        if(!ok && b.isConnected){b.disabled=false;b.innerHTML=`${I.fork}<span class="txt">Fork Chat</span>`;}
         return;
       }
       if (act === "diff") { openSheet("diff", {}); c.send({ op: "diff", id: S.id, key: "" }); return; }
