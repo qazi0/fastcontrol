@@ -427,3 +427,71 @@ test("macOS desktop client exposes Open Live Screen on right rail, Open In Full 
   assert.doesNotMatch(selfH.part("act"), /Open Live Screen/);
   assert.doesNotMatch(selfH.part("ctl"), /Open In Full Screen|Cursor Highlight|Sync Clipboard/);
 });
+
+test("Home Running holds recently finished sessions briefly without duplicating Recent before gliding them out", () => {
+  const timers = [];
+  let nextTimerId = 1;
+  const elements = {};
+  const get = (id) => (elements[id] ||= element(id));
+  const threads = [
+    { id: "t1", title: "Active Session", running: true, turnAt: 50, recency: 50, cwd: "/p/app", origin: "app" },
+    { id: "t2", title: "Older Recent", running: false, recency: 20, cwd: "/p/app", origin: "app" },
+  ];
+  const conn = {
+    s: { id: "m1", name: "Work Mac", url: "http://127.0.0.1:8787" },
+    ok: true,
+    state: "on",
+    byProvider: { codex: { threads } },
+    threads,
+  };
+  const S = { view: "home", servers: [conn.s], machine: "m1", provider: "codex", agentFilter: "all", recentLimit: 6, query: "", searchRemote: [], pinnedClosed: false, cliOpen: false };
+  const ctx = vm.createContext({
+    Map, Set, Date, Math, JSON, Number, String, Object, Array, RegExp, Error,
+    S, conns: new Map([["m1", conn]]), PROVIDERS: ["codex", "claude", "antigravity", "grok"],
+    $: get, I: { down: "v", chev: ">", folder: "F", qr: "Q" }, Native: null,
+    esc: (s) => String(s ?? ""), base: (p) => p.split("/").pop(), ago: () => "1m", dur: () => "5s",
+    cleanThreadText: (s) => String(s || ""), providerName: (p) => p, providerLogoSVG: () => "",
+    serverName: () => "Work Mac", renderMachines() {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+    scheduleRender: () => ctx.renderHome(),
+    allThreads: () => threads.map((t) => ({ ...t, sid: "m1", provider: "codex" })),
+    threadRow: (t) => `<button class="row" data-id="${t.id}">${t.title}</button>`,
+    nativeGroupRow: () => "",
+    threadMatchesQuery: () => false,
+    loadingHTML: (s) => s,
+    store: { set() {} },
+  });
+  ctx.window = ctx;
+  const start = appSource.indexOf("function homeRunningKey(");
+  const end = appSource.indexOf('$("home-list").addEventListener(');
+  vm.runInContext(appSource.slice(start, end), ctx);
+
+  // 1. Initially Active Session is in Running, Older Recent in Recent.
+  ctx.renderHome();
+  let html = get("home-list").innerHTML;
+  assert.match(html, /home-running-wrap[\s\S]*Active Session[\s\S]*home-below-running[\s\S]*Older Recent/);
+
+  // 2. Active Session finishes -> calmly held in Running (is-held, no live dot) and NOT duplicated in Recent.
+  threads[0].running = false;
+  ctx.renderHome();
+  html = get("home-list").innerHTML;
+  assert.match(html, /class="panel-row is-held"[^>]*data-run-key="m1:codex:t1"/);
+  assert.equal((html.match(/Active Session/g) || []).length, 1);
+
+  // 3. Fade timer fires -> enters soft settling opacity.
+  const fade = timers.find((t) => !t.cleared && t.ms === 1500);
+  assert.ok(fade);
+  fade.fn();
+  html = get("home-list").innerHTML;
+  assert.match(html, /class="panel-row is-held is-settling"/);
+
+  // 4. Drop timer fires -> moves cleanly out of Running into Recent.
+  const drop = timers.find((t) => !t.cleared && t.ms === 1800);
+  assert.ok(drop);
+  drop.fn();
+  html = get("home-list").innerHTML;
+  assert.doesNotMatch(html, /home-running-wrap/);
+  assert.match(html, /home-below-running[\s\S]*Active Session/);
+});

@@ -517,7 +517,7 @@ class Conn {
           this.pendingHomeSync.clear();
           scheduleRender();
         }
-      }, 160);
+      }, 260);
     }
     for (const p of enabled) {
       if (skipInitial && p === skipInitial && !this.byProvider?.[p]?.threads) {
@@ -1240,21 +1240,29 @@ function threadRow(t, { project = true, showOrigin = false, bodyMatch = false, c
   return `<button class="row" data-sid="${t.sid}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"><div class="main"><div class="t">${esc(label)}</div>` +
     `<div class="s">${bits.join("")}${msg}</div></div><div class="row-meta"><span class="when">${ago(t.recency)}</span>${modelHTML}</div>${chevron ? `<span class="row-chev">${I.chev}</span>` : ""}</button>`;
 }
-function homeRunningRowHTML(t) {
+function homeRunningKey(t) {
+  return `${t.sid || ""}:${t.provider || "codex"}:${t.id || ""}`;
+}
+function homeRunningRowHTML(t, opts = {}) {
   const multi = S.servers.length > 1 && S.machine === "all";
   const prov = t.provider || "codex";
   const title = cleanThreadText(t.displayTitle) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Untitled";
   const working = Number(t.swarmWorking) || 0;
   const place = t.cwd ? base(t.cwd) : "";
-  const livePart = t.hasSwarm
-    ? `<span class="panel-sub-live"><span class="dot"></span>${working ? `Swarm, ${working} Working` : "Swarm"}</span>`
-    : t.attention
-      ? ""
-      : `<span class="panel-sub-live"><span class="dot"></span>${t.turnAt ? `<span data-since="${t.turnAt}">${dur(Date.now() - t.turnAt)}</span>` : "Running"}</span>`;
+  const held = !!opts.held;
+  const fading = !!opts.fading;
+  const livePart = held
+    ? ""
+    : t.hasSwarm
+      ? `<span class="panel-sub-live"><span class="dot"></span>${working ? `Swarm, ${working} Working` : "Swarm"}</span>`
+      : t.attention
+        ? ""
+        : `<span class="panel-sub-live"><span class="dot"></span>${t.turnAt ? `<span data-since="${t.turnAt}">${dur(Date.now() - t.turnAt)}</span>` : "Running"}</span>`;
   const metaBits = [place, multi ? serverName(t.sid) : ""].filter(Boolean);
   if (!metaBits.length && !livePart) metaBits.push(providerName(prov));
   const sub = `${livePart}${metaBits.length ? `<span class="panel-sub-sep">${esc(metaBits.join(", "))}</span>` : ""}`;
-  return `<button type="button" class="panel-row" data-sid="${esc(t.sid)}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"${t.hasSwarm ? ' data-swarm="1"' : ""}>${providerLogoSVG(prov)}<span class="panel-copy"><span class="panel-title">${esc(title)}</span><span class="panel-sub panel-sub-row">${sub}</span></span>${t.attention ? '<span class="badge need">Needs You</span>' : ""}${I.chev}</button>`;
+  const cls = `panel-row${held ? " is-held" : ""}${fading ? " is-settling" : ""}`;
+  return `<button type="button" class="${cls}" data-run-key="${esc(homeRunningKey(t))}" data-sid="${esc(t.sid)}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"${t.hasSwarm ? ' data-swarm="1"' : ""}>${providerLogoSVG(prov)}<span class="panel-copy"><span class="panel-title">${esc(title)}</span><span class="panel-sub panel-sub-row">${sub}</span></span>${!held && t.attention ? '<span class="badge need">Needs You</span>' : ""}${I.chev}</button>`;
 }
 function projectsOf(threads, withDB, excluded = new Set(), filter = null) {
   const by = new Map();
@@ -1302,7 +1310,24 @@ function recentFilterHTML() {
   return `<button type="button" class="sec-filter" data-open-agent-filter aria-haspopup="dialog" aria-label="Filter Recent By Agent">${providerLogoSVG(filter, "agent-ico xs")}<span>${esc(label)}</span>${I.down}</button>`;
 }
 
-let lastHomeListEl = null, lastHomeListHtml = "";
+const HOME_RUNNING_HOLD_MS = 1500;
+const HOME_RUNNING_FADE_MS = 300;
+const homeRunningHold = new Map();
+const homeJustSettled = new Set();
+let homeRunningMachine = "";
+let lastHomeListEl = null, lastHomeListHtml = "", lastHomeMachine = "";
+let prevHomeRunningKeys = new Set(), hadHomeRunningWrap = false;
+function clearHomeRunningHold() {
+  for (const entry of homeRunningHold.values()) {
+    if (entry.fadeTimer) clearTimeout(entry.fadeTimer);
+    if (entry.dropTimer) clearTimeout(entry.dropTimer);
+  }
+  homeRunningHold.clear();
+  homeJustSettled.clear();
+}
+function prefersReducedMotion() {
+  try { return !!window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches; } catch { return false; }
+}
 function hasPendingHomeSync() {
   for (const [id, c] of conns) {
     if (S.machine !== "all" && S.machine !== id) continue;
@@ -1312,9 +1337,71 @@ function hasPendingHomeSync() {
 }
 function paintHomeList(list, html) {
   if (lastHomeListEl === list && lastHomeListHtml === html) return;
+  const sameSurface = lastHomeListEl === list && !!lastHomeListHtml && lastHomeMachine === (S.machine || "") && !S.query;
+  const canAnimate = sameSurface && typeof requestAnimationFrame === "function" && typeof list.querySelector === "function" && !prefersReducedMotion();
+  let prevBelowTop = null;
+  if (canAnimate) {
+    const prevBelow = list.querySelector(".home-below-running");
+    if (prevBelow && typeof prevBelow.getBoundingClientRect === "function") {
+      prevBelowTop = prevBelow.getBoundingClientRect().top;
+    }
+  }
+  const prevKeys = sameSurface ? new Set(prevHomeRunningKeys) : new Set();
+  const prevHadWrap = sameSurface && hadHomeRunningWrap;
+
   lastHomeListEl = list;
   lastHomeListHtml = html;
+  lastHomeMachine = S.machine || "";
   list.innerHTML = html;
+
+  const nextKeys = new Set();
+  const runWrap = typeof list.querySelector === "function" ? list.querySelector(".home-running-wrap") : null;
+  if (runWrap && typeof runWrap.querySelectorAll === "function") {
+    for (const row of runWrap.querySelectorAll("[data-run-key]")) {
+      const k = row.dataset?.runKey;
+      if (k) {
+        nextKeys.add(k);
+        if (canAnimate && !prevKeys.has(k)) row.classList.add("home-run-enter");
+      }
+    }
+    if (canAnimate && !prevHadWrap) runWrap.classList.add("home-sec-enter");
+  }
+  prevHomeRunningKeys = nextKeys;
+  hadHomeRunningWrap = !!runWrap;
+
+  if (canAnimate && homeJustSettled.size && typeof list.querySelectorAll === "function") {
+    const below = list.querySelector(".home-below-running");
+    if (below) {
+      for (const row of below.querySelectorAll(".row[data-id]")) {
+        const rk = `${row.dataset.sid || ""}:${row.dataset.provider || "codex"}:${row.dataset.id || ""}`;
+        if (homeJustSettled.has(rk)) row.classList.add("home-recent-arrive");
+      }
+    }
+  }
+  homeJustSettled.clear();
+
+  if (canAnimate && prevBelowTop != null) {
+    const nextBelow = list.querySelector(".home-below-running");
+    if (nextBelow && typeof nextBelow.getBoundingClientRect === "function") {
+      const nextBelowTop = nextBelow.getBoundingClientRect().top;
+      const deltaY = prevBelowTop - nextBelowTop;
+      if (Math.abs(deltaY) >= 4 && Math.abs(deltaY) <= 420) {
+        nextBelow.style.transition = "none";
+        nextBelow.style.transform = `translateY(${deltaY}px)`;
+        void nextBelow.offsetHeight;
+        requestAnimationFrame(() => {
+          nextBelow.style.transition = "transform 280ms cubic-bezier(0.05, 0.7, 0.1, 1)";
+          nextBelow.style.transform = "translateY(0)";
+          const cleanup = () => {
+            nextBelow.style.transition = "";
+            nextBelow.style.transform = "";
+          };
+          nextBelow.addEventListener("transitionend", cleanup, { once: true });
+          setTimeout(cleanup, 340);
+        });
+      }
+    }
+  }
 }
 
 function renderHome() {
@@ -1357,12 +1444,66 @@ function renderHome() {
   }
 
   // Running merges Needs You + active sessions across ALL providers and ignores the Recent filter.
-  const activeAll = allProvThreads
-    .filter((t) => (t.attention || t.running) && (t.origin !== "cli" || t.attention))
-    .sort((a, b) => Number(!!b.attention) - Number(!!a.attention) || ((b.turnAt || b.recency || 0) - (a.turnAt || a.recency || 0)));
+  // Hold recently-finished sessions briefly in Running before gliding them into Recent so rapid step
+  // transitions never bounce or flicker the top of Home.
+  if (homeRunningMachine !== (S.machine || "")) {
+    clearHomeRunningHold();
+    homeRunningMachine = S.machine || "";
+  }
+  const liveActive = allProvThreads
+    .filter((t) => (t.attention || t.running) && (t.origin !== "cli" || t.attention));
+  const liveByKey = new Map(liveActive.map((t) => [homeRunningKey(t), t]));
+  const allByKey = new Map(allProvThreads.map((t) => [homeRunningKey(t), t]));
+  const useCalmHold = typeof requestAnimationFrame === "function" && !prefersReducedMotion();
+
+  for (const [k, t] of liveByKey) {
+    const prev = homeRunningHold.get(k);
+    if (prev) {
+      if (prev.fadeTimer) { clearTimeout(prev.fadeTimer); prev.fadeTimer = 0; }
+      if (prev.dropTimer) { clearTimeout(prev.dropTimer); prev.dropTimer = 0; }
+    }
+    homeRunningHold.set(k, { thread: t, active: true, fading: false, fadeTimer: 0, dropTimer: 0 });
+  }
+  for (const [k, entry] of [...homeRunningHold.entries()]) {
+    if (liveByKey.has(k)) continue;
+    const settled = allByKey.get(k);
+    if (!useCalmHold || !settled || !conns.get(settled.sid)?.ok) {
+      if (entry.fadeTimer) clearTimeout(entry.fadeTimer);
+      if (entry.dropTimer) clearTimeout(entry.dropTimer);
+      homeRunningHold.delete(k);
+      continue;
+    }
+    entry.thread = { ...settled, running: false, attention: false };
+    entry.active = false;
+    if (!entry.dropTimer) {
+      entry.fadeTimer = setTimeout(() => {
+        const cur = homeRunningHold.get(k);
+        if (!cur || cur.active) return;
+        cur.fadeTimer = 0;
+        cur.fading = true;
+        if (S.view === "home") scheduleRender();
+      }, HOME_RUNNING_HOLD_MS);
+      entry.dropTimer = setTimeout(() => {
+        const cur = homeRunningHold.get(k);
+        if (!cur || cur.active) return;
+        if (cur.fadeTimer) clearTimeout(cur.fadeTimer);
+        homeRunningHold.delete(k);
+        homeJustSettled.add(k);
+        if (S.view === "home") scheduleRender();
+      }, HOME_RUNNING_HOLD_MS + HOME_RUNNING_FADE_MS);
+    }
+  }
+
+  const heldKeys = new Set(homeRunningHold.keys());
+  const activeEntries = [...homeRunningHold.values()]
+    .sort((a, b) =>
+      Number(!!(b.active && b.thread.attention)) - Number(!!(a.active && a.thread.attention)) ||
+      Number(!!b.active) - Number(!!a.active) ||
+      ((b.thread.turnAt || b.thread.recency || 0) - (a.thread.turnAt || a.thread.recency || 0))
+    );
   const cliRunning = filteredThreads.filter((t) => t.running && !t.attention && t.origin === "cli").sort((a, b) => (b.turnAt || 0) - (a.turnAt || 0));
   const pinned = filteredThreads.filter((t) => t.pinned);
-  const recent = filteredThreads.filter((t) => !t.running && !t.attention && t.origin !== "cli").sort((a, b) => (b.recency || 0) - (a.recency || 0));
+  const recent = filteredThreads.filter((t) => !t.running && !t.attention && !heldKeys.has(homeRunningKey(t)) && t.origin !== "cli").sort((a, b) => (b.recency || 0) - (a.recency || 0));
   const cliThreads = filteredThreads.filter((t) => !t.attention && t.origin === "cli").sort((a, b) => (Number(!!b.running) - Number(!!a.running)) || ((b.recency || 0) - (a.recency || 0)));
 
   const nativeGroups = window.nativeGroupsFor?.(filter) || [];
@@ -1409,50 +1550,52 @@ function renderHome() {
   const shownProjects = S.showAllProjects ? userProjectCards : userProjectCards.slice(0, HOME_PROJECTS_LIMIT);
   const shownCliProjects = S.showAllCliProjects ? cliProjectCards : cliProjectCards.slice(0, HOME_PROJECTS_LIMIT);
 
-  let h = "";
-  if (activeAll.length) {
-    h += `<div class="sec">Running</div><div class="group">${activeAll.map(homeRunningRowHTML).join("")}</div>`;
+  let runHtml = "";
+  if (activeEntries.length) {
+    runHtml = `<div class="home-running-wrap"><div class="sec">Running</div><div class="group">${activeEntries.map((e) => homeRunningRowHTML(e.thread, { held: !e.active, fading: e.fading })).join("")}</div></div>`;
   }
+  let belowHtml = "";
   if (recent.length || filter !== "all") {
-    h += `<div class="sec with-filter"><span>Recent</span>${recentFilterHTML()}</div>`;
+    belowHtml += `<div class="sec with-filter"><span>Recent</span>${recentFilterHTML()}</div>`;
     if (recent.length) {
       const shownRecent = recent.slice(0, S.recentLimit);
-      h += `<div class="group">${window.sessionTreeRows ? sessionTreeRows(shownRecent, filteredThreads, { chevron: true }) : shownRecent.map((t) => threadRow(t, { chevron: true })).join("")}` +
+      belowHtml += `<div class="group">${window.sessionTreeRows ? sessionTreeRows(shownRecent, filteredThreads, { chevron: true }) : shownRecent.map((t) => threadRow(t, { chevron: true })).join("")}` +
         (recent.length > S.recentLimit ? `<button class="show-more" data-x="recent">Show More</button>` : "") + "</div>";
     } else {
-      h += `<div class="empty"><b>No ${esc(providerName(filter))} Chats</b>Switch the filter to All Agents or start a new chat.</div>`;
+      belowHtml += `<div class="empty"><b>No ${esc(providerName(filter))} Chats</b>Switch the filter to All Agents or start a new chat.</div>`;
     }
   }
   if (userProjectCards.length) {
-    h += `<div class="sec">Projects</div><div class="group">` +
+    belowHtml += `<div class="sec">Projects</div><div class="group">` +
       shownProjects.map(projectCardHTML).join("") +
       (userProjectCards.length > HOME_PROJECTS_LIMIT ? `<button class="show-more" data-x="projects">${S.showAllProjects ? "Show Fewer" : `Show All ${userProjectCards.length} Projects`}</button>` : "") + "</div>";
   }
   if (nativeManual.length) {
-    h += `<div class="sec">Groups</div><div class="group">${nativeManual.map((group) => nativeGroupRow(group)).join("")}</div>`;
+    belowHtml += `<div class="sec">Groups</div><div class="group">${nativeManual.map((group) => nativeGroupRow(group)).join("")}</div>`;
   }
   if (pinned.length) {
-    h += `<button class="sec ${S.pinnedClosed ? "closed" : ""}" data-x="pinned">Pinned${I.down}</button>`;
-    if (!S.pinnedClosed) h += `<div class="group">${pinned.map((t) => threadRow(t, { chevron: true })).join("")}</div>`;
+    belowHtml += `<button class="sec ${S.pinnedClosed ? "closed" : ""}" data-x="pinned">Pinned${I.down}</button>`;
+    if (!S.pinnedClosed) belowHtml += `<div class="group">${pinned.map((t) => threadRow(t, { chevron: true })).join("")}</div>`;
   }
   if (cliThreads.length || cliProjectCards.length) {
     const cliSummaryParts = [];
     if (cliThreads.length) cliSummaryParts.push(`${cliThreads.length} ${cliThreads.length === 1 ? "Chat" : "Chats"}`);
     if (cliProjectCards.length) cliSummaryParts.push(`${cliProjectCards.length} ${cliProjectCards.length === 1 ? "Project" : "Projects"}`);
     const cliRunBadge = cliRunning.length ? `<span class="badge run"><span class="dot"></span>${cliRunning.length} Running</span>` : "";
-    h += `<button type="button" class="sec ${S.cliOpen ? "" : "closed"}" data-x="cli">CLI And Automated<span class="n">${cliSummaryParts.join(", ")}</span>${cliRunBadge}${I.down}</button>`;
+    belowHtml += `<button type="button" class="sec ${S.cliOpen ? "" : "closed"}" data-x="cli">CLI And Automated<span class="n">${cliSummaryParts.join(", ")}</span>${cliRunBadge}${I.down}</button>`;
     if (S.cliOpen) {
       if (cliProjectCards.length) {
-        h += `<div class="sub-sec">CLI Projects</div><div class="group">` +
+        belowHtml += `<div class="sub-sec">CLI Projects</div><div class="group">` +
           shownCliProjects.map(projectCardHTML).join("") +
           (cliProjectCards.length > HOME_PROJECTS_LIMIT ? `<button class="show-more" data-x="cli-projects">${S.showAllCliProjects ? "Show Fewer" : `Show All ${cliProjectCards.length} Projects`}</button>` : "") + "</div>";
       }
       if (cliThreads.length) {
-        h += `<div class="sub-sec">CLI Chats</div><div class="group">${window.sessionTreeRows ? sessionTreeRows(cliThreads.slice(0, S.cliRecentLimit), filteredThreads, { chevron: true }) : cliThreads.slice(0, S.cliRecentLimit).map((t) => threadRow(t, { chevron: true })).join("")}` +
+        belowHtml += `<div class="sub-sec">CLI Chats</div><div class="group">${window.sessionTreeRows ? sessionTreeRows(cliThreads.slice(0, S.cliRecentLimit), filteredThreads, { chevron: true }) : cliThreads.slice(0, S.cliRecentLimit).map((t) => threadRow(t, { chevron: true })).join("")}` +
           (cliThreads.length > S.cliRecentLimit ? `<button class="show-more" data-x="cli-recent">Show More</button>` : "") + "</div>";
       }
     }
   }
+  let h = runHtml + (belowHtml ? `<div class="home-below-running">${belowHtml}</div>` : "");
   if (!allProvThreads.length && !userProjectCards.length) {
     const c = [...conns.values()].find((c) => S.machine === "all" || c.s.id === S.machine);
     h = `<div class="empty"><b>${c && c.state === "rejected" ? "Pairing Rejected" : "Waiting For Your Computer"}</b>${c && c.state === "rejected" ? "The token was refused. Pair again with the link the relay prints." : `Make sure fastcontrol is running and ${Native?.clientPlatform?.() === "macos" ? "this Mac" : "this phone"} can reach it.`}</div>`;

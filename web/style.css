@@ -1138,6 +1138,27 @@ pre code { background: none !important; padding: 0 !important; font-size: inheri
   .swarm-steer { padding-left: 24px; padding-right: 24px; }
 }
 
+/* Calm Running / Recent Home transitions (DESIGN.md 240-280ms enter/exit curves) */
+.home-running-wrap, .home-below-running { will-change: transform, opacity; }
+.home-running-wrap .panel-row { transition: opacity 260ms var(--ease-out), background-color 100ms var(--ease); }
+.home-running-wrap .panel-row.is-held { opacity: 0.82; }
+.home-running-wrap .panel-row.is-settling { opacity: 0.35; }
+.home-sec-enter { animation: home-sec-enter 260ms var(--ease-in) both; }
+.home-run-enter { animation: home-run-enter 280ms var(--ease-in) both; }
+.home-recent-arrive { animation: home-recent-arrive 280ms var(--ease-in) both; }
+@keyframes home-sec-enter {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes home-run-enter {
+  from { opacity: 0; transform: translateY(-8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes home-recent-arrive {
+  from { opacity: 0.35; }
+  to { opacity: 1; }
+}
+
 /* Loops stop while the page is hidden or Live Screen covers it. */
 html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
