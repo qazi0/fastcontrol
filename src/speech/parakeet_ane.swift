@@ -32,6 +32,7 @@ private func findModelDirectory(explicit: String?) -> URL? {
         candidates.append(URL(fileURLWithPath: explicit))
     }
     let home = fm.homeDirectoryForCurrentUser
+    candidates.append(home.appendingPathComponent(".fastcontrol/models/parakeet-ultra"))
     candidates.append(home.appendingPathComponent("Library/Application Support/LightDesk/models/parakeet-ultra"))
     candidates.append(home.appendingPathComponent("Library/Application Support/MachDesk/models/parakeet-ultra"))
     candidates.append(home.appendingPathComponent("Library/Application Support/FluidAudio/Models/parakeet-ultra"))

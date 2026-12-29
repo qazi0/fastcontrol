@@ -604,11 +604,64 @@ static bool resolve_freefall_paths(char *out_python,
     }
 
     char py_cand[512];
-    std::snprintf(py_cand, sizeof(py_cand), "%s/dev/projects/freefall/.venv/bin/python", home);
-    if (access(py_cand, X_OK) != 0) {
+    bool found_py = false;
+    const char *env_py = std::getenv("FASTCONTROL_FREEFALL_PYTHON");
+    if (env_py && env_py[0] != '\0' && access(env_py, X_OK) == 0) {
+        copy_cstr(out_python, py_cap, env_py);
+        found_py = true;
+    }
+    if (!found_py) {
+        static const char *const kRelVenvs[] = {
+            ".fastcontrol/freefall/.venv/bin/python",
+            ".local/share/freefall/.venv/bin/python",
+            "dev/projects/freefall/.venv/bin/python",
+        };
+        for (size_t i = 0u; i < sizeof(kRelVenvs) / sizeof(kRelVenvs[0]); ++i) {
+            int n = std::snprintf(py_cand, sizeof(py_cand), "%s/%s", home, kRelVenvs[i]);
+            if (n > 0 && (size_t)n < sizeof(py_cand) && access(py_cand, X_OK) == 0) {
+                copy_cstr(out_python, py_cap, py_cand);
+                found_py = true;
+                break;
+            }
+        }
+    }
+    if (!found_py) {
+        const char *path_env = std::getenv("PATH");
+        if (path_env && path_env[0] != '\0') {
+            const char *p = path_env;
+            while (*p != '\0' && !found_py) {
+                const char *colon = std::strchr(p, ':');
+                size_t dlen = colon ? (size_t)(colon - p) : std::strlen(p);
+                if (dlen > 0u && dlen < 440u) {
+                    char ff_bin[512];
+                    int n = std::snprintf(ff_bin, sizeof(ff_bin), "%.*s/freefall", (int)dlen, p);
+                    if (n > 0 && (size_t)n < sizeof(ff_bin) && access(ff_bin, X_OK) == 0) {
+                        char resolved[PATH_MAX];
+                        const char *target = realpath(ff_bin, resolved) ? resolved : ff_bin;
+                        const char *slash = std::strrchr(target, '/');
+                        if (slash && slash > target) {
+                            size_t dir_len = (size_t)(slash - target);
+                            static const char *const kPyNames[] = { "python", "python3" };
+                            for (size_t k = 0u; k < 2u; ++k) {
+                                int pn = std::snprintf(py_cand, sizeof(py_cand), "%.*s/%s",
+                                                       (int)dir_len, target, kPyNames[k]);
+                                if (pn > 0 && (size_t)pn < sizeof(py_cand) && access(py_cand, X_OK) == 0) {
+                                    copy_cstr(out_python, py_cap, py_cand);
+                                    found_py = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!colon) break;
+                p = colon + 1;
+            }
+        }
+    }
+    if (!found_py) {
         return false;
     }
-    copy_cstr(out_python, py_cap, py_cand);
 
     @autoreleasepool {
         NSString *res_path = [[NSBundle mainBundle] pathForResource:@"freefall_bridge" ofType:@"py"];
@@ -636,6 +689,13 @@ static bool resolve_freefall_paths(char *out_python,
                 return true;
             }
         }
+    }
+
+    char sc_home[512];
+    std::snprintf(sc_home, sizeof(sc_home), "%s/.fastcontrol/freefall_bridge.py", home);
+    if (access(sc_home, R_OK) == 0) {
+        copy_cstr(out_script, script_cap, sc_home);
+        return true;
     }
 
     char sc_cand[512];

@@ -10,8 +10,7 @@ case "$platform" in
 Darwin)
 mac_version="$(sw_vers -productVersion)"
 mac_major="${mac_version%%.*}"
-mac_minor="${mac_version#*.}"; mac_minor="${mac_minor%%.*}"
-if (( mac_major < 13 || (mac_major == 13 && mac_minor < 3) )); then echo "fastcontrol requires macOS 13.3 or newer." >&2; exit 1; fi
+if (( mac_major < 14 )); then echo "fastcontrol requires macOS 14.0 or newer." >&2; exit 1; fi
 [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]] || { echo "fastcontrol Supports Apple Silicon Macs Only" >&2; exit 1; }
 arch=arm64
 os=darwin
@@ -74,6 +73,10 @@ if [[ "$skip_speech" == 1 ]]; then
 else
   bash speech/setup.sh "$dir"
 fi
+if [[ "${FASTCONTROL_NO_SERVICE:-0}" == 1 ]]; then
+  echo "Installed fastcontrol files to $dir (service registration skipped)."
+  exit 0
+fi
 if [[ "$platform" == Linux ]]; then
  if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
   mkdir -p "$HOME/.config/systemd/user"
@@ -124,4 +127,5 @@ else
   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.fastcontrol.plist"
 fi
 echo "Installed fastcontrol. Show the pairing QR: $dir/fastcontrol -pair"
+echo "For Live Screen control on macOS, grant Screen Recording and Accessibility to $dir/fastcontrol in System Settings > Privacy & Security, then restart: launchctl kickstart -k $label"
 if [[ -t 1 ]]; then "$dir/fastcontrol" -pair || true; fi

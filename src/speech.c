@@ -404,11 +404,17 @@ static bool find_parakeet_bin(const char *home_dir, char out_bin[512]) {
     }
 #endif
     if (home_dir && home_dir[0] != '\0') {
-        char bundled[512];
-        int bn = snprintf(bundled, sizeof(bundled), "%s/.fastcontrol/speech/parakeet-ane", home_dir);
-        if (bn > 0 && (size_t)bn < sizeof(bundled) && is_exec_file(bundled)) {
-            snprintf(out_bin, 512, "%s", bundled);
-            return true;
+        static const char *const kHomeBins[] = {
+            ".fastcontrol/parakeet-ane",
+            ".fastcontrol/speech/parakeet-ane"
+        };
+        for (size_t i = 0u; i < sizeof(kHomeBins) / sizeof(kHomeBins[0]); i++) {
+            char bundled[512];
+            int bn = snprintf(bundled, sizeof(bundled), "%s/%s", home_dir, kHomeBins[i]);
+            if (bn > 0 && (size_t)bn < sizeof(bundled) && is_exec_file(bundled)) {
+                snprintf(out_bin, 512, "%s", bundled);
+                return true;
+            }
         }
     }
     static const char *const kAppPaths[] = {

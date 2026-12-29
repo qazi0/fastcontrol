@@ -70,7 +70,9 @@ try {
     $Skip = $SkipSpeech -or $env:FASTCONTROL_SKIP_SPEECH -eq '1'
     $StatusRaw = (& (Join-Path $Directory 'fastcontrol.exe') -speech-status) -join "`n"
     $Status = if ($StatusRaw) { $StatusRaw | ConvertFrom-Json } else { $null }
-    if (-not $Skip -and (-not $Status -or -not $Status.available)) {
+    $CanPrompt = $false
+    try { $CanPrompt = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected } catch { $CanPrompt = $false }
+    if (-not $Skip -and (-not $Status -or -not $Status.available) -and $CanPrompt) {
         $Choice = Read-Host 'Install The Speech Model Now? [Y/n]'
         $Skip = $Choice -match '^(n|no)$'
     }
@@ -78,18 +80,37 @@ try {
         & (Join-Path $Directory 'fastcontrol.exe') -install-speech
         if ($LASTEXITCODE -ne 0) { throw 'Speech Setup Failed. Run Again Or Use -SkipSpeech' }
     }
+    if ($env:FASTCONTROL_NO_SERVICE -eq '1') {
+        Write-Host "Installed fastcontrol files to $Directory (service registration skipped)."
+        return
+    }
     $CurrentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $PrincipalCheck = New-Object Security.Principal.WindowsPrincipal($CurrentIdentity)
+    $IsAdmin = $PrincipalCheck.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $InstalledExe = Join-Path $Directory 'fastcontrol.exe'
+    if ($IsAdmin) {
+        try {
+            if (-not (Get-NetFirewallRule -DisplayName 'FastControl HTTP 8787' -ErrorAction SilentlyContinue)) {
+                New-NetFirewallRule -DisplayName 'FastControl HTTP 8787' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8787 -Program $InstalledExe -Profile Private,Domain | Out-Null
+            }
+            if (-not (Get-NetFirewallRule -DisplayName 'FastControl Screen 47910' -ErrorAction SilentlyContinue)) {
+                New-NetFirewallRule -DisplayName 'FastControl Screen 47910' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47910 -Program $InstalledExe -Profile Private,Domain | Out-Null
+            }
+        } catch {}
+    }
     $User = if ($null -ne $CurrentIdentity -and $CurrentIdentity.Name) { $CurrentIdentity.Name } else { "$env:USERDOMAIN\$env:USERNAME" }
     $Action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + (Join-Path $Directory 'run-windows.ps1') + '"') -WorkingDirectory $Directory
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
-    $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
+    $RunLevel = if ($IsAdmin) { 'Highest' } else { 'Limited' }
+    $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel $RunLevel
     $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
     Start-ScheduledTask -TaskName $TaskName
     Write-Host "Installed fastcontrol. Show the pairing QR: & '$Directory\fastcontrol.exe' -pair"
-    $CanShowPair = $false
-    try { $CanShowPair = [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected } catch { $CanShowPair = $false }
-    if ($CanShowPair) { & (Join-Path $Directory 'fastcontrol.exe') -pair }
+    if (-not $IsAdmin) {
+        Write-Host "Allow TCP port 8787 and UDP port 47910 through Windows Firewall if prompted (or run in an Administrator PowerShell to add rules automatically)."
+    }
+    if ($CanPrompt) { & (Join-Path $Directory 'fastcontrol.exe') -pair }
 } finally {
     if (Test-Path $Work) { Remove-Item $Work -Recurse -Force -ErrorAction SilentlyContinue }
 }

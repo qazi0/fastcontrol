@@ -1,93 +1,150 @@
 # fastcontrol
 
-Instant access to your existing Codex, Claude Code, Antigravity, and Grok sessions from Android. fastcontrol connects directly to your computer over Wi-Fi or Tailscale, so you can open a running chat, inspect live Antigravity swarms, follow output, and control sessions immediately.
+Control your Codex, Claude Code, Antigravity, and Grok sessions and stream your desktop at 60 to 144 FPS from Android or a browser. fastcontrol connects directly to your computer over LAN or Tailscale with zero cloud relay and 0.0% idle CPU.
 
 ## Features
 
-- Browse projects and chats across multiple computers. Send messages, stop tasks, answer questions and approve tool requests.
-- See desktop groups and child chats. Rename chats or fork them with their conversation history.
-- Choose the model, reasoning effort and permission mode for a chat.
-- Check subscription usage limits and reset times. View each computer's local token counts and estimated API costs for today and the last 30 days.
-- Record voice messages and have your computer transcribe them into an editable draft.
-- Attach images, PDFs and other local files to a chat. View chat images full-screen, zoom and download them.
-- Play generated audio in chat and download linked files to Android.
-- Read Markdown files from the connected computer inside the app.
-- Follow Codex and Claude subagent transcripts, Claude workflow workers, background command output, and Antigravity swarms (`Overview`, `Board`, `Members`, `Graph`, colored `@handles`, clickable `#seq` jumps, and live `@member` steering).
-- Receive notifications when tasks finish or need your attention.
+- Browse projects and chats across multiple computers. Send messages, stop tasks, answer questions, and approve tool requests.
+- Follow Codex and Claude subagent transcripts, Claude workflow workers, background command output, and Antigravity swarms (`Overview`, `Board`, `Members`, `Graph`, colored `@handles`, `#seq` jump links, and live `@member` steering).
+- Stream your full desktop or a single cropped window at 60 to 144 FPS over authenticated UDP (`47910`): ScreenCaptureKit and VideoToolbox HEVC/H.264 on macOS, DXGI Desktop Duplication and zero-copy NVENC (with Media Foundation hardware fallback) on Windows, and async `MediaCodec` on Android.
+- Control mouse (trackpad or direct touch), keyboard, window focus, and clipboard sync directly from Android, with Live Screen preserved across app switches and Recents.
+- Check subscription usage limits, reset times, local token counts, and estimated API costs for today and the last 30 days.
+- Dictate voice messages transcribed locally via Whisper Base Q5 (`56.94 MiB`), Apple Neural Engine Parakeet v3 (`parakeet-ane` on macOS), or on-device Android speech. On macOS, optional Freefall integration runs voice-driven desktop tasks.
+- Attach images, PDFs, and local files to chats, view images full-screen, play generated audio, read local Markdown files, and receive notifications when tasks finish or need attention.
 
-## Install On A Mac
+## Install With An AI Agent
 
-Requires Apple Silicon and macOS 13.3 or newer. Install Codex, Claude Code, Antigravity, or Grok and sign in, then run:
+Copy this prompt into Claude Code, Codex, Antigravity, or Cursor on the computer you want to control. The agent handles installation, local speech setup, permissions, firewall rules, optional macOS Parakeet ANE and Freefall setup, verification, and prints the pairing QR.
+
+```text
+Install and configure fastcontrol on this computer, then verify everything works end-to-end:
+
+1. Detect my OS and architecture, and check which coding agents are installed (Codex, Claude Code, Antigravity, Grok).
+2. Run the official installer:
+   - macOS (Apple Silicon, macOS 14.0+) or Linux (ARM64/x86_64, glibc 2.35+):
+     curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash
+   - Windows (Windows 10/11 64-bit, PowerShell; prefer an Administrator shell so firewall rules and interactive Session 1 permissions configure automatically):
+     irm https://github.com/qazi0/fastcontrol/releases/latest/download/install.ps1 | iex
+   (If installing from a local checkout instead of a GitHub release, build from source following README.md.)
+3. Verify the local relay is running and authenticated without printing my raw token:
+   - Check `http://127.0.0.1:8787/auth?t=<token>` returns HTTP 204.
+   - Check `GET http://127.0.0.1:8787/api/control-panel` with `Authorization: Bearer <token>` and report `screen.available`, `screen.permissions`, `speech.available`, `speech.engine`, and `capabilities`.
+4. Platform setup:
+   - macOS:
+     a. Confirm `~/.fastcontrol/fastcontrol`, `~/.fastcontrol/parakeet-ane`, `~/.fastcontrol/freefall_bridge.py`, and `~/.fastcontrol/speech/whisper-cli` exist.
+     b. If `screen.permissions.screenRecording` or `screen.permissions.accessibility` is false, give me the exact path (`~/.fastcontrol/fastcontrol`) to enable in System Settings > Privacy & Security > Screen Recording and Accessibility, wait for me to toggle both on, restart with `launchctl kickstart -k gui/$(id -u)/com.fastcontrol`, and re-verify both are true.
+     c. Ask if I also want Parakeet Ultra ANE (fast Apple Neural Engine dictation) and/or Freefall (voice-driven Mac desktop actions).
+        - For Parakeet Ultra ANE: download `Encoder.mlmodelc/**`, `Preprocessor.mlmodelc/**`, `Decoder.mlmodelc/**`, `JointDecisionv3.mlmodelc/**`, `parakeet_v3_vocab.json`, and `config.json` from `FluidInference/parakeet-tdt-0.6b-v3-coreml` into `~/.fastcontrol/models/parakeet-ultra` using `uvx --from huggingface_hub hf download`, then confirm `~/.fastcontrol/fastcontrol -speech-status` reports `parakeet-ane`.
+        - For Freefall: clone `https://github.com/walidboulanouar/freefall` into `~/.fastcontrol/freefall`, run `make brain-only` so `~/.fastcontrol/freefall/.venv/bin/python` exists, help me configure `~/.config/freefall/config.toml` with my provider, restart fastcontrol, and confirm `/api/control-panel` reports `capabilities.freefall: true`.
+   - Windows:
+     a. Confirm inbound Windows Firewall rules allow TCP 8787 and UDP 47910 for `%USERPROFILE%\.fastcontrol\fastcontrol.exe`. Add them if running as Administrator, or give me the two `New-NetFirewallRule` commands.
+     b. Confirm the `fastcontrol` Scheduled Task is running in interactive Session 1 (`SessionId > 0`) and `fastcontrol.exe -speech-status` reports `available: true`.
+   - Linux:
+     a. Confirm `systemctl --user is-active fastcontrol` is active (or check `~/.fastcontrol/relay.log`), check whether `ffmpeg` is installed for compressed voice uploads, and enable `loginctl enable-linger "$USER"` if this machine runs headless.
+5. Finish by giving me the Android APK link (`https://github.com/qazi0/fastcontrol/releases/latest`) and running `~/.fastcontrol/fastcontrol -pair` (macOS/Linux) or `& "$env:USERPROFILE\.fastcontrol\fastcontrol.exe" -pair` (Windows) so I can scan the QR code from my phone. Never print the raw token string.
+```
+
+## Install On macOS
+
+Requires Apple Silicon and macOS 14.0 (Sonoma) or newer. Install and sign in to Codex, Claude Code, Antigravity, or Grok, then run:
 
 ```sh
 curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash
 ```
 
-The installer downloads the native C17 relay (statically linked against OpenSSL 3 with no Homebrew runtime dependency), verifies its checksum, and starts it at login. It also sets up speech transcription. The default model is multilingual Whisper Base Q5: **59,707,625 bytes (56.94 MiB)**. If a local Parakeet ANE daemon or supported MacWhisper model is already installed, fastcontrol reuses it automatically (preferring Parakeet v3), supporting long-form 10+ minute voice recordings without artificial timeouts (`128 MiB` cap).
+The installer downloads the native C17 relay (statically linked against OpenSSL 3 with no Homebrew runtime dependency), `parakeet-ane`, `freefall_bridge.py`, and Metal `whisper-cli`, verifies the SHA-256 checksum, installs the Whisper Base Q5 model (**59,707,625 bytes / 56.94 MiB**), and registers the `com.fastcontrol` LaunchAgent.
 
-To skip the model download:
+To defer the Whisper download:
 
 ```sh
 curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash -s -- --skip-speech
 ```
 
-You can install the model later from the Android microphone button.
-
-## Install on Linux
-
-Supports ARM64 and x86_64 Linux with glibc 2.35 or newer, including Ubuntu 22.04 and later. Install the Codex CLI or Claude Code and sign in, then run the same installer:
+For Live Screen streaming and mouse/keyboard control on macOS, grant **Screen Recording** and **Accessibility** in **System Settings > Privacy & Security** to `~/.fastcontrol/fastcontrol` (or `/Applications/FastControl.app` if running as an app bundle), then restart the LaunchAgent:
 
 ```sh
-curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash
+launchctl kickstart -k "gui/$(id -u)/com.fastcontrol"
 ```
 
-The installer verifies the package checksum, installs local Whisper transcription and starts a systemd user service. On systems without a user service manager, it starts the relay in the background. Use `--skip-speech` to defer the 56.94 MiB model download. Install FFmpeg for compressed voice uploads.
+## Optional Parakeet ANE And Freefall Setup (macOS)
 
-Codex chats run through the local app-server, with streaming, follow-up messages, stop controls and approval prompts. An existing shared Codex daemon is reused when available. Claude Code uses its installed CLI. A desktop app is not required.
+fastcontrol works out of the box with Whisper Base Q5. On Apple Silicon Macs, you can also enable two optional local engines:
 
-Manage the service with `systemctl --user restart fastcontrol` or `systemctl --user stop fastcontrol`. For a headless host that must stay online after logout, enable user lingering with `loginctl enable-linger "$USER"`.
+### Parakeet Ultra ANE (Apple Neural Engine Dictation)
 
-## Install on Windows
+`parakeet-ane` runs on the Apple Neural Engine with zero GPU contention and automatically takes priority over Whisper when its CoreML model bundle is present. Download only the required CoreML bundles from HuggingFace into `~/.fastcontrol/models/parakeet-ultra`:
 
-Requires 64-bit Windows 11 (x64 or ARM64) and a signed-in Codex desktop or native Claude Code installation. Run in PowerShell:
+```sh
+uvx --from huggingface_hub hf download FluidInference/parakeet-tdt-0.6b-v3-coreml \
+  --include "Encoder.mlmodelc/**" \
+  --include "Preprocessor.mlmodelc/**" \
+  --include "Decoder.mlmodelc/**" \
+  --include "JointDecisionv3.mlmodelc/**" \
+  --include "parakeet_v3_vocab.json" \
+  --include "config.json" \
+  --local-dir "$HOME/.fastcontrol/models/parakeet-ultra"
+```
+
+fastcontrol also reuses an existing `parakeet-ultra` or `parakeet-tdt-0.6b-v3` directory under `~/Library/Application Support/FluidAudio/Models/`. Verify with:
+
+```sh
+~/.fastcontrol/fastcontrol -speech-status
+```
+
+### Freefall (Voice-Driven Desktop Control)
+
+`freefall_bridge.py` connects Live Screen Voice Call on Android to [Freefall](https://github.com/walidboulanouar/freefall) on macOS. Install Freefall's Python environment into `~/.fastcontrol/freefall`:
+
+```sh
+git clone https://github.com/walidboulanouar/freefall "$HOME/.fastcontrol/freefall"
+cd "$HOME/.fastcontrol/freefall"
+make brain-only
+```
+
+Configure your model provider in `~/.config/freefall/config.toml` (see Freefall's README), then restart fastcontrol (`launchctl kickstart -k "gui/$(id -u)/com.fastcontrol"`). fastcontrol automatically checks `$FASTCONTROL_FREEFALL_PYTHON`, `~/.fastcontrol/freefall/.venv/bin/python`, `~/.local/share/freefall/.venv/bin/python`, `~/dev/projects/freefall/.venv/bin/python`, and `freefall` on `PATH`. On hosts without Freefall (including Windows and Linux), the Android and Web UI hide the Voice Call button automatically.
+
+## Install On Windows
+
+Requires 64-bit Windows 10 (19045+) or Windows 11 (x64 or ARM64). Run in PowerShell (using an Administrator PowerShell adds the TCP `8787` and UDP `47910` firewall rules and registers the interactive Session 1 login task with elevated input access so clicks work over Task Manager and admin windows):
 
 ```powershell
 irm https://github.com/qazi0/fastcontrol/releases/latest/download/install.ps1 | iex
 ```
 
-The installer sets up the relay, a login task and local Whisper transcription. To skip the model download, set `$env:FASTCONTROL_SKIP_SPEECH = '1'` before running it.
+The installer verifies the SHA-256 checksum, installs `fastcontrol.exe`, `speech\whisper-cli.exe`, the Whisper Base Q5 model, and the `fastcontrol` logon Scheduled Task. To skip the speech model download, set `$env:FASTCONTROL_SKIP_SPEECH = '1'` before running it.
 
-The installer selects the native x64 or ARM64 package. Both packages are built and tested on matching Windows runners.
+The native C17 Windows build links OpenSSL 3, zlib, and SQLite 3 statically with `/MT` (zero non-OS DLLs) and streams your desktop at 60 to 144 FPS using DXGI Desktop Duplication and zero-copy NVIDIA NVENC (with automatic Windows Media Foundation hardware fallback on AMD and Intel GPUs). Windows must stay logged in and unlocked on the active console session (`Session 1`) for DXGI screen capture.
 
-## Install the Android App
+## Install On Linux
 
-Download the [versioned Android APK from the latest release](https://github.com/qazi0/fastcontrol/releases/latest), named `fastcontrol_android_v<VERSION>.apk`. Android 8 or newer is required.
-
-After the first install, the app checks GitHub for updates. You can also choose **Check for updates** in Computers. Download and install from the app, or defer until later. Android asks you to approve installation.
-
-The installer shows a pairing QR in the terminal. Scan it with your phone camera and open fastcontrol. No token typing is needed. To show it again on a Mac or Linux:
+Supports ARM64 and x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04+). Install Codex CLI or Claude Code and sign in, then run:
 
 ```sh
-~/.fastcontrol/fastcontrol -pair
+curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash
 ```
 
-On a Mac you can also open **fastcontrol Pair.command** from your home Applications folder. On Windows:
+The installer verifies the checksum, sets up Whisper transcription, and starts a `systemd --user` service (falling back to a background process when no user service manager is active). Use `--skip-speech` to defer the 56.94 MiB model download, and install `ffmpeg` for compressed voice uploads.
 
-```powershell
-& "$env:USERPROFILE\.fastcontrol\fastcontrol.exe" -pair
-```
+Manage the service with `systemctl --user restart fastcontrol` or `systemctl --user stop fastcontrol`. For headless servers that must stay online after logout, run `loginctl enable-linger "$USER"`.
 
-The QR includes the computer's address and certificate identity, along with any alternate LAN or Tailscale addresses. The relay uses port 8787. Allow the relay through your firewall when prompted. Use Tailscale to connect outside your LAN.
+## Install The Android App
 
-Repeat the computer installation to add another host. Each computer keeps its own coding sessions and credentials.
+Download the versioned APK (`fastcontrol_android_v<VERSION>.apk`) from the [latest GitHub release](https://github.com/qazi0/fastcontrol/releases/latest). Android 8 or newer is required.
 
-If a computer goes offline, open **Computers > Connection** for its status and retry control. On a Mac, open **fastcontrol Recovery.command** in your home Applications folder, or run `bash "$HOME/.fastcontrol/repair.command"`. It reconnects stopped Tailscale and restarts the relay, preserving your pairings. Use `--check` to inspect without restarting. The relay retries listeners automatically when network interfaces become available after login, wake or a connection change. A sleeping or powered-off Mac still needs to be woken.
+After the first install, the app checks GitHub releases for updates (also available under **Computers > Check For Updates**).
 
-## Recover another Mac remotely
+The installer displays a pairing QR in the terminal. Scan it from **Computers > Add Computer** inside the Android app, then tap the top-bar **Screen** icon on any macOS or Windows host to open Live Screen. To show the QR again:
 
-If one relay goes offline, your phone or browser can use another online computer to restart it over SSH. Open **Computers > Connection > Restart via [helper computer]**. The target Mac must be awake and reachable over LAN or Tailscale. A disconnected phone can reconnect to either online Mac; no desktop agent or model request is needed.
+- **macOS / Linux:** `~/.fastcontrol/fastcontrol -pair` (or open **fastcontrol Pair.command** in `~/Applications` on macOS)
+- **Windows:** `& "$env:USERPROFILE\.fastcontrol\fastcontrol.exe" -pair`
 
-On the helper, configure `~/.fastcontrol/recovery-peers.json` with the Macs it may recover:
+The relay listens on TCP port `8787` (HTTPS/WSS, HTTP on loopback) and UDP port `47910` (encrypted Live Screen streaming). Use Tailscale to connect outside your LAN.
+
+## Remote Recovery
+
+If a computer goes offline, open **Computers > Connection** for its status and retry control. On macOS, open **fastcontrol Recovery.command** in `~/Applications` or run `bash "$HOME/.fastcontrol/repair.command"` (`--check` inspects without restarting).
+
+You can also restart an offline Mac remotely through another online Mac over SSH via **Computers > Connection > Restart Via [helper computer]**. On the helper Mac, create `~/.fastcontrol/recovery-peers.json` (`chmod 600`):
 
 ```json
 [
@@ -102,40 +159,38 @@ On the helper, configure `~/.fastcontrol/recovery-peers.json` with the Macs it m
 ]
 ```
 
-Use `chmod 600 ~/.fastcontrol/recovery-peers.json`, then restart the helper relay. Set up key-based SSH and verify the target host key first. Every configured route must use that same verified `hostKeyAlias`. The helper races the configured routes and runs only the installed recovery script, once. The phone cannot supply shell commands, hosts or SSH options. Configure both Macs as helpers for recovery in either direction. Recovery skips active voice uploads and never resets pairings or TLS keys.
+Set up key-based SSH and verify the target host key first, then restart the helper relay. The helper runs only the installed recovery script and never accepts shell commands or SSH options from the phone.
 
-## Encrypted connections
+## Encrypted Connections
 
-The installer enables TLS for network connections. Android 0.2.10 or newer pairs with the computer's certificate using the `fastcontrol://pair` link in its relay log. Copy that complete link into Add Computer, or scan the QR shown when starting the relay without `-no-qr`. You do not need a domain or a public certificate.
+The installer enables TLS for LAN and Tailscale connections (`-tls`). Pairing pins the host's public key, certificate dates, and address; secure pairings never downgrade to HTTP. Keep `~/.fastcontrol/tls/key.pem` private and backed up (replacing it requires pairing devices again; renewal keeps the key). Loopback (`127.0.0.1:8787`) remains HTTP for local tools and SSH tunnels.
 
-The same pairing works over LAN and Tailscale. Connections verify the paired public key, certificate dates and the target address. A secure pairing never falls back to HTTP. Keep `~/.fastcontrol/tls/key.pem` private and backed up; replacing it requires pairing devices again. Certificate renewal retains the key.
-
-After updating an older installation, install the new APK and pair again with the secure link. For manual relay startup, add `-tls`. Loopback remains HTTP for local tools and SSH tunnels. Browsers use their system certificate trust; use an SSH tunnel if you do not want to install the relay's certificate on that computer.
+Live Screen UDP traffic (`47910`) uses Noise IK authenticated encryption (`X25519` + `Ed25519` + `ChaCha20-Poly1305`) bootstrapped over the authenticated HTTPS pairing session.
 
 ## Use From Another Computer
 
-Open the target computer's relay address in a browser and pair with its token. The same interface controls its Codex, Claude Code, Antigravity, and Grok sessions. Add other hosts through Computers.
-
-If your browser blocks LAN addresses, forward the relay through SSH:
+Open the computer's relay address in a browser and pair with its token. If a browser blocks LAN addresses or self-signed certificates, forward loopback over SSH:
 
 ```sh
-ssh -N -L 127.0.0.1:8789:127.0.0.1:8787 you@other-mac
+ssh -N -L 127.0.0.1:8789:127.0.0.1:8787 you@other-computer
 ```
 
-Open `http://127.0.0.1:8789/` and pair with the target computer's token. Commands and sessions run on that computer.
+Then open `http://127.0.0.1:8789/` and pair with the target computer's token.
 
-## Usage and Speech
+## Usage And Speech
 
-Subscription limits come from the account signed in on the selected computer. Computers sharing an account share its quota. Token and cost totals come from that computer's local logs. Dollar amounts estimate the API value of those tokens, including cached usage; they are separate from subscription charges. Unpriced models are identified rather than assigned a guessed cost.
+Subscription quotas come from the accounts signed in on the selected computer. Local token counts and estimated API costs come from that computer's logs.
 
-Audio is sent to the computer selected for the chat, transcribed locally and returned as a draft. No speech model runs on the phone. Mac uploads use 16 kHz mono AAC at 32 kbps. Linux and Windows support AAC when FFmpeg is installed and use WAV otherwise. Android recording continues while you switch apps. Return to stop recording, or use the recording notification to transcribe or cancel. Recordings continue until you stop them. Failed transcriptions can be retried using the saved recording. Audio is removed after successful transcription or when you discard it.
+Voice recordings are transcribed locally on the selected host (`16 kHz` mono AAC on macOS, AAC with FFmpeg or WAV on Linux and Windows, up to `128 MiB` per recording) and returned as an editable draft. When a host has no local speech model installed, Android Live Screen dictation falls back to on-device Android speech recognition and injects UTF-8 text into the active window.
 
 ## Build From Source
 
-The default primary server on macOS and Linux is the native **C17 relay** (`include/`, `src/`, `CMakeLists.txt`).
+The primary server on macOS, Windows, and Linux is the native **C17 relay** (`include/`, `src/`, `CMakeLists.txt`).
+
+### macOS And Linux
 
 Prerequisites:
-- **macOS:** Xcode Command Line Tools, CMake 3.20+, OpenSSL 3 (`brew install cmake openssl@3`), Python 3, and Node.js (for web UI tests).
+- **macOS:** Xcode Command Line Tools, CMake 3.20+, OpenSSL 3 (`brew install cmake openssl@3`), Python 3, Node.js.
 - **Linux (Ubuntu/Debian):** `sudo apt-get install build-essential cmake libssl-dev libsqlite3-dev zlib1g-dev python3 nodejs`.
 
 ```sh
@@ -146,19 +201,39 @@ make
 ./fastcontrol -no-qr
 ```
 
-Common commands:
+Common targets:
 
 ```sh
 make install          # Install the C17 relay and start it at login (macOS LaunchAgent / Linux systemd)
 make uninstall        # Stop and remove the login service
-make android          # Build debug Android APK
+make android          # Build debug Android APK (Java 17 + Android SDK 36)
 make android-release  # Build signed release Android APK
 make package          # Build self-contained release archive and SHA-256 checksums
 make legacy-go        # Build the archived v0.2.35 Go fallback binary in legacy-go/
 make legacy-go-test   # Run go vet and go test inside legacy-go/
 ```
 
-The v0.2.35 Go implementation is preserved in-tree under `legacy-go/` as a fallback and continues to build the native Windows packages (`scripts/build-windows.ps1`). Android builds use Java 17 and Android SDK 36. The Makefile builds Gradle offline; populate the dependency cache with a normal Gradle build on a new machine. Linux packaging uses `scripts/package-linux.sh`, GCC, and CMake. Windows packaging uses `scripts/build-windows.ps1`, Go, CMake, and Visual Studio with Clang and the C++ tools for the target architecture.
+### Windows (Native C17 + DXGI/NVENC)
+
+Prerequisites: Visual Studio 2022 (C++ tools + Windows 10/11 SDK), CMake 3.20+, `clang-cl`, Ninja, Python 3, Git.
+
+```powershell
+# 1. Provision static /MT OpenSSL 3, zlib, and SQLite 3 under C:\fc-deps
+.\scripts\setup-win-deps.ps1
+
+# 2. Configure and build fastcontrol.exe (from VS2022 x64 Developer Command Prompt / vcvars64)
+cmake -S . -B build-rel -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DFC_WIN_DEPS_DIR=C:/fc-deps
+cmake --build build-rel --target fastcontrol test_core test_session_sync test_screen_win
+
+# 3. Build self-contained Windows release zip (C17 fastcontrol.exe + whisper-cli.exe + SHA-256)
+.\scripts\build-windows.ps1 -Architecture amd64
+```
+
+Use `.\scripts\sign-windows.ps1 -Path dist\fastcontrol.exe -PfxPath <cert.pfx>` (with `$env:FC_WIN_SIGN_PFX_PASSWORD`) or `-Thumbprint <sha1>` to Authenticode-sign with an RFC 3161 timestamp. Pass `-LegacyGo` to `scripts\build-windows.ps1` if you need the archived Go build from `legacy-go/`.
+
+### Android Signing
 
 Create `android/signing.properties` locally for signed APKs:
 
@@ -169,8 +244,6 @@ keyAlias=fastcontrol
 keyPassword=YOUR_PASSWORD
 ```
 
-Keep the signing key, tokens and recordings out of Git. A pairing token grants control of the sessions available through its relay.
+Keep signing keys, tokens, and recordings out of Git.
 
-On Mac and Windows, the Codex adapter uses the desktop app's local IPC protocol, which can change with app updates. Linux uses the CLI app-server protocol. Claude Code uses native transcripts and the installed CLI. External Claude and Grok sessions open for viewing. Neither CLI accepts prompts from another process while it runs in a terminal, so sending from fastcontrol closes only that session's terminal process and resumes the same chat there. Codex uses live delivery when the desktop app owns the thread. Archive preserves the native transcript.
-
-[Release downloads](https://github.com/qazi0/fastcontrol/releases) include the relay, speech runtime and Android APK. Dependency licences are in `licenses/`. Ubuntu fonts, whisper.cpp, Whisper and the provider marks retain their respective licences and trademarks.
+[Release downloads](https://github.com/qazi0/fastcontrol/releases) include the relay, speech runtime, and Android APK. Third-party licenses live in `licenses/`.
