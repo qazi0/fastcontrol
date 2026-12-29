@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -124,8 +125,18 @@ struct CaptureGpuResources {
     ID3D11DeviceContext *enc_ctx = nullptr;
     bool cross_adapter = false;
 
-    /* Persistent capture BGRA surface (allows immediate ReleaseFrame before encode) */
+    /* Persistent capture BGRA surface (pristine desktop) + hardware-cursor composited copy */
     ID3D11Texture2D *bgra_copy_tex = nullptr;
+    ID3D11Texture2D *cursor_composited_tex = nullptr;
+    ID3D11Texture2D *patch_staging_tex = nullptr;
+    uint32_t patch_w = 0u;
+    uint32_t patch_h = 0u;
+    std::vector<uint8_t> cursor_shape_buf;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO cursor_shape_info{};
+    POINT cursor_pos{0, 0};
+    bool cursor_visible = false;
+    bool has_cursor_shape = false;
+    bool cursor_composited_dirty = true;
     bool has_cached_frame = false;
 
     /* GPU VideoProcessor (used for scaling, window cropping, or NV12 conversion for MFT/cross-GPU) */
@@ -175,6 +186,8 @@ struct CaptureGpuResources {
 
     void release_all(void) {
         release_vp_and_encoder();
+        safe_release(patch_staging_tex);
+        safe_release(cursor_composited_tex);
         safe_release(bgra_copy_tex);
         safe_release(dupl);
         if (enc_ctx != nullptr && enc_ctx != cap_ctx) {
@@ -192,6 +205,14 @@ struct CaptureGpuResources {
         safe_release(output1);
         safe_release(cap_adapter);
         safe_release(factory);
+        patch_w = 0u;
+        patch_h = 0u;
+        cursor_shape_buf.clear();
+        std::memset(&cursor_shape_info, 0, sizeof(cursor_shape_info));
+        cursor_pos = POINT{0, 0};
+        cursor_visible = false;
+        has_cursor_shape = false;
+        cursor_composited_dirty = true;
         cross_adapter = false;
         has_cached_frame = false;
     }
@@ -224,6 +245,7 @@ struct MdCapturePipeline {
     /* Lock-free atomic state */
     std::atomic<bool> running{false};
     std::atomic<bool> resources_held{false};
+    std::atomic<bool> continuous_mode{false};
     std::atomic<bool> force_idr{true};
     std::atomic<bool> bitrate_dirty{false};
     std::atomic<bool> reconfig_dirty{false};
@@ -351,7 +373,7 @@ static bool init_d3d_devices(CaptureGpuResources &r, bool prefer_nvenc) {
     enable_multithread_protect(r.cap_dev);
     boost_gpu_priority(r.cap_dev);
 
-    /* Create persistent BGRA desktop copy texture (enables immediate ReleaseFrame). */
+    /* Create persistent pristine desktop BGRA texture + cursor-composited copy. */
     D3D11_TEXTURE2D_DESC bgra_desc{};
     bgra_desc.Width = r.desk_w;
     bgra_desc.Height = r.desk_h;
@@ -362,6 +384,11 @@ static bool init_d3d_devices(CaptureGpuResources &r, bool prefer_nvenc) {
     bgra_desc.Usage = D3D11_USAGE_DEFAULT;
     bgra_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(r.cap_dev->CreateTexture2D(&bgra_desc, nullptr, &r.bgra_copy_tex)) || !r.bgra_copy_tex) {
+        safe_release(nv_adapter);
+        return false;
+    }
+    if (FAILED(r.cap_dev->CreateTexture2D(&bgra_desc, nullptr, &r.cursor_composited_tex)) ||
+        !r.cursor_composited_tex) {
         safe_release(nv_adapter);
         return false;
     }
@@ -525,7 +552,7 @@ static bool init_video_processor(CaptureGpuResources &r) {
     ivd.Texture2D.MipSlice = 0u;
     ivd.Texture2D.ArraySlice = 0u;
     if (FAILED(r.video_dev->CreateVideoProcessorInputView(
-            r.bgra_copy_tex, r.vp_enum, &ivd, &r.vp_in_view)) || !r.vp_in_view) {
+            r.cursor_composited_tex, r.vp_enum, &ivd, &r.vp_in_view)) || !r.vp_in_view) {
         return false;
     }
 
@@ -686,9 +713,169 @@ static bool setup_encoder_and_vp(MdCapturePipeline *pipe, CaptureGpuResources &r
     return true;
 }
 
+static bool ensure_cursor_patch_staging(CaptureGpuResources &r, uint32_t need_w, uint32_t need_h) {
+    if (r.patch_staging_tex != nullptr && r.patch_w >= need_w && r.patch_h >= need_h) {
+        return true;
+    }
+    safe_release(r.patch_staging_tex);
+    r.patch_w = 0u;
+    r.patch_h = 0u;
+
+    uint32_t alloc_w = std::max<uint32_t>(128u, need_w);
+    uint32_t alloc_h = std::max<uint32_t>(128u, need_h);
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = alloc_w;
+    sd.Height = alloc_h;
+    sd.MipLevels = 1u;
+    sd.ArraySize = 1u;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1u;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(r.cap_dev->CreateTexture2D(&sd, nullptr, &r.patch_staging_tex)) ||
+        !r.patch_staging_tex) {
+        return false;
+    }
+    r.patch_w = alloc_w;
+    r.patch_h = alloc_h;
+    return true;
+}
+
+static void composite_cursor_onto_tex(CaptureGpuResources &r) {
+    if (!r.bgra_copy_tex || !r.cursor_composited_tex || !r.cap_ctx) {
+        return;
+    }
+    /* Copy pristine desktop on GPU (~0.04 ms); bgra_copy_tex stays clean for cursor-only moves. */
+    r.cap_ctx->CopyResource(r.cursor_composited_tex, r.bgra_copy_tex);
+    r.cursor_composited_dirty = false;
+
+    if (!r.cursor_visible || !r.has_cursor_shape || r.cursor_shape_buf.empty()) {
+        return;
+    }
+
+    const UINT stype = r.cursor_shape_info.Type;
+    const int32_t shape_w = (int32_t)r.cursor_shape_info.Width;
+    const int32_t shape_h = (stype == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                                ? (int32_t)(r.cursor_shape_info.Height / 2u)
+                                : (int32_t)r.cursor_shape_info.Height;
+    const uint32_t shape_pitch = r.cursor_shape_info.Pitch;
+    if (shape_w <= 0 || shape_h <= 0 || shape_pitch == 0u) {
+        return;
+    }
+
+    int32_t dx0 = std::max<int32_t>(0, (int32_t)r.cursor_pos.x);
+    int32_t dy0 = std::max<int32_t>(0, (int32_t)r.cursor_pos.y);
+    int32_t dx1 = std::min<int32_t>((int32_t)r.desk_w, (int32_t)r.cursor_pos.x + shape_w);
+    int32_t dy1 = std::min<int32_t>((int32_t)r.desk_h, (int32_t)r.cursor_pos.y + shape_h);
+    if (dx1 <= dx0 || dy1 <= dy0) {
+        return;
+    }
+
+    uint32_t cw = (uint32_t)(dx1 - dx0);
+    uint32_t ch = (uint32_t)(dy1 - dy0);
+    int32_t sx0 = dx0 - (int32_t)r.cursor_pos.x;
+    int32_t sy0 = dy0 - (int32_t)r.cursor_pos.y;
+
+    if (!ensure_cursor_patch_staging(r, cw, ch)) {
+        return;
+    }
+
+    /* Transfer ONLY the tiny cursor bounding box (~4 KB for 32x32) -- zero full-frame readback. */
+    D3D11_BOX src_box{(UINT)dx0, (UINT)dy0, 0u, (UINT)dx1, (UINT)dy1, 1u};
+    r.cap_ctx->CopySubresourceRegion(r.patch_staging_tex, 0u, 0u, 0u, 0u,
+                                     r.bgra_copy_tex, 0u, &src_box);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(r.cap_ctx->Map(r.patch_staging_tex, 0u, D3D11_MAP_READ_WRITE, 0u, &mapped)) ||
+        mapped.pData == nullptr) {
+        return;
+    }
+
+    const uint8_t *sbuf = r.cursor_shape_buf.data();
+    const size_t sbuf_sz = r.cursor_shape_buf.size();
+    uint8_t *dst_base = reinterpret_cast<uint8_t *>(mapped.pData);
+
+    for (uint32_t y = 0u; y < ch; ++y) {
+        uint32_t *drow = reinterpret_cast<uint32_t *>(dst_base + (size_t)y * mapped.RowPitch);
+        uint32_t sy = (uint32_t)(sy0 + (int32_t)y);
+
+        if (stype == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+            size_t and_off = (size_t)sy * shape_pitch;
+            size_t xor_off = (size_t)(sy + (uint32_t)shape_h) * shape_pitch;
+            if (xor_off + ((size_t)(sx0 + (int32_t)cw + 7) >> 3u) > sbuf_sz) {
+                continue;
+            }
+            for (uint32_t x = 0u; x < cw; ++x) {
+                uint32_t sx = (uint32_t)(sx0 + (int32_t)x);
+                uint8_t bit = (uint8_t)(0x80u >> (sx & 7u));
+                bool and_set = (sbuf[and_off + (sx >> 3u)] & bit) != 0u;
+                bool xor_set = (sbuf[xor_off + (sx >> 3u)] & bit) != 0u;
+                uint32_t dpx = drow[x] & 0x00FFFFFFu;
+                dpx = (dpx & (and_set ? 0x00FFFFFFu : 0x00000000u)) ^
+                      (xor_set ? 0x00FFFFFFu : 0x00000000u);
+                drow[x] = dpx | 0xFF000000u;
+            }
+        } else if (stype == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+            size_t row_off = (size_t)sy * shape_pitch;
+            if (row_off + (size_t)(sx0 + (int32_t)cw) * 4u > sbuf_sz) {
+                continue;
+            }
+            const uint32_t *srow = reinterpret_cast<const uint32_t *>(sbuf + row_off);
+            for (uint32_t x = 0u; x < cw; ++x) {
+                uint32_t spx = srow[(uint32_t)(sx0 + (int32_t)x)];
+                uint32_t sa = (spx >> 24u) & 0xFFu;
+                if (sa == 0u) {
+                    continue;
+                }
+                if (sa == 255u) {
+                    drow[x] = spx | 0xFF000000u;
+                } else {
+                    uint32_t dpx = drow[x];
+                    uint32_t inv = 255u - sa;
+                    uint32_t sb = spx & 0xFFu;
+                    uint32_t sg = (spx >> 8u) & 0xFFu;
+                    uint32_t sr = (spx >> 16u) & 0xFFu;
+                    uint32_t db = dpx & 0xFFu;
+                    uint32_t dg = (dpx >> 8u) & 0xFFu;
+                    uint32_t dr = (dpx >> 16u) & 0xFFu;
+                    uint32_t ob = (sb * sa + db * inv + 127u) / 255u;
+                    uint32_t og = (sg * sa + dg * inv + 127u) / 255u;
+                    uint32_t or_ = (sr * sa + dr * inv + 127u) / 255u;
+                    drow[x] = ob | (og << 8u) | (or_ << 16u) | 0xFF000000u;
+                }
+            }
+        } else if (stype == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+            size_t row_off = (size_t)sy * shape_pitch;
+            if (row_off + (size_t)(sx0 + (int32_t)cw) * 4u > sbuf_sz) {
+                continue;
+            }
+            const uint32_t *srow = reinterpret_cast<const uint32_t *>(sbuf + row_off);
+            for (uint32_t x = 0u; x < cw; ++x) {
+                uint32_t spx = srow[(uint32_t)(sx0 + (int32_t)x)];
+                uint32_t mask = (spx >> 24u) & 0xFFu;
+                if (mask != 0u) {
+                    drow[x] = ((drow[x] ^ spx) & 0x00FFFFFFu) | 0xFF000000u;
+                } else {
+                    drow[x] = (spx & 0x00FFFFFFu) | 0xFF000000u;
+                }
+            }
+        }
+    }
+
+    r.cap_ctx->Unmap(r.patch_staging_tex, 0u);
+
+    D3D11_BOX patch_box{0u, 0u, 0u, cw, ch, 1u};
+    r.cap_ctx->CopySubresourceRegion(r.cursor_composited_tex, 0u,
+                                     (UINT)dx0, (UINT)dy0, 0u,
+                                     r.patch_staging_tex, 0u, &patch_box);
+}
+
 static ID3D11Texture2D *prepare_encoder_input_texture(CaptureGpuResources &r) {
+    if (r.cursor_composited_dirty) {
+        composite_cursor_onto_tex(r);
+    }
     if (r.use_direct_bgra) {
-        return r.bgra_copy_tex;
+        return r.cursor_composited_tex;
     }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
@@ -766,6 +953,7 @@ static unsigned __stdcall capture_worker_main(void *arg) {
 
     uint32_t dupl_retry_ms = 10u;
     uint64_t next_frame_us = md_now_us();
+    uint64_t last_encoded_us = 0u;
 
     while (pipe->running.load(std::memory_order_acquire)) {
         /* 1. Service live reconfigure / focus / bitrate requests synchronously. */
@@ -782,6 +970,8 @@ static unsigned __stdcall capture_worker_main(void *arg) {
                     break;
                 }
             }
+            res.cursor_composited_dirty = true;
+            pipe->force_idr.store(true, std::memory_order_release);
             SetEvent(pipe->op_done_event);
         }
 
@@ -803,6 +993,7 @@ static unsigned __stdcall capture_worker_main(void *arg) {
             if (SUCCEEDED(dhr) && res.dupl != nullptr) {
                 dupl_retry_ms = 10u;
                 res.has_cached_frame = false;
+                res.cursor_composited_dirty = true;
                 pipe->force_idr.store(true, std::memory_order_release);
                 next_frame_us = md_now_us();
             } else {
@@ -837,8 +1028,9 @@ static unsigned __stdcall capture_worker_main(void *arg) {
         uint64_t period_us = 1000000ULL / (uint64_t)(target_fps > 0u ? target_fps : 60u);
 
         uint64_t now_us = md_now_us();
+        bool is_continuous = pipe->continuous_mode.load(std::memory_order_acquire);
         bool immediate_idr = pipe->force_idr.load(std::memory_order_acquire) && res.has_cached_frame;
-        if (!immediate_idr && now_us < next_frame_us) {
+        if (!immediate_idr && res.has_cached_frame && now_us < next_frame_us) {
             uint64_t wait_us = next_frame_us - now_us;
             if (pacing_timer != nullptr && wait_us > 500ULL) {
                 LARGE_INTEGER due{};
@@ -851,7 +1043,6 @@ static unsigned __stdcall capture_worker_main(void *arg) {
                     break;
                 }
                 if (wr == WAIT_OBJECT_0 + 1u) {
-                    /* Woken by force_idr, bitrate, reconfig, or focus request. */
                     if (pipe->reconfig_dirty.load(std::memory_order_acquire) ||
                         pipe->focus_dirty.load(std::memory_order_acquire) ||
                         pipe->bitrate_dirty.load(std::memory_order_acquire)) {
@@ -866,7 +1057,6 @@ static unsigned __stdcall capture_worker_main(void *arg) {
                 }
             }
 
-            /* Final sub-millisecond settle without busy-burning CPU. */
             if (!pipe->force_idr.load(std::memory_order_acquire)) {
                 while (pipe->running.load(std::memory_order_acquire) && md_now_us() < next_frame_us) {
                     SwitchToThread();
@@ -877,29 +1067,69 @@ static unsigned __stdcall capture_worker_main(void *arg) {
             }
         }
 
-        /* 4. Acquire freshest DXGI desktop frame (non-blocking once initial frame cached). */
-        uint64_t capture_start_us = md_now_us();
+        /* 4. Damage-driven DXGI acquire: AcquireNextFrame(4) returns immediately (<0.05 ms)
+         * whenever DWM presents a new frame or updates the hardware cursor, and sleeps calmly
+         * inside DXGI (~0% CPU) when the desktop is static so Wi-Fi queues never bloat. */
+        UINT acq_timeout = !res.has_cached_frame ? 50u : (is_continuous ? 0u : 4u);
+
         DXGI_OUTDUPL_FRAME_INFO finfo{};
         IDXGIResource *desktop_res = nullptr;
-        UINT acq_timeout = res.has_cached_frame ? 0u : 50u;
         HRESULT ahr = res.dupl->AcquireNextFrame(acq_timeout, &finfo, &desktop_res);
+        uint64_t capture_start_us = md_now_us();
+        bool frame_dirty = false;
 
         if (SUCCEEDED(ahr) && desktop_res != nullptr) {
-            ID3D11Texture2D *desk_tex = nullptr;
-            if (SUCCEEDED(desktop_res->QueryInterface(__uuidof(ID3D11Texture2D),
-                                                      reinterpret_cast<void **>(&desk_tex))) &&
-                desk_tex != nullptr) {
-                if (finfo.LastPresentTime.QuadPart != 0 || finfo.AccumulatedFrames > 0u || !res.has_cached_frame) {
+            bool pixels_updated = (finfo.LastPresentTime.QuadPart != 0 ||
+                                   finfo.AccumulatedFrames > 0u ||
+                                   !res.has_cached_frame);
+            bool cursor_updated = false;
+
+            if (finfo.LastMouseUpdateTime.QuadPart != 0) {
+                bool new_vis = (finfo.PointerPosition.Visible != FALSE);
+                if (new_vis != res.cursor_visible ||
+                    finfo.PointerPosition.Position.x != res.cursor_pos.x ||
+                    finfo.PointerPosition.Position.y != res.cursor_pos.y) {
+                    res.cursor_visible = new_vis;
+                    res.cursor_pos = finfo.PointerPosition.Position;
+                    cursor_updated = true;
+                }
+            }
+            if (finfo.PointerShapeBufferSize > 0u) {
+                res.cursor_shape_buf.resize(finfo.PointerShapeBufferSize);
+                UINT req_sz = 0u;
+                DXGI_OUTDUPL_POINTER_SHAPE_INFO sinfo{};
+                HRESULT shr = res.dupl->GetFramePointerShape(
+                    finfo.PointerShapeBufferSize,
+                    res.cursor_shape_buf.data(),
+                    &req_sz,
+                    &sinfo);
+                if (SUCCEEDED(shr) && req_sz > 0u) {
+                    res.cursor_shape_buf.resize(req_sz);
+                    res.cursor_shape_info = sinfo;
+                    res.has_cursor_shape = true;
+                    cursor_updated = true;
+                }
+            }
+
+            if (pixels_updated) {
+                ID3D11Texture2D *desk_tex = nullptr;
+                if (SUCCEEDED(desktop_res->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                          reinterpret_cast<void **>(&desk_tex))) &&
+                    desk_tex != nullptr) {
                     res.cap_ctx->CopyResource(res.bgra_copy_tex, desk_tex);
                     res.has_cached_frame = true;
+                    desk_tex->Release();
                 }
-                desk_tex->Release();
             }
             desktop_res->Release();
             (void)res.dupl->ReleaseFrame();
+
+            if (pixels_updated || cursor_updated) {
+                res.cursor_composited_dirty = true;
+                frame_dirty = true;
+            }
         } else if (ahr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (!res.has_cached_frame) {
-                /* Wait briefly for first desktop surface to become available. */
                 next_frame_us = md_now_us() + 5000ULL;
                 continue;
             }
@@ -925,6 +1155,18 @@ static unsigned __stdcall capture_worker_main(void *arg) {
             }
         }
 
+        /* Skip encoding when desktop and cursor are completely static, except on explicit
+         * IDR requests, continuous benchmark mode, or a gentle 1 Hz keepalive frame. */
+        bool pending_idr = pipe->force_idr.load(std::memory_order_acquire);
+        bool heartbeat_due = (last_encoded_us == 0u) ||
+                             (capture_start_us >= last_encoded_us + 1000000ULL);
+        bool should_encode = res.has_cached_frame &&
+                             (frame_dirty || pending_idr || is_continuous || heartbeat_due);
+        if (!should_encode) {
+            next_frame_us = md_now_us();
+            continue;
+        }
+
         /* 5. Update cropped window rect dynamically if user moved/resized the focused window. */
         if (res.effective_cropped && res.effective_wid != 0u && res.vp != nullptr) {
             int32_t wl = 0, wt = 0, wr = 0, wb = 0;
@@ -942,7 +1184,7 @@ static unsigned __stdcall capture_worker_main(void *arg) {
             }
         }
 
-        /* 6. Zero-copy GPU encode (direct BGRA into NVENC, or GPU VideoProcessor NV12). */
+        /* 6. Zero-copy GPU encode (composited hardware cursor -> BT.709 NV12 -> NVENC/MFT). */
         ID3D11Texture2D *enc_tex = prepare_encoder_input_texture(res);
         if (enc_tex != nullptr && res.encoder != nullptr) {
             bool want_idr = pipe->force_idr.exchange(false, std::memory_order_acq_rel);
@@ -950,7 +1192,6 @@ static unsigned __stdcall capture_worker_main(void *arg) {
             MdStatus enc_st = md_win_encoder_encode_texture(
                 res.encoder, enc_tex, fid, capture_start_us, capture_start_us, want_idr);
             if (enc_st != MD_OK && res.use_direct_bgra && !res.bgra_verified) {
-                /* Automatic zero-copy fallback to GPU VideoProcessor NV12 if driver rejects ARGB. */
                 res.use_direct_bgra = false;
                 if (init_video_processor(res)) {
                     ID3D11Texture2D *nv12_in = prepare_encoder_input_texture(res);
@@ -960,19 +1201,25 @@ static unsigned __stdcall capture_worker_main(void *arg) {
                     }
                 }
             }
-            if (enc_st == MD_OK && res.use_direct_bgra) {
-                res.bgra_verified = true;
-            }
-            if (enc_st != MD_OK && want_idr) {
+            if (enc_st == MD_OK) {
+                last_encoded_us = capture_start_us;
+                if (res.use_direct_bgra) {
+                    res.bgra_verified = true;
+                }
+            } else if (want_idr) {
                 pipe->force_idr.store(true, std::memory_order_release);
             }
         }
 
         /* 7. Advance pacing deadline cleanly without catchup bursts. */
         uint64_t after_us = md_now_us();
-        next_frame_us += period_us;
-        if (next_frame_us + period_us * 2ULL < after_us) {
-            next_frame_us = after_us + period_us;
+        if (!is_continuous && next_frame_us < capture_start_us) {
+            next_frame_us = capture_start_us + period_us;
+        } else {
+            next_frame_us += period_us;
+            if (next_frame_us + period_us * 2ULL < after_us) {
+                next_frame_us = after_us + period_us;
+            }
         }
     }
 
@@ -1278,6 +1525,14 @@ void md_win_capture_set_prefer_nvenc(MdCapturePipeline *pipe, bool prefer_nvenc)
     EnterCriticalSection(&pipe->lock);
     pipe->prefer_nvenc = prefer_nvenc;
     LeaveCriticalSection(&pipe->lock);
+}
+
+void md_win_capture_set_continuous_mode(MdCapturePipeline *pipe, bool continuous) {
+    if (!pipe) return;
+    pipe->continuous_mode.store(continuous, std::memory_order_release);
+    if (pipe->wake_event != nullptr) {
+        SetEvent(pipe->wake_event);
+    }
 }
 
 bool md_win_capture_get_output_size(const MdCapturePipeline *pipe,

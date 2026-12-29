@@ -1410,6 +1410,7 @@ int main(int argc, char **argv) {
         uint32_t input_sent = 0u;
         uint32_t input_confirmed = 0u;
         uint32_t input_timeouts = 0u;
+        uint32_t input_stale_echoes = 0u;
         std::vector<double> input_rtt_ms_samples;
         uint16_t last_disp_w = 0u;
         uint16_t last_disp_h = 0u;
@@ -1417,6 +1418,13 @@ int main(int argc, char **argv) {
         int max_err_norm_y = 0;
         double max_err_px_x = 0.0;
         double max_err_px_y = 0.0;
+        uint32_t rel_sent = 0u;
+        uint32_t rel_confirmed = 0u;
+        uint32_t rel_backward_jumps = 0u;
+        double rel_expected_dx_px = 0.0;
+        double rel_actual_dx_px = 0.0;
+        double rel_expected_dy_px = 0.0;
+        double rel_actual_dy_px = 0.0;
 
         if (!cfg.skip_input) {
             const uint32_t kMoves = 20u;
@@ -1462,6 +1470,7 @@ int main(int argc, char **argv) {
                 }
 
                 bool matched = false;
+                bool first_update_checked = false;
                 uint64_t matched_us = 0u;
                 int matched_dx = 0;
                 int matched_dy = 0;
@@ -1470,6 +1479,12 @@ int main(int argc, char **argv) {
                     if (state.cursor_updates > prev_updates) {
                         int dx = std::abs((int)state.cursor_nx - (int)target_nx);
                         int dy = std::abs((int)state.cursor_ny - (int)target_ny);
+                        if (!first_update_checked) {
+                            first_update_checked = true;
+                            if (dx > 128 || dy > 128) {
+                                input_stale_echoes++;
+                            }
+                        }
                         if (dx <= 768 && dy <= 768) {
                             matched = true;
                             matched_us = state.last_cursor_us;
@@ -1505,6 +1520,82 @@ int main(int argc, char **argv) {
                     input_timeouts++;
                 }
                 sleep_ms(15u);
+            }
+
+            /* 6b. Rapid MD_MOUSE_MOVE_REL trackpad swipe burst (20x +15px X, +8px Y at 8ms spacing).
+             * Proves monotonic forward movement with ZERO backward phys_moved jumps! */
+            if (last_disp_w > 1u && last_disp_h > 1u) {
+                /* Anchor at clean starting point (16000, 16000) */
+                MdMouseEvent anchor{};
+                anchor.action = MD_MOUSE_MOVE_ABS;
+                anchor.button = MD_BTN_NONE;
+                anchor.x = 16000;
+                anchor.y = 16000;
+                uint8_t awire[32];
+                size_t alen = 0u;
+                if (md_input_encode_mouse(&anchor, awire, sizeof(awire), &alen) == MD_OK) {
+                    (void)md_transport_client_send_mouse_fast(tr, awire, alen);
+                    sleep_ms(40u);
+                }
+
+                pthread_mutex_lock(&state.cursor_mu);
+                uint16_t start_nx = state.cursor_nx;
+                uint16_t start_ny = state.cursor_ny;
+                uint16_t prev_nx = start_nx;
+                uint16_t prev_ny = start_ny;
+                pthread_mutex_unlock(&state.cursor_mu);
+
+                const int32_t step_dx_px = 15;
+                const int32_t step_dy_px = 8;
+                for (uint32_t i = 0u; i < 20u; ++i) {
+                    MdMouseEvent rev{};
+                    rev.action = MD_MOUSE_MOVE_REL;
+                    rev.button = MD_BTN_NONE;
+                    rev.x = step_dx_px * 16; /* delta * 16 fixed-point */
+                    rev.y = step_dy_px * 16;
+                    uint8_t rwire[32];
+                    size_t rlen = 0u;
+                    if (md_input_encode_mouse(&rev, rwire, sizeof(rwire), &rlen) != MD_OK) {
+                        continue;
+                    }
+                    pthread_mutex_lock(&state.cursor_mu);
+                    uint64_t rprev = state.cursor_updates;
+                    pthread_mutex_unlock(&state.cursor_mu);
+
+                    if (md_transport_client_send_mouse_fast(tr, rwire, rlen) != MD_OK) {
+                        continue;
+                    }
+                    rel_sent++;
+                    rel_expected_dx_px += (double)step_dx_px;
+                    rel_expected_dy_px += (double)step_dy_px;
+
+                    struct timespec rdl;
+                    clock_gettime(CLOCK_REALTIME, &rdl);
+                    rdl.tv_nsec += 120000000L;
+                    if (rdl.tv_nsec >= 1000000000L) {
+                        rdl.tv_sec += 1;
+                        rdl.tv_nsec -= 1000000000L;
+                    }
+                    pthread_mutex_lock(&state.cursor_mu);
+                    while (state.cursor_updates == rprev) {
+                        if (pthread_cond_timedwait(&state.cursor_cond, &state.cursor_mu, &rdl) == ETIMEDOUT) {
+                            break;
+                        }
+                    }
+                    if (state.cursor_updates > rprev) {
+                        rel_confirmed++;
+                        if (state.cursor_nx < prev_nx || state.cursor_ny < prev_ny) {
+                            rel_backward_jumps++;
+                        }
+                        prev_nx = state.cursor_nx;
+                        prev_ny = state.cursor_ny;
+                    }
+                    pthread_mutex_unlock(&state.cursor_mu);
+                    sleep_ms(8u);
+                }
+
+                rel_actual_dx_px = ((double)((int)prev_nx - (int)start_nx) * (double)(last_disp_w - 1u)) / 65535.0;
+                rel_actual_dy_px = ((double)((int)prev_ny - (int)start_ny) * (double)(last_disp_h - 1u)) / 65535.0;
             }
         }
 
@@ -1776,6 +1867,7 @@ int main(int argc, char **argv) {
         yyjson_mut_obj_add_uint(out_doc, jinp, "sent", input_sent);
         yyjson_mut_obj_add_uint(out_doc, jinp, "confirmed", input_confirmed);
         yyjson_mut_obj_add_uint(out_doc, jinp, "timeouts", input_timeouts);
+        yyjson_mut_obj_add_uint(out_doc, jinp, "stale_echoes", input_stale_echoes);
         yyjson_mut_obj_add_uint(out_doc, jinp, "last_disp_w", last_disp_w);
         yyjson_mut_obj_add_uint(out_doc, jinp, "last_disp_h", last_disp_h);
         yyjson_mut_obj_add_int(out_doc, jinp, "max_err_norm_x", max_err_norm_x);
@@ -1783,6 +1875,15 @@ int main(int argc, char **argv) {
         yyjson_mut_obj_add_real(out_doc, jinp, "max_err_px_x", std::round(max_err_px_x * 100.0) / 100.0);
         yyjson_mut_obj_add_real(out_doc, jinp, "max_err_px_y", std::round(max_err_px_y * 100.0) / 100.0);
         add_dist_obj(out_doc, jinp, "rtt_ms", input_rtt_dist);
+        yyjson_mut_val *jrel = yyjson_mut_obj(out_doc);
+        yyjson_mut_obj_add_uint(out_doc, jrel, "sent", rel_sent);
+        yyjson_mut_obj_add_uint(out_doc, jrel, "confirmed", rel_confirmed);
+        yyjson_mut_obj_add_uint(out_doc, jrel, "backward_jumps", rel_backward_jumps);
+        yyjson_mut_obj_add_real(out_doc, jrel, "expected_dx_px", std::round(rel_expected_dx_px * 100.0) / 100.0);
+        yyjson_mut_obj_add_real(out_doc, jrel, "actual_dx_px", std::round(rel_actual_dx_px * 100.0) / 100.0);
+        yyjson_mut_obj_add_real(out_doc, jrel, "expected_dy_px", std::round(rel_expected_dy_px * 100.0) / 100.0);
+        yyjson_mut_obj_add_real(out_doc, jrel, "actual_dy_px", std::round(rel_actual_dy_px * 100.0) / 100.0);
+        yyjson_mut_obj_add_val(out_doc, jinp, "relative_swipe", jrel);
         yyjson_mut_obj_add_val(out_doc, root, "input", jinp);
 
         yyjson_mut_val *jwin = yyjson_mut_obj(out_doc);

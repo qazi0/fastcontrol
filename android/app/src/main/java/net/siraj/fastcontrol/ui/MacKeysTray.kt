@@ -41,16 +41,29 @@ import net.siraj.fastcontrol.input.MacKeyMap
 private const val REPEAT_DELAY_MS = 400L
 private const val REPEAT_INTERVAL_MS = 50L
 
-private class LatchKey(val bit: Int, val name: String, val icon: ImageVector)
-private class ChordKey(val name: String, val code: Int, val modifier: Int, val letter: String? = null, val icon: ImageVector? = null)
-
-private val LatchKeys = listOf(
-    LatchKey(MdConstants.MOD_CMD, "Command", FcIcons.Command),
-    LatchKey(MdConstants.MOD_CTRL, "Control", FcIcons.Control),
-    LatchKey(MdConstants.MOD_OPT, "Option", FcIcons.Option),
-    LatchKey(MdConstants.MOD_SHIFT, "Shift", FcIcons.Shift),
+private class LatchKey(val bit: Int, val name: String, val icon: ImageVector? = null, val label: String? = null)
+private class ChordKey(
+    val name: String,
+    val code: Int,
+    val modifier: Int,
+    val modifierLabel: String? = null,
+    val letter: String? = null,
+    val icon: ImageVector? = null,
 )
-private val CommandKeys = listOf(
+
+private val MacLatchKeys = listOf(
+    LatchKey(MdConstants.MOD_CMD, "Command", icon = FcIcons.Command),
+    LatchKey(MdConstants.MOD_CTRL, "Control", icon = FcIcons.Control),
+    LatchKey(MdConstants.MOD_OPT, "Option", icon = FcIcons.Option),
+    LatchKey(MdConstants.MOD_SHIFT, "Shift", icon = FcIcons.Shift),
+)
+private val WinLatchKeys = listOf(
+    LatchKey(MdConstants.MOD_CTRL, "Control", label = "Ctrl"),
+    LatchKey(MdConstants.MOD_CMD, "Windows", label = "Win"),
+    LatchKey(MdConstants.MOD_OPT, "Alt", label = "Alt"),
+    LatchKey(MdConstants.MOD_SHIFT, "Shift", icon = FcIcons.Shift),
+)
+private val MacCommandKeys = listOf(
     ChordKey("Copy", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CMD, letter = "C"),
     ChordKey("Paste", MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CMD, letter = "V"),
     ChordKey("Undo", MacKeyMap.KVK_ANSI_Z, MdConstants.MOD_CMD, letter = "Z"),
@@ -58,21 +71,39 @@ private val CommandKeys = listOf(
     ChordKey("Spotlight", MacKeyMap.KVK_SPACE, MdConstants.MOD_CMD, icon = FcIcons.Space),
     ChordKey("Switch App", MacKeyMap.KVK_TAB, MdConstants.MOD_CMD, icon = FcIcons.Tab),
 )
+private val WinCommandKeys = listOf(
+    ChordKey("Copy", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "C"),
+    ChordKey("Paste", MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "V"),
+    ChordKey("Undo", MacKeyMap.KVK_ANSI_Z, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "Z"),
+    ChordKey("Control K", MacKeyMap.KVK_ANSI_K, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "K"),
+    ChordKey("Start Menu", MacKeyMap.KVK_COMMAND, 0, letter = "Win"),
+    ChordKey("Switch App", MacKeyMap.KVK_TAB, MdConstants.MOD_OPT, modifierLabel = "Alt", icon = FcIcons.Tab),
+)
 private val SymbolRows = listOf("/\\|{}[", "]`~-_=")
+
+/** Pure helper exposing modifier labels for host platform unit verification. */
+internal fun modifierTrayLabels(hostPlatform: String): List<String> =
+    if (hostPlatform == "windows") listOf("Ctrl", "Win", "Alt", "Shift")
+    else listOf("Command", "Control", "Option", "Shift")
 
 /**
  * Six columns by four rows. Modifiers latch for one key and fill with ink while latched.
- * Code Symbols replaces the lower three rows at the same height, so the tray never resizes.
+ * Adapts modifier labels and common shortcut chords to Windows (Ctrl, Win, Alt) when connected
+ * to a Windows host. Code Symbols replaces the lower three rows at the same height, so the tray
+ * never resizes.
  */
 @Composable
 internal fun MacKeysTray(
     latched: Int,
+    hostPlatform: String = "darwin",
     onLatch: (Int) -> Unit,
     onKey: (code: Int, modifiers: Int) -> Unit,
     onSymbol: (Char) -> Unit,
     onText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val isWindows = hostPlatform == "windows"
+    val latchKeys = if (isWindows) WinLatchKeys else MacLatchKeys
     var symbols by remember { mutableStateOf(false) }
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
@@ -85,9 +116,15 @@ internal fun MacKeysTray(
         verticalArrangement = Arrangement.spacedBy(FcSpace.S1),
     ) {
         KeyRow {
-            LatchKeys.forEach { key ->
+            latchKeys.forEach { key ->
                 val on = latched and key.bit != 0
-                KeyCap(key.name, { onLatch(key.bit) }, latched = on) { KeyGlyph(key.icon, on) }
+                KeyCap(key.name, { onLatch(key.bit) }, latched = on) {
+                    if (key.label != null) {
+                        KeyLabel(key.label, on)
+                    } else if (key.icon != null) {
+                        KeyGlyph(key.icon, on)
+                    }
+                }
             }
             KeyCap("Escape", { onKey(MacKeyMap.KVK_ESCAPE, 0) }) { KeyGlyph(FcIcons.Escape) }
             KeyCap("Tab", { onKey(MacKeyMap.KVK_TAB, 0) }) { KeyGlyph(FcIcons.Tab) }
@@ -111,16 +148,39 @@ internal fun MacKeysTray(
                 KeyCap("Delete", { onKey(MacKeyMap.KVK_DELETE, 0) }, repeats = true) { KeyGlyph(FcIcons.Delete) }
                 KeyCap("Return", { onKey(MacKeyMap.KVK_RETURN, 0) }) { KeyGlyph(FcIcons.Return) }
             }
-            KeyRow { CommandKeys.forEach { ChordCap(it, FcIcons.Command, onKey) } }
-            KeyRow {
-                ChordCap(ChordKey("Control C", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CTRL, letter = "C"), FcIcons.Control, onKey)
-                KeyCap("Type Phone Clipboard", {
-                    clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let(onText)
-                }) { KeyGlyph(FcIcons.Paste) }
-                KeyCap("Previous Space", { onKey(MacKeyMap.KVK_LEFT_ARROW, MdConstants.MOD_CTRL) }) { ChordGlyph(FcIcons.Control, icon = FcIcons.Left) }
-                KeyCap("Next Space", { onKey(MacKeyMap.KVK_RIGHT_ARROW, MdConstants.MOD_CTRL) }) { ChordGlyph(FcIcons.Control, icon = FcIcons.Right) }
-                KeyCap("Mission Control", { onKey(MacKeyMap.KVK_UP_ARROW, MdConstants.MOD_CTRL) }) { ChordGlyph(FcIcons.Control, icon = FcIcons.ArrowUp) }
-                SymbolToggle(false) { symbols = true }
+            if (isWindows) {
+                KeyRow { WinCommandKeys.forEach { TextChordCap(it, onKey) } }
+                KeyRow {
+                    TextChordCap(
+                        ChordKey("Select All", MacKeyMap.KVK_ANSI_A, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "A"),
+                        onKey,
+                    )
+                    KeyCap("Type Phone Clipboard", {
+                        clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let(onText)
+                    }) { KeyGlyph(FcIcons.Paste) }
+                    KeyCap("Previous Desktop", { onKey(MacKeyMap.KVK_LEFT_ARROW, MdConstants.MOD_CMD or MdConstants.MOD_CTRL) }) {
+                        TextChordGlyph("Win", icon = FcIcons.Left)
+                    }
+                    KeyCap("Next Desktop", { onKey(MacKeyMap.KVK_RIGHT_ARROW, MdConstants.MOD_CMD or MdConstants.MOD_CTRL) }) {
+                        TextChordGlyph("Win", icon = FcIcons.Right)
+                    }
+                    KeyCap("Task View", { onKey(MacKeyMap.KVK_TAB, MdConstants.MOD_CMD) }) {
+                        TextChordGlyph("Win", icon = FcIcons.Tab)
+                    }
+                    SymbolToggle(false) { symbols = true }
+                }
+            } else {
+                KeyRow { MacCommandKeys.forEach { ChordCap(it, FcIcons.Command, onKey) } }
+                KeyRow {
+                    ChordCap(ChordKey("Control C", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CTRL, letter = "C"), FcIcons.Control, onKey)
+                    KeyCap("Type Phone Clipboard", {
+                        clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let(onText)
+                    }) { KeyGlyph(FcIcons.Paste) }
+                    KeyCap("Previous Space", { onKey(MacKeyMap.KVK_LEFT_ARROW, MdConstants.MOD_CTRL) }) { ChordGlyph(FcIcons.Control, icon = FcIcons.Left) }
+                    KeyCap("Next Space", { onKey(MacKeyMap.KVK_RIGHT_ARROW, MdConstants.MOD_CTRL) }) { ChordGlyph(FcIcons.Control, icon = FcIcons.Right) }
+                    KeyCap("Mission Control", { onKey(MacKeyMap.KVK_UP_ARROW, MdConstants.MOD_CTRL) }) { ChordGlyph(FcIcons.Control, icon = FcIcons.ArrowUp) }
+                    SymbolToggle(false) { symbols = true }
+                }
             }
         }
     }
@@ -134,6 +194,19 @@ private fun KeyRow(content: @Composable RowScope.() -> Unit) {
 @Composable
 private fun RowScope.ChordCap(key: ChordKey, modifierIcon: ImageVector, onKey: (Int, Int) -> Unit) {
     KeyCap(key.name, { onKey(key.code, key.modifier) }) { ChordGlyph(modifierIcon, key.letter, key.icon) }
+}
+
+@Composable
+private fun RowScope.TextChordCap(key: ChordKey, onKey: (Int, Int) -> Unit) {
+    KeyCap(key.name, { onKey(key.code, key.modifier) }) {
+        if (key.modifierLabel != null) {
+            TextChordGlyph(key.modifierLabel, key.letter, key.icon)
+        } else if (key.letter != null) {
+            KeyLabel(key.letter, latched = false)
+        } else if (key.icon != null) {
+            KeyGlyph(key.icon)
+        }
+    }
 }
 
 @Composable
@@ -153,11 +226,24 @@ private fun KeyGlyph(icon: ImageVector, latched: Boolean = false) =
     FcIcon(icon, tint = if (latched) Fc.colors.onInk else Fc.colors.ink, size = 20.dp)
 
 @Composable
+private fun KeyLabel(text: String, latched: Boolean = false) =
+    FcText(text, Fc.type.bodyMedium, color = if (latched) Fc.colors.onInk else Fc.colors.ink, maxLines = 1)
+
+@Composable
 private fun ChordGlyph(modifierIcon: ImageVector, letter: String? = null, icon: ImageVector? = null) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         FcIcon(modifierIcon, tint = Fc.colors.muted, size = 14.dp)
         if (letter != null) FcText(letter, Fc.type.keyMono, maxLines = 1)
         if (icon != null) FcIcon(icon, tint = Fc.colors.ink, size = 16.dp)
+    }
+}
+
+@Composable
+private fun TextChordGlyph(modifierLabel: String, letter: String? = null, icon: ImageVector? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        FcText(modifierLabel, Fc.type.meta, color = Fc.colors.muted, maxLines = 1)
+        if (letter != null) FcText(letter, Fc.type.bodyMedium, color = Fc.colors.ink, maxLines = 1)
+        if (icon != null) FcIcon(icon, tint = Fc.colors.ink, size = 14.dp)
     }
 }
 

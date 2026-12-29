@@ -296,7 +296,7 @@ private fun LiveScreenContent(
                         callbacks = callbacks,
                         modifier = Modifier.movable(topPosition),
                     )
-                    if (state.voiceCallActive) {
+                    if (state.voiceCallActive && state.freefallAvailable) {
                         VoiceCallBar(
                             text = state.voiceCallText,
                             running = state.voiceCallRunning,
@@ -323,9 +323,17 @@ private fun LiveScreenContent(
                         )
                     }
                     if (panel == OpenPanel.KEYS && !(short && typing)) {
-                        MacKeysTray(latched, onLatch = { latched = latched xor it }, onKey = { code, modifiers -> sendKey(code, modifiers) }, onSymbol = { sendText(it.toString()) }, onText = callbacks::onSendText)
+                        MacKeysTray(
+                            latched = latched,
+                            hostPlatform = state.hostPlatform,
+                            onLatch = { latched = latched xor it },
+                            onKey = { code, modifiers -> sendKey(code, modifiers) },
+                            onSymbol = { sendText(it.toString()) },
+                            onText = callbacks::onSendText,
+                        )
                     }
                     BottomControlBar(
+                        hostPlatform = state.hostPlatform,
                         expanded = bottomOpen,
                         keysOpen = panel == OpenPanel.KEYS,
                         keyboardOpen = typing,
@@ -400,7 +408,7 @@ private fun TouchLayer(callbacks: ScreenOverlayCallbacks) {
         modifier = Modifier
             .fillMaxSize()
             .systemGestureExclusion { Rect(0f, 0f, it.size.width.toFloat(), (it.size.height - zonePx).coerceAtLeast(0f)) }
-            .semantics { contentDescription = "Mac Screen" },
+            .semantics { contentDescription = "Live Screen" },
         factory = { context ->
             View(context).apply { setOnTouchListener { view, event -> current.onTouchMotion(event, view.width, view.height) } }
         },
@@ -532,8 +540,9 @@ private fun CenterStatus(state: ScreenOverlayState, callbacks: ScreenOverlayCall
             TextAction("Retry", Modifier.fillMaxWidth(), primary = true, onClick = callbacks::onRetry)
         }
     } else if (late) {
+        val fallbackHost = if (state.hostPlatform == "windows") "Computer" else "Mac"
         CircularProgressIndicator(
-            modifier = modifier.size(24.dp).semantics { contentDescription = "Connecting To ${state.hostName.ifBlank { "Mac" }}" },
+            modifier = modifier.size(24.dp).semantics { contentDescription = "Connecting To ${state.hostName.ifBlank { fallbackHost }}" },
             color = Fc.colors.ink,
             trackColor = Fc.colors.high,
             strokeWidth = 2.dp,

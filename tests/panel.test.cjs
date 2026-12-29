@@ -33,10 +33,10 @@ const REPORT = {
   speech: { available: true, engines: [{ id: "parakeet", label: "Parakeet ANE", ready: true }, { id: "whisper", label: "Whisper", ready: false }] },
   freefall: { available: true, provider: "chatgpt:", providers: [{ id: "chatgpt:", label: "Codex" }, { id: "agy:x", label: "Antigravity" }] },
 };
-function harness({ native = true, caps = CAPS, ok = true, threads = [], report = REPORT, reply = { ok: true } } = {}) {
+function harness({ native = true, caps = CAPS, ok = true, threads = [], report = REPORT, reply = { ok: true }, platform = "darwin", name = "Work Mac" } = {}) {
   const elements = {}, calls = [], opened = [], toasts = [], bridge = [];
   const get = (id) => (elements[id] ||= element(id));
-  const server = { id: "m1", name: "Work Mac", url: "http://192.168.1.101:8787", token: "tok", platform: "darwin" };
+  const server = { id: "m1", name, url: "http://192.168.1.101:8787", token: "tok", platform };
   const conn = { s: server, ok, state: ok ? "on" : "off", base: server.url, hostCaps: caps, capabilities: { codex: true, antigravity: true }, byProvider: { antigravity: { threads } }, threads: [], send() {}, connect: (arg) => calls.push(["connect", arg]), call: async (message) => { calls.push(message); return reply; } };
   const Native = native ? {
     screenVersion: () => 1, openScreen: (json) => bridge.push(["openScreen", JSON.parse(json)]), startVoiceCall: (id) => bridge.push(["startVoiceCall", id]), endVoiceCall: () => bridge.push(["endVoiceCall"]),
@@ -313,4 +313,63 @@ test("Home Running ignores agent filter while Recent honors S.agentFilter", () =
   const allHtml = get("home-list").innerHTML;
   assert.match(allHtml, /Old Antigravity/);
   assert.match(allHtml, /Recent Codex/);
+});
+
+test("Windows hosts hide Voice Call and Freefall controls, block call clicks, and use Computer tooltips", async () => {
+  const winCaps = { agents: true, screen: true, voice: true, clipboard: true, freefall: false, speech: ["whisper"] };
+  const winReport = {
+    rev: 4,
+    platform: "windows",
+    capabilities: winCaps,
+    screen: { available: true, streaming: false, permissions: { screenRecording: true, accessibility: true }, metrics: null },
+    settings: { autoSyncClipboard: true, cursorHighlightGlow: true, mouseMode: "trackpad", sttProvider: "whisper", freefallProvider: "chatgpt:" },
+    speech: { available: true, engines: [{ id: "whisper", label: "Whisper", ready: true }] },
+    freefall: { available: false, provider: "chatgpt:", providers: [{ id: "chatgpt:", label: "Codex" }] },
+  };
+  const h = harness({ platform: "windows", name: "OMEN PC", caps: winCaps, report: winReport });
+  h.c.openPanel("m1", true);
+  await h.settle();
+
+  // Voice Call and Freefall Provider stay strictly hidden on Windows.
+  assert.match(h.part("act"), /Open Live Screen/);
+  assert.doesNotMatch(h.part("act"), /Voice Call|data-do="call"/);
+  assert.match(h.part("act"), /Dictate To Computer/);
+  assert.doesNotMatch(h.part("act"), /Dictate To Mac/);
+  assert.doesNotMatch(h.part("ctl"), /Freefall Provider/);
+  assert.doesNotMatch(h.part("con"), /Copy Recovery Command/);
+
+  // Tooltips say Computer, never Mac.
+  assert.match(h.part("ctl"), /Copies Text Between the Phone and the Computer/);
+  assert.match(h.part("ctl"), /Marks the Computer Pointer on Live Screen/);
+  assert.match(h.part("ctl"), /Runs on This Computer/);
+  assert.doesNotMatch(h.part("ctl"), /the Mac|Mac Pointer/);
+
+  // Programmatic Voice Call click is blocked and never invokes Native.startVoiceCall.
+  h.click("[data-do]", { do: "call" });
+  assert.equal(h.bridge.filter((x) => x[0] === "startVoiceCall").length, 0);
+  assert.equal(h.toasts.at(-1), "Freefall Is Unavailable On This Computer");
+
+  // Home dock hides Voice Call on Windows and labels Dictate for Computer.
+  h.S.view = "home";
+  h.c.renderHomeChrome();
+  assert.equal(h.get("dock-call").classList.contains("hidden"), true);
+  assert.equal(h.get("dock-dictate").classList.contains("hidden"), false);
+  assert.equal(h.get("dock-dictate").attrs["aria-label"], "Dictate To Computer");
+
+  // Even if hostCaps.freefall is stale true, control-panel freefall.available=false hides Voice Call and Freefall Provider.
+  const stale = harness({
+    platform: "windows",
+    name: "OMEN PC",
+    caps: { ...winCaps, freefall: true },
+    report: { ...winReport, capabilities: { ...winCaps, freefall: false }, freefall: { available: false, providers: [{ id: "chatgpt:", label: "Codex" }] } },
+  });
+  stale.c.openPanel("m1", true);
+  await stale.settle();
+  assert.doesNotMatch(stale.part("act"), /Voice Call|data-do="call"/);
+  assert.doesNotMatch(stale.part("ctl"), /Freefall Provider/);
+
+  // Native rejection error emitted via onVoiceCallState clears callbar and surfaces toast.
+  h.c.onVoiceCallState({ v: 1, server: "m1", active: false, listening: false, running: false, text: "", error: "Freefall Is Unavailable On This Computer" });
+  assert.equal(h.get("callbar").classList.contains("hidden"), true);
+  assert.equal(h.toasts.at(-1), "Freefall Is Unavailable On This Computer");
 });

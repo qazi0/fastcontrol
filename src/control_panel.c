@@ -620,7 +620,15 @@ void handle_screen_bootstrap_post(Hub *hub, const HttpRequest *req, HttpResponse
     ScreenHostMetrics sm;
     screen_host_get_metrics(sh, &sm);
     const RelayConfig *cfg = hub_config(hub);
+    SpeechManager *sp = hub_speech(hub);
     uint16_t udp_port = screen_host_udp_port(sh);
+
+    bool ff_avail = host_freefall_available();
+    bool sp_avail = speech_available(sp);
+    bool clip_avail = false;
+#if defined(__APPLE__) || defined(_WIN32)
+    clip_avail = true;
+#endif
 
     NetHostEndpoint eps[16];
     size_t ep_count = net_get_host_endpoints(udp_port, eps, 16u);
@@ -638,9 +646,21 @@ void handle_screen_bootstrap_post(Hub *hub, const HttpRequest *req, HttpResponse
     yyjson_mut_obj_add_strcpy(doc, root, "hostEd25519Pk", host_ed);
 #ifdef _WIN32
     yyjson_mut_obj_add_strcpy(doc, root, "hostName", (cfg && cfg->host_name[0]) ? cfg->host_name : "Windows");
-#else
+    yyjson_mut_obj_add_str(doc, root, "platform", "windows");
+#elif defined(__APPLE__)
     yyjson_mut_obj_add_strcpy(doc, root, "hostName", (cfg && cfg->host_name[0]) ? cfg->host_name : "Mac");
+    yyjson_mut_obj_add_str(doc, root, "platform", "darwin");
+#else
+    yyjson_mut_obj_add_strcpy(doc, root, "hostName", (cfg && cfg->host_name[0]) ? cfg->host_name : "Host");
+    yyjson_mut_obj_add_str(doc, root, "platform", "linux");
 #endif
+
+    yyjson_mut_val *caps = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, caps, "freefall", ff_avail);
+    yyjson_mut_obj_add_bool(doc, caps, "speech", sp_avail);
+    yyjson_mut_obj_add_bool(doc, caps, "voice", sp_avail || ff_avail);
+    yyjson_mut_obj_add_bool(doc, caps, "clipboard", clip_avail);
+    yyjson_mut_obj_add_val(doc, root, "capabilities", caps);
 
     yyjson_mut_val *ep_arr = yyjson_mut_arr(doc);
     for (size_t i = 0u; i < ep_count; ++i) {

@@ -35,7 +35,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
@@ -57,6 +62,22 @@ private const val WINDOW_LIMIT = 6
 private val QualityLabels = listOf("Crisp Text", "Balanced", "Low Data")
 private val FrameRates = listOf(30, 60, 120)
 private val Codecs = listOf("hevc" to "HEVC", "h264" to "H.264")
+private val WinKeysIcon by lazy {
+    ImageVector.Builder(
+        name = "WindowsKeys",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).addPath(
+        pathData = addPathNodes("M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z"),
+        pathFillType = PathFillType.NonZero,
+        stroke = SolidColor(Color.Black),
+        strokeLineWidth = 1.7f,
+        strokeLineCap = StrokeCap.Round,
+        strokeLineJoin = StrokeJoin.Round,
+    ).build()
+}
 
 /** Where the user dragged a bar. Kept on screen: sideways to the edges, and up to 45% inward. */
 @Stable
@@ -109,14 +130,16 @@ internal fun TopControlBar(
         FcIconButton(FcIcons.Back, back, callbacks::onBack)
         StreamStatus(state, Modifier.weight(1f))
         FcIconButton(FcIcons.Rotate, "Rotate", callbacks::onToggleRotate)
-        FcIconButton(
-            icon = if (state.voiceCallActive) FcIcons.PhoneEnd else FcIcons.Phone,
-            label = if (state.voiceCallActive) "End Voice Call" else "Start Voice Call",
-            onClick = callbacks::onToggleVoiceCall,
-            active = state.voiceCallActive,
-            activeContainer = Color(0xFF33181B),
-            activeTint = Fc.colors.error,
-        )
+        if (state.freefallAvailable) {
+            FcIconButton(
+                icon = if (state.voiceCallActive) FcIcons.PhoneEnd else FcIcons.Phone,
+                label = if (state.voiceCallActive) "End Voice Call" else "Start Voice Call",
+                onClick = callbacks::onToggleVoiceCall,
+                active = state.voiceCallActive,
+                activeContainer = Color(0xFF33181B),
+                activeTint = Fc.colors.error,
+            )
+        }
         FcIconButton(
             icon = FcIcons.Controls,
             label = "Controls",
@@ -145,9 +168,10 @@ private fun StreamStatus(state: ScreenOverlayState, modifier: Modifier) {
     }
 }
 
-/** 316dp: Mac Keys, Keyboard, Dictate, Paste Image, Return, Hide. */
+/** 316dp: Host Keys, Keyboard, Dictate, Paste Image, Return, Hide. */
 @Composable
 internal fun BottomControlBar(
+    hostPlatform: String,
     expanded: Boolean,
     keysOpen: Boolean,
     keyboardOpen: Boolean,
@@ -160,10 +184,17 @@ internal fun BottomControlBar(
     callbacks: ScreenOverlayCallbacks,
     modifier: Modifier = Modifier,
 ) {
+    val isWindows = hostPlatform == "windows"
+    val keysIcon = if (isWindows) WinKeysIcon else FcIcons.Command
+    val keysToggleLabel = when {
+        isWindows -> if (keysOpen) "Hide Windows Keys" else "Show Windows Keys"
+        hostPlatform == "darwin" -> if (keysOpen) "Hide Mac Keys" else "Show Mac Keys"
+        else -> if (keysOpen) "Hide Keys" else "Show Keys"
+    }
     if (!expanded) {
         Box(modifier.fcFloating()) {
             FcIconButton(
-                icon = FcIcons.Command,
+                icon = keysIcon,
                 label = "Show Keys",
                 onClick = { onExpand(true) },
                 active = latched,
@@ -179,8 +210,8 @@ internal fun BottomControlBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FcIconButton(
-            icon = FcIcons.Command,
-            label = if (keysOpen) "Hide Mac Keys" else "Show Mac Keys",
+            icon = keysIcon,
+            label = keysToggleLabel,
             onClick = onToggleKeys,
             active = keysOpen || latched,
             activeContainer = Fc.colors.high,

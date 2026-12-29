@@ -139,14 +139,33 @@ static bool lookup_hwnd_bounds(uint32_t window_id, RECT *out_rect) {
 
 static void pixel_to_vdesk_abs(double px, double py, LONG *out_ax, LONG *out_ay) {
     RECT vr = virtual_desktop_rect();
-    double vw = std::max(1.0, (double)(vr.right - vr.left) - 1.0);
-    double vh = std::max(1.0, (double)(vr.bottom - vr.top) - 1.0);
-    double nx = (px - (double)vr.left) / vw;
-    double ny = (py - (double)vr.top) / vh;
+    double vw = std::max(1.0, (double)(vr.right - vr.left));
+    double vh = std::max(1.0, (double)(vr.bottom - vr.top));
+    double ax = std::floor(((px - (double)vr.left) + 0.5) * 65536.0 / vw);
+    double ay = std::floor(((py - (double)vr.top) + 0.5) * 65536.0 / vh);
+    ax = std::max(0.0, std::min(ax, 65535.0));
+    ay = std::max(0.0, std::min(ay, 65535.0));
+    *out_ax = (LONG)ax;
+    *out_ay = (LONG)ay;
+}
+
+static void pixel_to_target_norm(double px,
+                                 double py,
+                                 const RECT &target_rect,
+                                 uint16_t *out_nx,
+                                 uint16_t *out_ny,
+                                 uint16_t *out_disp_w,
+                                 uint16_t *out_disp_h) {
+    LONG rw = std::max<LONG>(1, target_rect.right - target_rect.left);
+    LONG rh = std::max<LONG>(1, target_rect.bottom - target_rect.top);
+    double nx = (px - (double)target_rect.left) / std::max(1.0, (double)rw - 1.0);
+    double ny = (py - (double)target_rect.top) / std::max(1.0, (double)rh - 1.0);
     nx = std::max(0.0, std::min(nx, 1.0));
     ny = std::max(0.0, std::min(ny, 1.0));
-    *out_ax = (LONG)std::floor(nx * 65535.0 + 0.5);
-    *out_ay = (LONG)std::floor(ny * 65535.0 + 0.5);
+    if (out_nx) *out_nx = (uint16_t)(nx * 65535.0 + 0.5);
+    if (out_ny) *out_ny = (uint16_t)(ny * 65535.0 + 0.5);
+    if (out_disp_w) *out_disp_w = (uint16_t)std::min<LONG>(65535, rw);
+    if (out_disp_h) *out_disp_h = (uint16_t)std::min<LONG>(65535, rh);
 }
 
 static void send_vk_event(WORD vk, bool extended, bool is_down) {
@@ -718,7 +737,13 @@ bool md_win_get_window_bounds(uint32_t window_id,
     return true;
 }
 
-MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, bool cropped) {
+MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
+                                uint32_t focus_window_id,
+                                bool cropped,
+                                uint16_t *out_nx,
+                                uint16_t *out_ny,
+                                uint16_t *out_disp_w,
+                                uint16_t *out_disp_h) {
     if (!ev) {
         return MD_ERR_INVALID_ARG;
     }
@@ -731,8 +756,18 @@ MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, b
     bool is_up = (ev->action == MD_MOUSE_UP || ev->action == MD_MOUSE_UP_AT_CURSOR);
     bool at_cursor = (ev->action == MD_MOUSE_DOWN_AT_CURSOR || ev->action == MD_MOUSE_UP_AT_CURSOR);
 
+    RECT target_rect = primary_monitor_rect();
+    if (cropped && focus_window_id != 0u) {
+        RECT wr{};
+        if (lookup_hwnd_bounds(focus_window_id, &wr)) {
+            target_rect = wr;
+        }
+    }
+
     INPUT in{};
     in.type = INPUT_MOUSE;
+    double committed_x = g_cursor_x;
+    double committed_y = g_cursor_y;
 
     if (!at_cursor) {
         double target_x = 0.0;
@@ -740,15 +775,19 @@ MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, b
 
         if (ev->action == MD_MOUSE_MOVE_REL) {
             POINT actual{};
-            (void)GetCursorPos(&actual);
+            bool got_actual = (GetCursorPos(&actual) != FALSE);
             double cur_x = g_cursor_x;
             double cur_y = g_cursor_y;
-            double dx_drift = (double)actual.x - cur_x;
-            double dy_drift = (double)actual.y - cur_y;
-            bool phys_moved = (dx_drift * dx_drift + dy_drift * dy_drift) > 25.0;
-            if (!g_cursor_valid || now_us > g_last_cursor_move_us + 180000ULL || phys_moved) {
-                cur_x = (double)actual.x;
-                cur_y = (double)actual.y;
+            double dx_drift = got_actual ? ((double)actual.x - (double)std::llround(cur_x)) : 0.0;
+            double dy_drift = got_actual ? ((double)actual.y - (double)std::llround(cur_y)) : 0.0;
+            /* Because SetCursorPos updates win32k synchronously on every move, actual.x/y matches
+             * our last committed integer pixel immediately; > 4 px drift means physical mouse input. */
+            bool phys_moved = got_actual && ((dx_drift * dx_drift + dy_drift * dy_drift) > 16.0);
+            if (!g_cursor_valid || now_us > g_last_cursor_move_us + 250000ULL || phys_moved) {
+                if (got_actual) {
+                    cur_x = (double)actual.x;
+                    cur_y = (double)actual.y;
+                }
             }
             cur_x += (double)ev->x / 16.0;
             cur_y += (double)ev->y / 16.0;
@@ -759,13 +798,6 @@ MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, b
             target_x = cur_x;
             target_y = cur_y;
         } else {
-            RECT target_rect = primary_monitor_rect();
-            if (cropped && focus_window_id != 0u) {
-                RECT wr{};
-                if (lookup_hwnd_bounds(focus_window_id, &wr)) {
-                    target_rect = wr;
-                }
-            }
             double tw = std::max(1.0, (double)(target_rect.right - target_rect.left) - 1.0);
             double th = std::max(1.0, (double)(target_rect.bottom - target_rect.top) - 1.0);
             double nx = (double)std::max<int32_t>(0, std::min<int32_t>(ev->x, 65535)) / 65535.0;
@@ -774,16 +806,34 @@ MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, b
             target_y = (double)target_rect.top + ny * th;
         }
 
+        int ix = (int)std::llround(target_x);
+        int iy = (int)std::llround(target_y);
         g_cursor_x = target_x;
         g_cursor_y = target_y;
         g_cursor_valid = true;
         g_last_cursor_move_us = now_us;
+        committed_x = (double)ix;
+        committed_y = (double)iy;
+
+        /* Move kernel cursor synchronously FIRST so GetCursorPos and ack_mouse_seq never lag. */
+        (void)SetCursorPos(ix, iy);
 
         LONG ax = 0, ay = 0;
-        pixel_to_vdesk_abs(target_x, target_y, &ax, &ay);
+        pixel_to_vdesk_abs((double)ix, (double)iy, &ax, &ay);
         in.mi.dx = ax;
         in.mi.dy = ay;
         in.mi.dwFlags |= (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+    } else {
+        if (!g_cursor_valid || now_us > g_last_cursor_move_us + 250000ULL) {
+            POINT actual{};
+            if (GetCursorPos(&actual) != FALSE) {
+                g_cursor_x = (double)actual.x;
+                g_cursor_y = (double)actual.y;
+                g_cursor_valid = true;
+            }
+        }
+        committed_x = (double)std::llround(g_cursor_x);
+        committed_y = (double)std::llround(g_cursor_y);
     }
 
     if (is_down) {
@@ -810,8 +860,18 @@ MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, b
     if (in.mi.dwFlags != 0u) {
         sent = SendInput(1u, &in, sizeof(INPUT));
     }
+
+    if (out_nx || out_ny || out_disp_w || out_disp_h) {
+        pixel_to_target_norm(committed_x, committed_y, target_rect,
+                             out_nx, out_ny, out_disp_w, out_disp_h);
+    }
+
     LeaveCriticalSection(&g_input_lock);
     return (in.mi.dwFlags == 0u || sent == 1u) ? MD_OK : MD_ERR_IO;
+}
+
+MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, bool cropped) {
+    return md_win_inject_mouse_ex(ev, focus_window_id, cropped, nullptr, nullptr, nullptr, nullptr);
 }
 
 bool md_win_get_cursor_norm_ex(uint32_t focus_window_id,
@@ -838,20 +898,29 @@ bool md_win_get_cursor_norm_ex(uint32_t focus_window_id,
         return false;
     }
 
-    POINT pt{};
-    if (GetCursorPos(&pt) == FALSE) {
+    EnterCriticalSection(&g_input_lock);
+    uint64_t now_us = md_now_us();
+    double px = 0.0;
+    double py = 0.0;
+    bool ok = false;
+    if (g_cursor_valid && now_us <= g_last_cursor_move_us + 250000ULL) {
+        px = (double)std::llround(g_cursor_x);
+        py = (double)std::llround(g_cursor_y);
+        ok = true;
+    } else {
+        POINT pt{};
+        if (GetCursorPos(&pt) != FALSE) {
+            px = (double)pt.x;
+            py = (double)pt.y;
+            ok = true;
+        }
+    }
+    LeaveCriticalSection(&g_input_lock);
+    if (!ok) {
         return false;
     }
 
-    double nx = ((double)pt.x - (double)target_rect.left) / std::max(1.0, (double)rw - 1.0);
-    double ny = ((double)pt.y - (double)target_rect.top) / std::max(1.0, (double)rh - 1.0);
-    nx = std::max(0.0, std::min(nx, 1.0));
-    ny = std::max(0.0, std::min(ny, 1.0));
-
-    *out_nx = (uint16_t)(nx * 65535.0 + 0.5);
-    *out_ny = (uint16_t)(ny * 65535.0 + 0.5);
-    if (out_disp_w) *out_disp_w = (uint16_t)std::min<LONG>(65535, rw);
-    if (out_disp_h) *out_disp_h = (uint16_t)std::min<LONG>(65535, rh);
+    pixel_to_target_norm(px, py, target_rect, out_nx, out_ny, out_disp_w, out_disp_h);
     return true;
 }
 

@@ -204,6 +204,7 @@ static void run_codec_capture_bench(MdVideoCodec codec,
           pipe != nullptr,
           "md_capture_create failed");
     md_win_capture_set_prefer_nvenc(pipe, prefer_nvenc);
+    md_win_capture_set_continuous_mode(pipe, true);
     CHECK(!md_win_capture_has_retained_resources(pipe),
           "pipeline must hold zero GPU resources before start");
 
@@ -298,6 +299,7 @@ static void test_5x_lifecycle_zero_handle_memory_leak(void) {
         CHECK(md_capture_create(stats.codec, 1920u, 1080u, 60u, 12000u,
                                 on_test_frame, &stats, &pipe) == MD_OK && pipe != nullptr,
               "cycle md_capture_create failed");
+        md_win_capture_set_continuous_mode(pipe, true);
         CHECK(md_capture_start(pipe) == MD_OK, "cycle md_capture_start failed");
         (void)WaitForSingleObject(stats.target_event, 2000u);
         md_capture_stop(pipe);
@@ -370,6 +372,109 @@ static void test_windows_cursor_permissions_clipboard(void) {
     if (had_orig) {
         (void)md_win_set_clipboard_text(orig_buf, orig_len);
     }
+}
+
+static void test_damage_driven_static_and_cursor_sync(void) {
+    /* 1. Verify damage-driven mode does NOT blast 120 duplicate frames/sec on a static desktop,
+     * yet wakes instantly on force_keyframe and cursor movement. */
+    CaptureStats stats;
+    stats.codec = MD_CODEC_HEVC;
+    stats.target_frames = 1000u;
+
+    MdCapturePipeline *pipe = nullptr;
+    CHECK(md_capture_create(MD_CODEC_HEVC, 1920u, 1080u, 120u, 20000u,
+                            on_test_frame, &stats, &pipe) == MD_OK && pipe != nullptr,
+          "damage-driven create failed");
+    CHECK(md_capture_start(pipe) == MD_OK, "damage-driven start failed");
+
+    Sleep(1500u);
+    EnterCriticalSection(&stats.mu);
+    uint32_t static_frames = stats.count;
+    uint32_t static_kfs = stats.keyframes;
+    LeaveCriticalSection(&stats.mu);
+
+    /* Force IDR on static desktop and verify immediate emission within 150 ms. */
+    CHECK(md_capture_force_keyframe(pipe) == MD_OK, "damage-driven force_keyframe failed");
+    uint64_t t_idr0 = md_now_us();
+    bool got_idr = false;
+    while (md_now_us() - t_idr0 < 200000ULL) {
+        EnterCriticalSection(&stats.mu);
+        uint32_t cur_kfs = stats.keyframes;
+        LeaveCriticalSection(&stats.mu);
+        if (cur_kfs > static_kfs) {
+            got_idr = true;
+            break;
+        }
+        Sleep(5u);
+    }
+
+    /* 2. Verify synchronous pinpoint cursor sync (0 px lag) and cursor-move video wakeup. */
+    POINT orig_pt{};
+    bool had_orig_pt = (GetCursorPos(&orig_pt) != FALSE);
+
+    static const int kTestCoords[4][2] = {
+        {16384, 16384},
+        {49152, 16384},
+        {49152, 49152},
+        {32768, 32768}
+    };
+    int max_err_px = 0;
+    for (int i = 0; i < 4; ++i) {
+        MdMouseEvent ev{};
+        ev.action = MD_MOUSE_MOVE_ABS;
+        ev.x = kTestCoords[i][0];
+        ev.y = kTestCoords[i][1];
+        uint16_t rnx = 0u, rny = 0u, rdw = 0u, rdh = 0u;
+        CHECK(md_win_inject_mouse_ex(&ev, 0u, false, &rnx, &rny, &rdw, &rdh) == MD_OK,
+              "md_win_inject_mouse_ex abs failed");
+        POINT live{};
+        CHECK(GetCursorPos(&live) != FALSE, "GetCursorPos after inject failed");
+        int exp_x = (int)((double)kTestCoords[i][0] / 65535.0 * (double)(rdw - 1u) + 0.5);
+        int exp_y = (int)((double)kTestCoords[i][1] / 65535.0 * (double)(rdh - 1u) + 0.5);
+        int ex = std::abs((int)live.x - exp_x);
+        int ey = std::abs((int)live.y - exp_y);
+        if (ex > max_err_px) max_err_px = ex;
+        if (ey > max_err_px) max_err_px = ey;
+        Sleep(20u);
+    }
+
+    /* Test relative mouse move continuity (no backward snap). */
+    MdMouseEvent rel{};
+    rel.action = MD_MOUSE_MOVE_REL;
+    rel.x = 10 * 16;
+    rel.y = -10 * 16;
+    POINT before_rel{};
+    (void)GetCursorPos(&before_rel);
+    uint16_t rnx = 0u, rny = 0u, rdw = 0u, rdh = 0u;
+    CHECK(md_win_inject_mouse_ex(&rel, 0u, false, &rnx, &rny, &rdw, &rdh) == MD_OK,
+          "md_win_inject_mouse_ex rel failed");
+    POINT after_rel{};
+    (void)GetCursorPos(&after_rel);
+    int rel_dx = (int)after_rel.x - (int)before_rel.x;
+    int rel_dy = (int)after_rel.y - (int)before_rel.y;
+
+    if (had_orig_pt) {
+        (void)SetCursorPos(orig_pt.x, orig_pt.y);
+    }
+
+    Sleep(30u);
+    EnterCriticalSection(&stats.mu);
+    uint32_t after_cursor_frames = stats.count;
+    LeaveCriticalSection(&stats.mu);
+
+    md_capture_stop(pipe);
+    md_capture_destroy(pipe);
+
+    std::printf("  [DAMAGE+CURSOR] static_1.5s_frames=%u got_idr=%d after_cursor_frames=%u max_abs_err=%dpx rel_delta=(%d,%d)\n",
+                static_frames, got_idr ? 1 : 0, after_cursor_frames, max_err_px, rel_dx, rel_dy);
+
+    CHECK(static_frames >= 1u && static_frames <= 30u,
+          "damage-driven capture should throttle static desktop (not blast 120 fps)");
+    CHECK(got_idr, "damage-driven capture failed to emit forced IDR on static desktop");
+    CHECK(after_cursor_frames > static_frames + 1u,
+          "cursor moves did not trigger hardware-cursor frame updates");
+    CHECK(max_err_px == 0, "synchronous absolute cursor positioning had > 0 px error");
+    CHECK(rel_dx == 10 && rel_dy == -10, "relative mouse delta snapped or mismatched");
 }
 
 static void test_screen_host_api_lifecycle_3x(void) {
@@ -456,6 +561,7 @@ int main(void) {
     RUN_TEST(test_live_dxgi_nvenc_hevc_143fps);
     RUN_TEST(test_live_bitrate_reconfig_and_forced_idr);
     RUN_TEST(test_live_dxgi_mft_fallback_h264);
+    RUN_TEST(test_damage_driven_static_and_cursor_sync);
     RUN_TEST(test_5x_lifecycle_zero_handle_memory_leak);
     RUN_TEST(test_screen_host_api_lifecycle_3x);
 

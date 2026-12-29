@@ -54,14 +54,17 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /**
@@ -115,6 +118,7 @@ class ScreenSessionController(
     val cursorClickSeq: StateFlow<Long> = _cursorClickSeq.asStateFlow()
 
     @Volatile private var autoSyncClipboard: Boolean = initialPrefs.autoSyncClipboard
+    @Volatile private var preferredDictationEngine: DictationEngine = initialPrefs.dictationEngine
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var activeBaseUrl: String = ""
     @Volatile private var activeServer: Server? = null
@@ -139,6 +143,11 @@ class ScreenSessionController(
     @Volatile private var wifiLock: WifiManager.WifiLock? = null
 
     private val lifecycleLock = Any()
+    private val hostCapsMemory = ConcurrentHashMap<String, HostCapabilities>()
+    private val hostCapsPrefs by lazy {
+        appContext.getSharedPreferences(HOST_CAPS_PREFS_FILE, Context.MODE_PRIVATE)
+    }
+    private val voiceCallStartSeq = AtomicLong(0L)
 
     private data class OpenParams(
         val serverId: String,
@@ -251,7 +260,16 @@ class ScreenSessionController(
 
     private val dictationController = MacDictationController(
         context = appContext,
-        onSendText = { text -> onSendText(text) },
+        onSendText = { text ->
+            if (nativeHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE) {
+                onSendText(text)
+            } else {
+                val targetId = voiceTargetServerId.ifBlank { activeServer?.id }
+                sendClipboardText(targetId, text, paste = true) { ok, msg ->
+                    if (!ok) showShareNotice(msg)
+                }
+            }
+        },
         onSendUdpAudio = { payload ->
             val h = nativeHandle
             if (h != 0L) ScreenNative.nativeClientSendVoiceAudio(h, payload) else -1
@@ -378,6 +396,12 @@ class ScreenSessionController(
                 } else {
                     text = raw
                 }
+            }
+            if (status == "unavailable" || status == "unsupported") {
+                val sid = activeServer?.id ?: _state.value.serverId
+                markFreefallUnavailable(sid)
+                rejectUnsupportedVoiceCall(sid)
+                return
             }
             val running = status in setOf("running", "started", "thinking", "acting", "step")
             _state.update {
@@ -578,6 +602,12 @@ class ScreenSessionController(
             dec.attachSurface(currentSurface)
         }
 
+        val initialCaps = resolveInitialCapabilities(server.id)
+        val effectiveDictation = HostCapabilities.resolveDictationEngine(
+            preferred = preferredDictationEngine,
+            hostPlatform = initialCaps.platform,
+            hostSpeechAvailable = initialCaps.speechAvailable,
+        )
         cursorPredX = -1f
         cursorPredY = -1f
         cursorDispW = 0f
@@ -589,6 +619,9 @@ class ScreenSessionController(
                 visible = true,
                 serverId = server.id,
                 hostName = server.name,
+                hostPlatform = initialCaps.platform,
+                freefallAvailable = initialCaps.freefallAvailable,
+                hostSpeechAvailable = initialCaps.speechAvailable,
                 origin = origin,
                 phase = if (preservePoster) ScreenPhase.RECONNECTING else ScreenPhase.OPENING,
                 firstFrameRendered = false,
@@ -607,6 +640,7 @@ class ScreenSessionController(
                 qualityPreset = chosenPreset,
                 targetFps = chosenFps,
                 codec = chosenCodec,
+                dictationEngine = if (it.dictating) it.dictationEngine else effectiveDictation,
             )
         }
         touchEngine.resetZoom()
@@ -717,7 +751,7 @@ class ScreenSessionController(
     fun getScreenPrefsJson(): String = ScreenClientPrefs(
         mouseMode = _state.value.mouseMode,
         cursorHighlight = _state.value.cursorHighlight,
-        dictationEngine = _state.value.dictationEngine,
+        dictationEngine = preferredDictationEngine,
         autoSyncClipboard = autoSyncClipboard,
     ).toJson().toString()
 
@@ -725,7 +759,7 @@ class ScreenSessionController(
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return
         var nextMouse = _state.value.mouseMode
         var nextCursor = _state.value.cursorHighlight
-        var nextEngine = _state.value.dictationEngine
+        var nextEngine = preferredDictationEngine
         var nextAutoClip = autoSyncClipboard
 
         if (obj.has("mouseMode")) {
@@ -756,15 +790,85 @@ class ScreenSessionController(
 
     fun startVoiceCallForServer(serverId: String?) {
         val target = resolveServer(serverId)
-        if (target != null) {
-            voiceTargetServerId = target.id
+        if (target == null) {
+            rejectUnsupportedVoiceCall("", "Pair A Computer First")
+            return
         }
-        onRequestMicPermission {
-            voiceCallManager.startCall()
+        voiceTargetServerId = target.id
+        val startToken = voiceCallStartSeq.incrementAndGet()
+
+        val isActiveLiveTarget = _state.value.visible && activeServer?.id == target.id
+        if (isActiveLiveTarget) {
+            if (!_state.value.freefallAvailable) {
+                rejectUnsupportedVoiceCall(target.id)
+                return
+            }
+            onRequestMicPermission {
+                if (voiceCallStartSeq.get() != startToken) return@onRequestMicPermission
+                if (!_state.value.freefallAvailable) {
+                    rejectUnsupportedVoiceCall(target.id)
+                    return@onRequestMicPermission
+                }
+                voiceCallManager.startCall()
+            }
+            return
         }
+
+        // Dormant call path: reject immediately if cached capabilities or saved platform rule out Freefall.
+        val cached = loadCachedCapabilities(target.id)
+        if (cached != null && !cached.freefallAvailable) {
+            rejectUnsupportedVoiceCall(target.id)
+            return
+        }
+        val storedPlatform = lookupStoredServerPlatform(target.id)
+        if (cached == null && storedPlatform != null && storedPlatform != "darwin") {
+            rejectUnsupportedVoiceCall(target.id)
+            return
+        }
+
+        // Verify live capabilities via GET /api/control-panel before entering Calling / Listening.
+        Thread({
+            val probe = fetchControlPanelCapabilities(target)
+            if (voiceCallStartSeq.get() != startToken) return@Thread
+            when {
+                probe.capabilities != null -> {
+                    val caps = probe.capabilities
+                    saveCachedCapabilities(target.id, caps)
+                    applyHostCapabilitiesToState(target.id, caps)
+                    if (!caps.freefallAvailable) {
+                        rejectUnsupportedVoiceCall(target.id)
+                        return@Thread
+                    }
+                    mainHandler.post {
+                        if (voiceCallStartSeq.get() != startToken) return@post
+                        onRequestMicPermission {
+                            if (voiceCallStartSeq.get() != startToken) return@onRequestMicPermission
+                            voiceCallManager.startCall()
+                        }
+                    }
+                }
+                probe.httpCode == 501 || probe.httpCode == 503 -> {
+                    markFreefallUnavailable(target.id)
+                    rejectUnsupportedVoiceCall(target.id)
+                }
+                probe.httpCode == 404 && (storedPlatform == null || storedPlatform == "darwin") -> {
+                    mainHandler.post {
+                        if (voiceCallStartSeq.get() != startToken) return@post
+                        onRequestMicPermission {
+                            if (voiceCallStartSeq.get() != startToken) return@onRequestMicPermission
+                            voiceCallManager.startCall()
+                        }
+                    }
+                }
+                else -> {
+                    rejectUnsupportedVoiceCall(target.id, "Could Not Reach ${target.name}")
+                }
+            }
+        }, "FastControl-VoicePreflight").start()
     }
 
     fun endVoiceCall() {
+        voiceCallStartSeq.incrementAndGet()
         voiceCallManager.stopCall()
         dispatchVoiceStop()
     }
@@ -774,8 +878,9 @@ class ScreenSessionController(
         if (target != null) {
             voiceTargetServerId = target.id
         }
+        val engine = resolveDictationEngineForTarget(target)
         onRequestMicPermission {
-            dictationController.startDictation(_state.value.dictationEngine)
+            dictationController.startDictation(engine)
         }
     }
 
@@ -940,7 +1045,12 @@ class ScreenSessionController(
         if (_state.value.voiceCallActive) {
             endVoiceCall()
         } else {
-            startVoiceCallForServer(activeServer?.id ?: _state.value.serverId)
+            val targetId = activeServer?.id ?: _state.value.serverId
+            if (_state.value.visible && !_state.value.freefallAvailable) {
+                rejectUnsupportedVoiceCall(targetId)
+                return
+            }
+            startVoiceCallForServer(targetId)
         }
     }
 
@@ -986,7 +1096,7 @@ class ScreenSessionController(
         val prefs = ScreenClientPrefs(
             mouseMode = mode,
             cursorHighlight = _state.value.cursorHighlight,
-            dictationEngine = _state.value.dictationEngine,
+            dictationEngine = preferredDictationEngine,
             autoSyncClipboard = autoSyncClipboard,
         )
         applyClientPrefs(prefs, pushToHost = true)
@@ -996,7 +1106,7 @@ class ScreenSessionController(
         val prefs = ScreenClientPrefs(
             mouseMode = _state.value.mouseMode,
             cursorHighlight = enabled,
-            dictationEngine = _state.value.dictationEngine,
+            dictationEngine = preferredDictationEngine,
             autoSyncClipboard = autoSyncClipboard,
         )
         applyClientPrefs(prefs, pushToHost = true)
@@ -1100,7 +1210,8 @@ class ScreenSessionController(
             val cur = nativeHandle
             if (cur != 0L) ScreenNative.nativeClientSendClipboardText(cur, bytes)
         }
-        showShareNotice("Clipboard Synced To Mac")
+        val targetLabel = if (_state.value.hostPlatform == "windows") "Computer" else "Mac"
+        showShareNotice("Clipboard Synced To $targetLabel")
     }
 
     override fun onResetZoom() {
@@ -1173,6 +1284,9 @@ class ScreenSessionController(
                         if (activeBaseUrl.isBlank()) {
                             activeBaseUrl = orderedHttpUrls(server).firstOrNull().orEmpty()
                         }
+                        sessionScope?.launch {
+                            refreshHostCapabilitiesFromControlPanel(attemptId, server)
+                        }
                         startTelemetryLoop(attemptId)
                         return
                     }
@@ -1196,6 +1310,8 @@ class ScreenSessionController(
             }
 
             activeBaseUrl = bootstrap.baseUrl
+            saveCachedCapabilities(server.id, bootstrap.capabilities)
+            applyHostCapabilitiesToState(server.id, bootstrap.capabilities)
             val meta = identityStore.upsertHostMeta(
                 ScreenHostMeta(
                     serverId = server.id,
@@ -1685,6 +1801,12 @@ class ScreenSessionController(
         val handshakeSeqFloor: Long,
         val screenRecordingMissing: Boolean,
         val errorMessage: String,
+        val capabilities: HostCapabilities = HostCapabilities(),
+    )
+
+    private data class ControlPanelProbeResult(
+        val capabilities: HostCapabilities?,
+        val httpCode: Int,
     )
 
     private fun callScreenBootstrap(
@@ -1692,6 +1814,7 @@ class ScreenSessionController(
         clientX25519B64: String,
         clientEd25519B64: String,
     ): BootstrapResponse {
+        val fallbackPlatform = lookupStoredServerPlatform(server.id) ?: "darwin"
         val payload = JSONObject()
             .put("clientX25519Pk", clientX25519B64)
             .put("clientEd25519Pk", clientEd25519B64)
@@ -1762,6 +1885,7 @@ class ScreenSessionController(
                             eps.add(ScreenEndpoint(host, port, kind))
                         }
                     }
+                    val caps = HostCapabilities.fromBootstrapJson(json, fallbackPlatform = fallbackPlatform)
                     return BootstrapResponse(
                         available = true,
                         baseUrl = base,
@@ -1772,6 +1896,7 @@ class ScreenSessionController(
                         handshakeSeqFloor = json.optLong("handshakeSeqFloor", 0L).coerceAtLeast(0L),
                         screenRecordingMissing = false,
                         errorMessage = "",
+                        capabilities = caps,
                     )
                 }
             } catch (ex: Exception) {
@@ -1779,6 +1904,200 @@ class ScreenSessionController(
             }
         }
         throw IllegalStateException(lastError)
+    }
+
+    private fun fetchControlPanelCapabilities(server: Server): ControlPanelProbeResult {
+        val fallbackPlatform = lookupStoredServerPlatform(server.id) ?: "darwin"
+        val client = RelayTLS.client(server, HttpClients.shared)
+            .newBuilder()
+            .connectTimeout(1500, TimeUnit.MILLISECONDS)
+            .readTimeout(2000, TimeUnit.MILLISECONDS)
+            .build()
+        var lastCode = -1
+        for (base in orderedHttpUrls(server)) {
+            val req = Request.Builder()
+                .url("$base/api/control-panel")
+                .header("Authorization", "Bearer ${server.token}")
+                .get()
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    lastCode = resp.code
+                    if (resp.isSuccessful) {
+                        val bodyStr = resp.body?.string().orEmpty()
+                        val json = runCatching { JSONObject(bodyStr) }.getOrNull() ?: return@use
+                        val caps = HostCapabilities.fromControlPanelJson(json, fallbackPlatform = fallbackPlatform)
+                        return ControlPanelProbeResult(capabilities = caps, httpCode = resp.code)
+                    }
+                    if (resp.code == 401 || resp.code == 403 || resp.code == 404 ||
+                        resp.code == 501 || resp.code == 503
+                    ) {
+                        return ControlPanelProbeResult(capabilities = null, httpCode = resp.code)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return ControlPanelProbeResult(capabilities = null, httpCode = lastCode)
+    }
+
+    private fun refreshHostCapabilitiesFromControlPanel(attemptId: Long, server: Server) {
+        val probe = fetchControlPanelCapabilities(server)
+        val caps = probe.capabilities ?: return
+        saveCachedCapabilities(server.id, caps)
+        if (!attemptTracker.isCurrent(attemptId)) return
+        applyHostCapabilitiesToState(server.id, caps)
+    }
+
+    private fun lookupStoredServerPlatform(serverId: String): String? {
+        val arr = runCatching { JSONArray(Store.serversJson(appContext)) }.getOrNull() ?: return null
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val url = obj.optString("url").trimEnd('/')
+            val id = obj.optString("id").ifEmpty { url }
+            if (id == serverId) {
+                val p = obj.optString("platform", "").trim().lowercase()
+                if (p.isNotEmpty()) return HostCapabilities.normalizePlatform(p)
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun loadCachedCapabilities(serverId: String): HostCapabilities? {
+        if (serverId.isBlank()) return null
+        hostCapsMemory[serverId]?.let { return it }
+        val raw = runCatching { hostCapsPrefs.getString(serverId, null) }.getOrNull() ?: return null
+        val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val parsed = HostCapabilities.fromCacheJson(obj) ?: return null
+        hostCapsMemory[serverId] = parsed
+        return parsed
+    }
+
+    private fun saveCachedCapabilities(serverId: String, caps: HostCapabilities) {
+        if (serverId.isBlank()) return
+        hostCapsMemory[serverId] = caps
+        runCatching {
+            hostCapsPrefs.edit().putString(serverId, caps.toJson().toString()).apply()
+        }
+    }
+
+    private fun resolveInitialCapabilities(serverId: String): HostCapabilities {
+        val storedPlatform = lookupStoredServerPlatform(serverId)
+        val cached = loadCachedCapabilities(serverId)
+        if (cached != null) {
+            if (storedPlatform != null && storedPlatform != cached.platform) {
+                return HostCapabilities(
+                    platform = storedPlatform,
+                    freefallAvailable = false,
+                    speechAvailable = false,
+                    voiceAvailable = false,
+                    clipboardAvailable = storedPlatform == "darwin" || storedPlatform == "windows",
+                )
+            }
+            return cached
+        }
+        val platform = storedPlatform ?: "darwin"
+        return HostCapabilities(
+            platform = platform,
+            freefallAvailable = false,
+            speechAvailable = false,
+            voiceAvailable = false,
+            clipboardAvailable = platform == "darwin" || platform == "windows",
+        )
+    }
+
+    private fun applyHostCapabilitiesToState(serverId: String, caps: HostCapabilities) {
+        var stopCall = false
+        _state.update { cur ->
+            if (cur.serverId != serverId && activeServer?.id != serverId) {
+                cur
+            } else {
+                if (!caps.freefallAvailable && cur.voiceCallActive) {
+                    stopCall = true
+                }
+                val effectiveDictation = HostCapabilities.resolveDictationEngine(
+                    preferred = preferredDictationEngine,
+                    hostPlatform = caps.platform,
+                    hostSpeechAvailable = caps.speechAvailable,
+                )
+                cur.copy(
+                    hostPlatform = caps.platform,
+                    freefallAvailable = caps.freefallAvailable,
+                    hostSpeechAvailable = caps.speechAvailable,
+                    dictationEngine = if (cur.dictating) cur.dictationEngine else effectiveDictation,
+                )
+            }
+        }
+        if (stopCall) {
+            rejectUnsupportedVoiceCall(serverId)
+        }
+    }
+
+    private fun markFreefallUnavailable(serverId: String) {
+        if (serverId.isBlank()) return
+        val base = loadCachedCapabilities(serverId) ?: resolveInitialCapabilities(serverId)
+        val updated = base.copy(
+            freefallAvailable = false,
+            voiceAvailable = base.speechAvailable,
+        )
+        saveCachedCapabilities(serverId, updated)
+        applyHostCapabilitiesToState(serverId, updated)
+    }
+
+    private fun markSpeechUnavailable(serverId: String) {
+        if (serverId.isBlank()) return
+        val base = loadCachedCapabilities(serverId) ?: resolveInitialCapabilities(serverId)
+        val updated = base.copy(
+            speechAvailable = false,
+            voiceAvailable = base.freefallAvailable,
+        )
+        saveCachedCapabilities(serverId, updated)
+        applyHostCapabilitiesToState(serverId, updated)
+    }
+
+    private fun resolveDictationEngineForTarget(target: Server?): DictationEngine {
+        if (target == null) return preferredDictationEngine
+        val cur = _state.value
+        if (cur.visible && activeServer?.id == target.id) {
+            return HostCapabilities.resolveDictationEngine(
+                preferred = preferredDictationEngine,
+                hostPlatform = cur.hostPlatform,
+                hostSpeechAvailable = cur.hostSpeechAvailable,
+            )
+        }
+        val cached = loadCachedCapabilities(target.id)
+        if (cached != null) {
+            return HostCapabilities.resolveDictationEngine(
+                preferred = preferredDictationEngine,
+                hostPlatform = cached.platform,
+                hostSpeechAvailable = cached.speechAvailable,
+            )
+        }
+        val storedPlatform = lookupStoredServerPlatform(target.id)
+        if (storedPlatform != null && storedPlatform != "darwin") {
+            return DictationEngine.ANDROID
+        }
+        return preferredDictationEngine
+    }
+
+    private fun rejectUnsupportedVoiceCall(
+        serverId: String,
+        message: String = FREEFALL_UNAVAILABLE_NOTICE,
+    ) {
+        voiceCallStartSeq.incrementAndGet()
+        voiceCallManager.stopCall()
+        _state.update { cur ->
+            cur.copy(
+                voiceCallActive = false,
+                voiceCallListening = false,
+                voiceCallRunning = false,
+                voiceCallText = "",
+            )
+        }
+        onKeepScreenOnChanged("voice_call", false)
+        showShareNotice(message)
+        emitVoiceStateToWeb(serverIdOverride = serverId, errorMessage = message)
     }
 
     private fun fireHostSessionDelete(server: Server, baseUrl: String) {
@@ -1806,13 +2125,23 @@ class ScreenSessionController(
         extraHostObj: JSONObject? = null,
     ) {
         autoSyncClipboard = prefs.autoSyncClipboard
+        preferredDictationEngine = prefs.dictationEngine
         touchEngine.mouseMode = prefs.mouseMode
         identityStore.saveClientPrefs(prefs)
         _state.update {
+            val nextEngine = if (it.visible) {
+                HostCapabilities.resolveDictationEngine(
+                    preferred = prefs.dictationEngine,
+                    hostPlatform = it.hostPlatform,
+                    hostSpeechAvailable = it.hostSpeechAvailable,
+                )
+            } else {
+                prefs.dictationEngine
+            }
             it.copy(
                 mouseMode = prefs.mouseMode,
                 cursorHighlight = prefs.cursorHighlight,
-                dictationEngine = prefs.dictationEngine,
+                dictationEngine = if (it.dictating) it.dictationEngine else nextEngine,
             )
         }
         val prefsJson = prefs.toJson()
@@ -1854,6 +2183,10 @@ class ScreenSessionController(
         if (trimmed.isEmpty()) return
         val liveHandle = nativeHandle
         if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE) {
+            if (!_state.value.freefallAvailable) {
+                rejectUnsupportedVoiceCall(activeServer?.id ?: _state.value.serverId)
+                return
+            }
             val payload = trimmed.toByteArray(Charsets.UTF_8)
             submitNative {
                 val cur = nativeHandle
@@ -1862,9 +2195,18 @@ class ScreenSessionController(
             return
         }
         val server = resolveServer(voiceTargetServerId.ifBlank { activeServer?.id }) ?: return
+        val cached = loadCachedCapabilities(server.id)
+        if (cached != null && !cached.freefallAvailable) {
+            rejectUnsupportedVoiceCall(server.id)
+            return
+        }
         val body = JSONObject().put("text", trimmed).toString().toByteArray(Charsets.UTF_8)
         Thread({
-            postDormantBytes(server, "/api/voice/task", "application/json; charset=utf-8", body)
+            val code = postDormantBytesWithStatus(server, "/api/voice/task", "application/json; charset=utf-8", body)
+            if (code == 501 || code == 503) {
+                markFreefallUnavailable(server.id)
+                rejectUnsupportedVoiceCall(server.id)
+            }
         }, "FastControl-VoiceTask").start()
     }
 
@@ -1896,6 +2238,10 @@ class ScreenSessionController(
             try {
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) return true
+                    if (resp.code == 501 || resp.code == 503) {
+                        markSpeechUnavailable(server.id)
+                        return false
+                    }
                     if (resp.code == 401 || resp.code == 403) return false
                 }
             } catch (_: Exception) {
@@ -1909,13 +2255,21 @@ class ScreenSessionController(
         path: String,
         contentType: String,
         body: ByteArray,
-    ): Boolean {
+    ): Boolean = postDormantBytesWithStatus(server, path, contentType, body) in 200..299
+
+    private fun postDormantBytesWithStatus(
+        server: Server,
+        path: String,
+        contentType: String,
+        body: ByteArray,
+    ): Int {
         val client = RelayTLS.client(server, HttpClients.shared)
             .newBuilder()
             .connectTimeout(4, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .build()
         val mediaType = contentType.toMediaType()
+        var lastCode = -1
         for (base in orderedHttpUrls(server)) {
             val req = Request.Builder()
                 .url("$base$path")
@@ -1924,13 +2278,16 @@ class ScreenSessionController(
                 .build()
             try {
                 client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) return true
-                    if (resp.code == 401 || resp.code == 403) return false
+                    lastCode = resp.code
+                    if (resp.isSuccessful) return resp.code
+                    if (resp.code == 401 || resp.code == 403 || resp.code == 501 || resp.code == 503) {
+                        return resp.code
+                    }
                 }
             } catch (_: Exception) {
             }
         }
-        return false
+        return lastCode
     }
 
     private fun decodeBoundedJpeg(uri: Uri): ByteArray? {
@@ -2086,15 +2443,21 @@ class ScreenSessionController(
         mainHandler.post { onEmitWebScreenState(payload) }
     }
 
-    private fun emitVoiceStateToWeb() {
+    private fun emitVoiceStateToWeb(
+        serverIdOverride: String? = null,
+        errorMessage: String? = null,
+    ) {
         val s = _state.value
         val payload = JSONObject()
             .put("v", 1)
-            .put("server", voiceTargetServerId.ifBlank { s.serverId })
+            .put("server", serverIdOverride?.ifBlank { null } ?: voiceTargetServerId.ifBlank { s.serverId })
             .put("active", s.voiceCallActive)
             .put("listening", s.voiceCallListening)
             .put("running", s.voiceCallRunning)
             .put("text", s.voiceCallText)
+        if (!errorMessage.isNullOrBlank()) {
+            payload.put("error", errorMessage)
+        }
         mainHandler.post { onEmitWebVoiceState(payload) }
     }
 
@@ -2129,6 +2492,8 @@ class ScreenSessionController(
 
     companion object {
         private const val TAG = "FastControlScreen"
+        private const val HOST_CAPS_PREFS_FILE = "fastcontrol_host_caps_v1"
+        internal const val FREEFALL_UNAVAILABLE_NOTICE = "Freefall Is Unavailable On This Computer"
         private const val TELEMETRY_POLL_MS = 500L
         private const val TELEMETRY_LOG_INTERVAL_MS = 5_000L
         private const val POSTER_COPY_TIMEOUT_MS = 50L

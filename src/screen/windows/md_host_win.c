@@ -453,8 +453,15 @@ static void host_handle_ctrl(void *user_ctx,
                 uint32_t cropped_wid = 0u;
                 bool is_cropped = false;
                 host_sync_effective_telemetry_meta(sh, NULL, &cropped_wid, &is_cropped);
-                (void)md_win_inject_mouse(&ev, cropped_wid, is_cropped);
-                host_send_cursor_if_changed(sh, cropped_wid, is_cropped, false);
+                uint16_t cx = 0u, cy = 0u, dw = 0u, dh = 0u;
+                if (md_win_inject_mouse_ex(&ev, cropped_wid, is_cropped, &cx, &cy, &dw, &dh) == MD_OK &&
+                    sh->transport != NULL && dw > 0u && dh > 0u) {
+                    /* Immediately echo the synchronously committed post-move coordinates paired
+                     * with ack_mouse_seq so the client pointer never snaps back to stale coords. */
+                    uint64_t packed = ((uint64_t)cx << 16) | (uint64_t)cy;
+                    atomic_store_explicit(&sh->last_cursor_packed, packed, memory_order_release);
+                    (void)md_transport_host_send_cursor_pos_ex(sh->transport, cx, cy, dw, dh);
+                }
             }
             break;
         }

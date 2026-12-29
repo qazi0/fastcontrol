@@ -23,6 +23,23 @@ let screenPrefs = null, coveredPlace = null;
 
 const nativeScreen = () => { try { return !!Native?.openScreen && (Native.screenVersion?.() || 0) >= 1; } catch { return false; } };
 const hostCan = (id, capability) => !!conns.get(id)?.ok && !!conns.get(id).hostCaps?.[capability];
+const isMacHost = (id) => {
+  const platform = panelState.data.get(id)?.platform || S.servers.find((s) => s.id === id)?.platform || "";
+  return !platform || platform === "darwin";
+};
+const hostNoun = (id) => (isMacHost(id) ? "Mac" : "Computer");
+const engineTip = (id, engineId) => {
+  if (engineId === "android") return ENGINE_TIPS.android;
+  if (!isMacHost(id)) return "Runs on This Computer";
+  return ENGINE_TIPS[engineId] || "";
+};
+const canFreefall = (id) => {
+  if (!hostCan(id, "freefall")) return false;
+  const data = panelState.data.get(id);
+  if (data?.freefall && data.freefall.available === false) return false;
+  if (data?.capabilities && data.capabilities.freefall === false) return false;
+  return true;
+};
 const canOpenScreen = (id) => nativeScreen() && hostCan(id, "screen");
 function readScreenPrefs() {
   if (screenPrefs || !Native?.getScreenPrefs) return screenPrefs || {};
@@ -138,8 +155,8 @@ function actionsHTML(id) {
     html += `<p class="panel-stream"><span>Live Screen Is Open on Another Device</span><span class="mono">${Math.round(Number(screen.metrics.fps) || 0)} FPS ${Math.round(Number(screen.metrics.rttMs) || 0)} ms</span></p>`;
   }
   const pair = [];
-  if (nativeScreen() && Native.startVoiceCall && hostCan(id, "freefall")) pair.push(`<button type="button" class="btn" data-do="call" aria-pressed="${mine}">${mine ? PANEL_ICONS.phoneEnd : PANEL_ICONS.phone}${mine ? "End Voice Call" : "Start Voice Call"}</button>`);
-  if (nativeScreen() && Native.startMacDictation && hostCan(id, "voice")) pair.push(`<button type="button" class="btn" data-do="dictate" aria-pressed="${dictating}">${PANEL_ICONS.mic}${dictating ? "Finish Dictation" : "Dictate To Mac"}</button>`);
+  if (nativeScreen() && Native.startVoiceCall && canFreefall(id)) pair.push(`<button type="button" class="btn" data-do="call" aria-pressed="${mine}">${mine ? PANEL_ICONS.phoneEnd : PANEL_ICONS.phone}${mine ? "End Voice Call" : "Start Voice Call"}</button>`);
+  if (nativeScreen() && Native.startMacDictation && hostCan(id, "voice")) pair.push(`<button type="button" class="btn" data-do="dictate" aria-pressed="${dictating}">${PANEL_ICONS.mic}${dictating ? "Finish Dictation" : `Dictate To ${hostNoun(id)}`}</button>`);
   if (pair.length) html += pair.length === 2 ? `<div class="panel-pair">${pair.join("")}</div>` : pair[0];
   return html;
 }
@@ -165,7 +182,7 @@ function controlsHTML(id) {
   const engines = data.speech?.engines || [], speech = data.speech || {};
   let html = "";
   if (phone && engines.length) {
-    const options = engines.map((e) => ({ id: e.id, label: e.id === "parakeet" ? "Parakeet" : e.id === "whisper" ? "Whisper" : e.id === "android" ? "Android" : e.label, disabled: e.ready === false && e.id !== "android", tip: ENGINE_TIPS[e.id] }));
+    const options = engines.map((e) => ({ id: e.id, label: e.id === "parakeet" ? "Parakeet" : e.id === "whisper" ? "Whisper" : e.id === "android" ? "Android" : e.label, disabled: e.ready === false && e.id !== "android", tip: engineTip(id, e.id) }));
     if (!options.some((o) => o.id === "android")) options.push({ id: "android", label: "Android", tip: ENGINE_TIPS.android });
     html += segmentHTML("sttProvider", "Dictation Engine", options, settings.sttProvider || prefs.dictationEngine);
   }
@@ -173,10 +190,10 @@ function controlsHTML(id) {
     html += `<button type="button" class="panel-row" data-do="speech"><span class="panel-copy"><span class="panel-title">${speech.installing ? "Installing Speech Model" : "Install Speech Model"}</span>${speech.error ? `<span class="panel-sub err">${esc(speech.error)}</span>` : ""}</span>${speech.installing ? `<span class="panel-value">${Math.round(Number(speech.progress) || 0)}%</span>` : ""}${I.chev}</button>`;
   }
   if (phone) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
-  if (hostCan(id, "clipboard")) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, "Copies Text Between the Phone and the Mac");
-  if (phone) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, "Marks the Mac Pointer on Live Screen");
+  if (hostCan(id, "clipboard")) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between the Phone and the ${hostNoun(id)}`);
+  if (phone) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
   const providers = data.freefall?.providers || [];
-  if (data.freefall?.available && providers.length) {
+  if (canFreefall(id) && data.freefall?.available && providers.length) {
     const value = settings.freefallProvider || data.freefall.provider, current = providers.find((p) => p.id === value);
     html += `<div class="panel-field"><label class="select-row"><span class="lab">Freefall Provider</span><span class="val">${esc(current?.label || "Choose")}</span>${I.down}<select data-select="freefallProvider" aria-label="Freefall Provider">${current ? "" : '<option value="" selected disabled>Choose</option>'}${providers.map((p) => `<option value="${esc(p.id)}"${p.id === value ? " selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label></div>`;
   }
@@ -373,7 +390,7 @@ window.renderHomeChrome = () => {
     const hasServers = S.servers.length > 0;
     dock.classList.toggle("hidden", !hasServers);
     const callBtn = $("dock-call"), dictBtn = $("dock-dictate"), ctlBtn = $("dock-controls"), askBtn = $("ask");
-    const showCall = !!(hasServers && nativeScreen() && Native.startVoiceCall && hostCan(id, "freefall"));
+    const showCall = !!(hasServers && nativeScreen() && Native.startVoiceCall && canFreefall(id));
     const showDict = !!(hasServers && nativeScreen() && Native.startMacDictation && hostCan(id, "voice"));
     const showCtl = !!(hasServers && id);
     if (callBtn) {
@@ -388,7 +405,7 @@ window.renderHomeChrome = () => {
       const dictating = panelState.dictating === id;
       dictBtn.classList.toggle("hidden", !showDict);
       dictBtn.setAttribute("aria-pressed", String(dictating));
-      dictBtn.setAttribute("aria-label", dictating ? "Finish Dictation" : "Dictate To Mac");
+      dictBtn.setAttribute("aria-label", dictating ? "Finish Dictation" : `Dictate To ${hostNoun(id)}`);
       const html = `${PANEL_ICONS.mic}<span>${dictating ? "Finish" : "Dictate"}</span>`;
       if (panelState.html.dockDict !== html) { panelState.html.dockDict = html; dictBtn.innerHTML = html; }
     }
@@ -510,6 +527,7 @@ window.onScreenState = (state) => {
 window.onVoiceCallState = (state) => {
   if (!state || typeof state !== "object") return;
   voiceCallState = { ...voiceCallState, ...state, active: !!state.active };
+  if (!voiceCallState.active && state.error) toast(nice(state.error));
   renderCallBar();
   refreshPanel(voiceCallState.server);
 };
@@ -519,7 +537,7 @@ function renderCallBar() {
   $("app").classList.toggle("calling", on);
   bar.classList.toggle("hidden", !on);
   if (!on) { bar.innerHTML = ""; return; }
-  const text = String(voiceCallState.text || "").trim() || (voiceCallState.running ? "Working on Your Mac" : voiceCallState.listening ? "Listening" : "Voice Call Paused");
+  const text = String(voiceCallState.text || "").trim() || (voiceCallState.running ? `Working on Your ${hostNoun(voiceCallState.server)}` : voiceCallState.listening ? "Listening" : "Voice Call Paused");
   bar.innerHTML = `<span class="dot live-run" aria-hidden="true"></span><span class="callbar-text">${esc(text)}</span><button type="button" class="btn danger" data-end-call>End Voice Call</button>`;
 }
 function setScreenPref(patch) {
@@ -542,7 +560,15 @@ function panelAction(button, id) {
   const c = conns.get(id);
   switch (button.dataset.do) {
     case "screen": openLiveScreen(id); break;
-    case "call": try { if (voiceCallState.active && voiceCallState.server === id) Native.endVoiceCall(); else Native.startVoiceCall(id); } catch { toast("Could Not Start Voice Call"); } break;
+    case "call":
+      if (voiceCallState.active && voiceCallState.server === id) {
+        try { Native.endVoiceCall(); } catch { toast("Could Not End Voice Call"); }
+      } else if (!canFreefall(id)) {
+        toast("Freefall Is Unavailable On This Computer");
+      } else {
+        try { Native.startVoiceCall(id); } catch { toast("Could Not Start Voice Call"); }
+      }
+      break;
     case "dictate":
       try {
         if (panelState.dictating === id) { panelState.dictating = ""; Native.finishMacDictation(); } else { Native.startMacDictation(id); panelState.dictating = id; }

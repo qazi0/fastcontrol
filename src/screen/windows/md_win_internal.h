@@ -62,6 +62,7 @@ void md_win_encoder_destroy(MdWinEncoder *enc);
 const char *md_win_capture_get_backend_name(const MdCapturePipeline *pipe);
 bool md_win_capture_has_retained_resources(const MdCapturePipeline *pipe);
 void md_win_capture_set_prefer_nvenc(MdCapturePipeline *pipe, bool prefer_nvenc);
+void md_win_capture_set_continuous_mode(MdCapturePipeline *pipe, bool continuous);
 bool md_win_capture_get_output_size(const MdCapturePipeline *pipe,
                                     uint16_t *out_w,
                                     uint16_t *out_h);
@@ -70,6 +71,13 @@ bool md_win_capture_get_output_size(const MdCapturePipeline *pipe,
 void md_win_input_init(void);
 void md_win_wake_display(void);
 MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, bool cropped);
+MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
+                                uint32_t focus_window_id,
+                                bool cropped,
+                                uint16_t *out_nx,
+                                uint16_t *out_ny,
+                                uint16_t *out_disp_w,
+                                uint16_t *out_disp_h);
 MdStatus md_win_inject_scroll(const MdScrollEvent *ev);
 MdStatus md_win_inject_key(const MdKeyEvent *ev);
 MdStatus md_win_inject_text(const char *utf8_text, size_t len);
