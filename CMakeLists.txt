@@ -140,7 +140,9 @@ if(WIN32)
 else()
     set(STRICT_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Werror -fstack-protector-strong)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        list(APPEND STRICT_WARNINGS -Wno-format-truncation)
+        # GCC 15 reports a false -Wrestrict overlap between two fields of one snapshot slot in
+        # src/gui/fc_gui_core.c when it inlines snprintf at -O3.
+        list(APPEND STRICT_WARNINGS -Wno-format-truncation -Wno-restrict)
     endif()
     set(FC_THIRD_PARTY_NOWARN -w)
 endif()
