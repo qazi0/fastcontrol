@@ -503,6 +503,8 @@ if(FC_LINUX_SCREEN_HOST)
         PkgConfig::FC_libdrm
         PkgConfig::FC_dbus-1
     )
+    # The host calls back into the hub, so the two libraries need each other.
+    target_link_libraries(screen_linux PRIVATE relay_lib)
     if(SANITIZER_FLAGS)
         target_link_options(screen_linux PUBLIC ${SANITIZER_FLAGS})
     endif()
@@ -583,6 +585,17 @@ if(WIN32 AND ENABLE_SCREEN_HOST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/te
     target_compile_options(test_win_viewer PRIVATE ${STRICT_CXX_WARNINGS})
     target_link_libraries(test_win_viewer PRIVATE relay_lib)
     add_test(NAME test_win_viewer COMMAND test_win_viewer)
+endif()
+
+if(FC_LINUX_SCREEN_HOST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_screen_linux.c")
+    add_executable(test_screen_linux tests/test_screen_linux.c)
+    target_include_directories(test_screen_linux PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/linux")
+    target_compile_options(test_screen_linux PRIVATE ${STRICT_WARNINGS} ${SANITIZER_FLAGS})
+    target_link_libraries(test_screen_linux PRIVATE relay_lib)
+    if(SANITIZER_FLAGS)
+        target_link_options(test_screen_linux PRIVATE ${SANITIZER_FLAGS})
+    endif()
+    add_test(NAME test_screen_linux COMMAND test_screen_linux)
 endif()
 
 if(NOT WIN32)
