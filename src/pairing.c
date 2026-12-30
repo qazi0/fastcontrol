@@ -197,6 +197,16 @@ RelayStatus pairing_build_link(const char *host_name, const char *const *urls, s
         }
     }
 
+    if (ok) {
+#if defined(__APPLE__)
+        ok = strbuf_append_str(&link, "&platform=darwin");
+#elif defined(_WIN32)
+        ok = strbuf_append_str(&link, "&platform=windows");
+#else
+        ok = strbuf_append_str(&link, "&platform=linux");
+#endif
+    }
+
     if (!ok || link.len > 2048 || link.len + 1 > out_cap) {
         strbuf_free(&link);
         return STATUS_ERR_INVALID;

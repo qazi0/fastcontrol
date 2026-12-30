@@ -3,18 +3,31 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+NO_BUILD="${FASTCONTROL_NO_BUILD:-0}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --no-build) NO_BUILD=1; shift ;;
+        --) shift; break ;;
+        -*) echo "Error: Unknown Option $1" >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
 BUILD_DIR="${1:-${REPO_ROOT}/build-release}"
 DESTINATION="${2:-${REPO_ROOT}/dist/FastControl.app}"
 BUNDLE_ID="com.fastcontrol.app"
 
-echo "==> Configuring And Building Release Static-OpenSSL Host In ${BUILD_DIR}"
-nice -n 15 cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-    -DSTATIC_OPENSSL=ON \
-    -DENABLE_SCREEN_HOST=ON
-nice -n 15 cmake --build "${BUILD_DIR}" --target fastcontrol parakeet_ane -j 2
+if [[ "${NO_BUILD}" != "1" ]]; then
+    echo "==> Configuring And Building Release Static-OpenSSL Host In ${BUILD_DIR}"
+    nice -n 15 cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_OSX_ARCHITECTURES=arm64 \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+        -DSTATIC_OPENSSL=ON \
+        -DENABLE_SCREEN_HOST=ON
+    nice -n 15 cmake --build "${BUILD_DIR}" --target fastcontrol parakeet_ane -j 2
+else
+    echo "==> Using Prebuilt Release Binary From ${BUILD_DIR}"
+fi
 
 BINARY="${BUILD_DIR}/fastcontrol"
 if [[ ! -x "${BINARY}" ]]; then
@@ -60,12 +73,14 @@ chmod 755 "${APP_PATH}/Contents/MacOS/fastcontrol"
 
 if [[ -f "${REPO_ROOT}/src/speech/parakeet_ane.swift" ]]; then
     PARAKEET_BIN="${BUILD_DIR}/parakeet-ane"
-    if [[ ! -x "${PARAKEET_BIN}" || "${REPO_ROOT}/src/speech/parakeet_ane.swift" -nt "${PARAKEET_BIN}" ]]; then
+    if [[ "${NO_BUILD}" != "1" ]] && [[ ! -x "${PARAKEET_BIN}" || "${REPO_ROOT}/src/speech/parakeet_ane.swift" -nt "${PARAKEET_BIN}" ]]; then
         echo "==> Compiling Native Apple Neural Engine Parakeet Runner"
         nice -n 15 swiftc -O "${REPO_ROOT}/src/speech/parakeet_ane.swift" -o "${PARAKEET_BIN}"
     fi
-    cp -p "${PARAKEET_BIN}" "${APP_PATH}/Contents/MacOS/parakeet-ane"
-    chmod 755 "${APP_PATH}/Contents/MacOS/parakeet-ane"
+    if [[ -x "${PARAKEET_BIN}" ]]; then
+        cp -p "${PARAKEET_BIN}" "${APP_PATH}/Contents/MacOS/parakeet-ane"
+        chmod 755 "${APP_PATH}/Contents/MacOS/parakeet-ane"
+    fi
 fi
 
 if [[ -f "${REPO_ROOT}/assets/FastControl.icns" ]]; then
@@ -161,14 +176,32 @@ if otool -L "${APP_PATH}/Contents/MacOS/fastcontrol" | tail -n +2 | awk '{print 
     exit 1
 fi
 
-SIGN_ID="${CODESIGN_IDENTITY:-}"
-if [[ -z "${SIGN_ID}" ]]; then
-    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:|Developer ID Application:/ {print $2; exit}')"
-fi
-if [[ -z "${SIGN_ID}" ]]; then
+xattr -cr "${APP_PATH}" 2>/dev/null || true
+
+SIGN_ID="${FASTCONTROL_CODESIGN_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+EXPLICIT_SIGN=0
+if [[ -n "${SIGN_ID}" ]]; then
+    EXPLICIT_SIGN=1
+elif [[ "${CI:-}" == "true" || "${GITHUB_ACTIONS:-}" == "true" || "${FASTCONTROL_CODESIGN_AUTO:-1}" == "0" ]]; then
     SIGN_ID="-"
+else
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
+    if [[ -z "${SIGN_ID}" ]]; then
+        SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}')"
+    fi
+    if [[ -z "${SIGN_ID}" ]]; then
+        SIGN_ID="-"
+    fi
 fi
-codesign --force --deep --sign "${SIGN_ID}" "${APP_PATH}"
+
+if [[ "${SIGN_ID}" == "-" || "${EXPLICIT_SIGN}" == "1" ]]; then
+    codesign --force --deep --sign "${SIGN_ID}" "${APP_PATH}"
+else
+    if ! codesign --force --deep --sign "${SIGN_ID}" "${APP_PATH}"; then
+        echo "Warning: Signing With Auto-Detected Identity Failed; Falling Back To Ad-Hoc Signing" >&2
+        codesign --force --deep --sign - "${APP_PATH}"
+    fi
+fi
 codesign --verify --deep --strict --verbose=1 "${APP_PATH}"
 
 if [[ -d "${DESTINATION}" ]]; then
@@ -176,4 +209,5 @@ if [[ -d "${DESTINATION}" ]]; then
     mv "${DESTINATION}" "${BACKUP}"
 fi
 mv "${APP_PATH}" "${DESTINATION}"
+xattr -dr com.apple.quarantine "${DESTINATION}" 2>/dev/null || true
 echo "==> Packaged ${DESTINATION} Successfully"

@@ -599,6 +599,16 @@ static void resp_set_plain(HttpResponse *resp, int status, const char *msg) {
     }
 }
 
+static const char *fc_host_platform_str(void) {
+#if defined(__APPLE__)
+    return "darwin";
+#elif defined(_WIN32)
+    return "windows";
+#else
+    return "linux";
+#endif
+}
+
 static void handle_pairing_get(Hub *hub, const HttpRequest *req, HttpResponse *resp) {
     if (strcmp(req->method, "GET") != 0) {
         resp_set_plain(resp, 405, "GET required");
@@ -620,6 +630,7 @@ static void handle_pairing_get(Hub *hub, const HttpRequest *req, HttpResponse *r
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     yyjson_mut_obj_add_str(doc, root, "host", (cfg && cfg->host_name[0] != '\0') ? cfg->host_name : "fastcontrol");
+    yyjson_mut_obj_add_str(doc, root, "platform", fc_host_platform_str());
 
     yyjson_mut_val *arr = yyjson_mut_arr(doc);
     for (size_t i = 0; i < url_count; i++) {
@@ -691,6 +702,7 @@ static void handle_pair_code_post(Hub *hub, HttpResponse *resp) {
     yyjson_mut_obj_add_strcpy(doc, root, "formatted", formatted);
     yyjson_mut_obj_add_uint(doc, root, "expiresInSec", ttl_sec);
     yyjson_mut_obj_add_strcpy(doc, root, "host", (cfg && cfg->host_name[0]) ? cfg->host_name : "fastcontrol");
+    yyjson_mut_obj_add_str(doc, root, "platform", fc_host_platform_str());
     size_t len = 0u;
     char *json = yyjson_mut_to_str(doc, &len);
     yyjson_mut_doc_free(doc);
@@ -745,6 +757,7 @@ static void handle_pair_exchange_post(Hub *hub, const HttpRequest *req, HttpResp
     yyjson_mut_obj_add_bool(doc, root, "ok", true);
     yyjson_mut_obj_add_strcpy(doc, root, "token", (cfg && cfg->token[0]) ? cfg->token : "");
     yyjson_mut_obj_add_strcpy(doc, root, "name", (cfg && cfg->host_name[0]) ? cfg->host_name : "Computer");
+    yyjson_mut_obj_add_str(doc, root, "platform", fc_host_platform_str());
     if (pin[0] != '\0') {
         yyjson_mut_obj_add_strcpy(doc, root, "pin", pin);
     }

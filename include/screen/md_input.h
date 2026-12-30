@@ -76,6 +76,41 @@ typedef struct MdFocusWindowCmd {
     uint8_t raise_window;
 } MdFocusWindowCmd;
 
+typedef enum MdAndroidAction {
+    MD_ANDROID_ACTION_BACK          = 1,
+    MD_ANDROID_ACTION_HOME          = 2,
+    MD_ANDROID_ACTION_RECENTS       = 3,
+    MD_ANDROID_ACTION_WAKE          = 4,
+    MD_ANDROID_ACTION_POWER         = 5,
+    MD_ANDROID_ACTION_SCREEN_OFF    = 6, /* arg: 0=on, 1=off, 2=toggle */
+    MD_ANDROID_ACTION_VOLUME_UP     = 7,
+    MD_ANDROID_ACTION_VOLUME_DOWN   = 8,
+    MD_ANDROID_ACTION_NOTIFICATIONS = 9
+} MdAndroidAction;
+
+#define MD_ANDROID_SCREEN_ON       0u
+#define MD_ANDROID_SCREEN_OFF      1u
+#define MD_ANDROID_SCREEN_TOGGLE   2u
+
+#define MD_ANDROID_CAPTURE_UNKNOWN 0u
+#define MD_ANDROID_CAPTURE_TURBO   1u
+#define MD_ANDROID_CAPTURE_TIER2   2u
+
+#define MD_ANDROID_ACTION_WIRE_LEN 2u
+#define MD_ANDROID_STATE_WIRE_LEN  4u
+
+typedef struct MdAndroidActionCmd {
+    uint8_t action_id;
+    uint8_t arg;
+} MdAndroidActionCmd;
+
+typedef struct MdAndroidStateMsg {
+    uint8_t screen_off;   /* 0 = normal display power, 1 = physical screen off */
+    uint8_t capture_mode; /* MD_ANDROID_CAPTURE_* (1=turbo, 2=tier2) */
+    uint8_t locked;       /* 0 = unlocked, 1 = keyguard locked */
+    uint8_t reserved;     /* 0 */
+} MdAndroidStateMsg;
+
 MdStatus md_input_encode_mouse(const MdMouseEvent *ev, uint8_t *out, size_t cap, size_t *out_len);
 MdStatus md_input_decode_mouse(const uint8_t *in, size_t len, MdMouseEvent *ev);
 
@@ -90,6 +125,22 @@ MdStatus md_input_decode_macro(const uint8_t *in, size_t len, MdMacroKind *kind)
 
 MdStatus md_input_encode_focus_window(const MdFocusWindowCmd *cmd, uint8_t *out, size_t cap, size_t *out_len);
 MdStatus md_input_decode_focus_window(const uint8_t *in, size_t len, MdFocusWindowCmd *cmd);
+
+MdStatus md_input_encode_android_action(const MdAndroidActionCmd *cmd,
+                                        uint8_t *out,
+                                        size_t cap,
+                                        size_t *out_len);
+MdStatus md_input_decode_android_action(const uint8_t *in,
+                                        size_t len,
+                                        MdAndroidActionCmd *cmd);
+
+MdStatus md_input_encode_android_state(const MdAndroidStateMsg *state,
+                                       uint8_t *out,
+                                       size_t cap,
+                                       size_t *out_len);
+MdStatus md_input_decode_android_state(const uint8_t *in,
+                                       size_t len,
+                                       MdAndroidStateMsg *state);
 
 #ifdef __cplusplus
 }

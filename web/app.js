@@ -33,6 +33,7 @@ const I = {
   squash: svg('<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>'),
   box: svg('<path d="M3 7h18v13H3zM2 3h20v4H2zM10 12h4"/>'),
   mac: svg('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
+  phone: svg('<rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/>'),
   diff: svg('<path d="M12 3v8M8 7h8M8 17h8M5 21h14"/>'),
   copy: svg('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 012-2h10"/>'),
   fork: svg('<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5a6 6 0 01-6 6H6"/>', "sm"),
@@ -178,15 +179,17 @@ function findMatchingServer(url, token, pin = "", alts = []) {
   const cleanPin = String(pin || "").toLowerCase();
   return S.servers.findIndex(x => sameRelayPairing(x, cleanUrl, token, cleanPin, alts));
 }
-function addServer({ url, token, name, custom, pin = "", alts = [] }) {
+function addServer({ url, token, name, custom, pin = "", alts = [], platform = "" }) {
   url = url.replace(/\/+$/, "");
   pin=pin.toLowerCase();
   if (pin && (!/^https:\/\//.test(url) || !/^[a-f0-9]{64}$/.test(pin))) throw Error('Invalid secure pairing link');
+  const cleanPlatform = String(platform || "").trim().toLowerCase();
   const index = findMatchingServer(url, token, pin, alts);
   const previous = S.servers[index];
   const keepCustomName=!!previous?.custom && !custom;
   const prevAlts = Array.isArray(previous?.alts) ? previous.alts : [];
   const s = {...previous,id:previous?.id || sid(),url,token,pin:pin || (previous?.url===url ? previous.pin || '' : ''),
+    platform:cleanPlatform || previous?.platform || '',
     name:keepCustomName ? previous.name : name || previous?.name || hostOf(url),custom:keepCustomName || (name ? !!custom : !!previous?.custom)};
   s.alts=pairingAlternates(url,[...(Array.isArray(alts) ? alts : []),...(previous?.url && previous.url !== url ? [previous.url] : []),...prevAlts]);
   const altsChanged = previous && JSON.stringify(prevAlts) !== JSON.stringify(s.alts);
@@ -212,7 +215,8 @@ function adoptPairingLink() {
   let legacy = null;
   try { legacy = localStorage.getItem("token"); legacy = legacy && legacy.replace(/"/g, ""); } catch {}
   if (fromRelay && (m || (legacy && !S.servers.length))) {
-    const added = addServer({ url: location.origin, token: m ? m[1] : legacy, name: "", pin: Native ? new URLSearchParams(location.hash.slice(1)).get("pin") || "" : "" });
+    const hp = new URLSearchParams(location.hash.slice(1));
+    const added = addServer({ url: location.origin, token: m ? m[1] : legacy, name: "", pin: Native ? hp.get("pin") || "" : "", platform: hp.get("platform") || "" });
     if (added && S.servers.length === 1) {
       S.machine = added.id;
       S.lastMac = added.id;
@@ -458,12 +462,18 @@ class Conn {
       this.backoff = Math.min(this.backoff * 2, MAX_RECONNECT_BACKOFF_MS);
     };
     this.send({ op: "events", on: true });
-    this.send({ op: "threads" });
-    this.send({ op: "models" });
-    if (Native?.startVoice) { this.speech = null; this.speechAt = 0; }
-    this.refreshProjects(true);
-    if (S.view === "project") this.send({ op: "project", cwd: S.cwd });
-    if ((S.view === "thread" || S.view === "swarm" || S.view === "panel") && S.sid === this.s.id && S.id) this.send({ op: "open", id: S.id });
+    if (this.hasAgents()) {
+      this.send({ op: "threads" });
+      this.send({ op: "models" });
+      if (Native?.startVoice) { this.speech = null; this.speechAt = 0; }
+      this.refreshProjects(true);
+      if (S.view === "project") this.send({ op: "project", cwd: S.cwd });
+      if ((S.view === "thread" || S.view === "swarm" || S.view === "panel") && S.sid === this.s.id && S.id) this.send({ op: "open", id: S.id });
+    }
+  }
+  hasAgents() {
+    if (this.hostCaps && typeof this.hostCaps.agents === "boolean") return this.hostCaps.agents;
+    return String(this.s?.platform || "").trim().toLowerCase() !== "android";
   }
   probeConnection() {
     if (this.dead || this.paused || !this.ws || this.ws.readyState !== 1 || !this.heartbeatSupported) return;
@@ -501,6 +511,7 @@ class Conn {
   }
   // Project counts come from the whole database, refreshed at most every 30 s.
   refreshProjects(force) {
+    if (!this.hasAgents()) return;
     if (force || Date.now() - this.projAt > 30000) {
       this.projAt = Date.now();
       if (S.provider === "all") {
@@ -513,6 +524,7 @@ class Conn {
     }
   }
   refreshAllProviders(skipInitial = null) {
+    if (!this.hasAgents()) return;
     if (typeof PROVIDERS === "undefined") return;
     const enabled = PROVIDERS.filter((p) => (p === "codex" ? this.capabilities?.codex !== false : !!this.capabilities?.[p]));
     if (typeof S !== "undefined" && S.view === "home" && enabled.length > 1) {
@@ -593,11 +605,18 @@ class Conn {
         this.recoveryPeers=Array.isArray(m.recoveryPeers) ? m.recoveryPeers : [];this.heartbeatSupported=!!m.heartbeat;
         if (typeof m.running === "number") { this.runningCount = m.running; syncNativeWatchServers(); }
         let dirty=false;
-        if(m.platform && this.s.platform!==m.platform){this.s.platform=m.platform;dirty=true;}
+        const nextPlatform = String(m.platform || "").trim().toLowerCase();
+        if(nextPlatform && this.s.platform!==nextPlatform){this.s.platform=nextPlatform;dirty=true;}
         this.desktop = m.desktop;
-        const caps = m.providers && typeof m.providers === "object" ? m.providers : { codex: true, claude: false, antigravity: false, grok: false };
-        this.capabilities = { codex: caps.codex !== false, claude: !!caps.claude, antigravity: !!caps.antigravity, grok: !!caps.grok };
-        this.refreshAllProviders(S.provider !== "all" ? S.provider : null);
+        // Older relays send no capabilities, which hides every screen control.
+        this.hostCaps = m.capabilities && typeof m.capabilities === "object" ? m.capabilities : null;
+        if (!this.hasAgents()) {
+          this.capabilities = { codex: false, claude: false, antigravity: false, grok: false };
+        } else {
+          const caps = m.providers && typeof m.providers === "object" ? m.providers : { codex: true, claude: false, antigravity: false, grok: false };
+          this.capabilities = { codex: caps.codex !== false, claude: !!caps.claude, antigravity: !!caps.antigravity, grok: !!caps.grok };
+          this.refreshAllProviders(S.provider !== "all" ? S.provider : null);
+        }
         if (typeof syncProviderButtons === "function") syncProviderButtons();
         if (S.sheet === "providers") S.redraw?.();
         if (S.view === "thread" && S.sid === this.s.id && S.meta && typeof renderMeta === "function") renderMeta();
@@ -605,12 +624,10 @@ class Conn {
           const merged = mergeRelayAddresses(this.s, m.addrs);
           if (JSON.stringify(merged) !== JSON.stringify(this.s.alts || [])) { this.s.alts = merged; dirty=true; }
         }
-        // Show the name the Mac reports, unless the user named it.
+        // Show the name the host reports, unless the user named it.
         if (m.host && !this.s.custom && this.s.name !== m.host) { this.s.name = m.host; dirty=true; scheduleRender(); }
         if (this.lastMessage) this.rememberSeen();
         else if (dirty) saveServers();
-        // Older relays send no capabilities, which hides every screen control.
-        this.hostCaps = m.capabilities && typeof m.capabilities === "object" ? m.capabilities : null;
         this.setState(m.desktop ? "on" : "nodesk");
         window.reconnectAgentViewer?.(this);
         window.onSwarmReconnect?.(this);
@@ -805,7 +822,12 @@ function handleRelayDiscovered(info) {
   const validIncoming = incoming.map((u) => normalizeRelayOrigin(u, requireHttps)).filter(Boolean);
   if (!validIncoming.length) return false;
   const merged = mergeRelayAddresses(server, validIncoming);
-  const changed = JSON.stringify(merged) !== JSON.stringify(server.alts || []);
+  let changed = JSON.stringify(merged) !== JSON.stringify(server.alts || []);
+  const infoPlatform = String(info.platform || "").trim().toLowerCase();
+  if (infoPlatform && server.platform !== infoPlatform) {
+    server.platform = infoPlatform;
+    changed = true;
+  }
   if (changed) {
     server.alts = merged;
     saveServers();
@@ -845,7 +867,8 @@ function onEvent(c, e) {
   if (!shouldNotifyEvent(e.kind)) return;
   if (S.provider === (e.provider || "codex") && S.view === "thread" && S.id === e.id && document.visibilityState === "visible") return;
   const label = { completed: "Finished", failed: "Failed", attention: "Needs You" }[e.kind] || "";
-  const titleText = typeof cleanThreadText === "function" ? (cleanThreadText(e.title) || e.title || "") : (e.title || "");
+  const rawTitle = typeof cleanThreadText === "function" ? (cleanThreadText(e.title) || e.title || "") : (e.title || "");
+  const titleText = typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(rawTitle) : rawTitle;
   toast(`${label}: ${titleText}`, () => { selectProvider(e.provider || "codex",false);openThread(c.s.id, e.id, true); });
   if (!Native && typeof Notification === "function" && Notification.permission === "granted" && document.visibilityState !== "visible") {
     try { new Notification(label || "fastcontrol", { body: titleText }); } catch {}
@@ -1031,6 +1054,7 @@ function applyProvider(provider) {
   }
   syncProviderButtons();
   for (const c of conns.values()) {
+    if (typeof c.hasAgents === "function" && !c.hasAgents()) continue;
     if (provider === "all") {
       c.threads = []; c.groups = []; c.projects = null; c.models = null; c.byCwd = {};
       for (const p of PROVIDERS) {
@@ -1073,6 +1097,7 @@ function allThreads(filter = null) {
   const provs = activeFilter === "all" ? PROVIDERS : [activeFilter];
   for (const [id, c] of conns) {
     if (S.machine !== "all" && S.machine !== id) continue;
+    if (c?.hostCaps?.agents === false || String(c?.s?.platform || "").toLowerCase() === "android") continue;
     const live = c.ok && c.state !== "wait";
     for (const p of provs) {
       const cached = c.byProvider?.[p]?.threads;
@@ -1124,7 +1149,7 @@ function triggerSearch(raw, force = false) {
     const provs = filter === "all" ? PROVIDERS : [filter];
     for (const [id, c] of conns) {
       if (S.machine !== "all" && S.machine !== id) continue;
-      if (!c.ok) continue;
+      if (!c.ok || (typeof c.hasAgents === "function" && !c.hasAgents())) continue;
       for (const p of provs) {
         if (p !== "codex" && !c.capabilities?.[p]) continue;
         reqs.push(
@@ -1210,6 +1235,93 @@ function cleanThreadText(value) {
   const cleaned = typeof MessageContent !== "undefined" && MessageContent.cleanUserMessage ? MessageContent.cleanUserMessage(raw) : raw;
   return cleaned.replace(/\s+/g, " ").trim();
 }
+function extractInlineCodeSpans(str, codes) {
+  let res = "", i = 0;
+  while (i < str.length) {
+    if (str[i] === "`") {
+      let n = 0;
+      while (i + n < str.length && str[i + n] === "`") n++;
+      let j = i + n, found = -1;
+      while (j < str.length) {
+        if (str[j] === "`") {
+          let m = 0;
+          while (j + m < str.length && str[j + m] === "`") m++;
+          if (m === n) { found = j; break; }
+          j += m;
+        } else {
+          j++;
+        }
+      }
+      if (found > i + n) {
+        let body = str.slice(i + n, found);
+        if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
+          body = body.slice(1, -1);
+        }
+        codes.push(body);
+        res += `\u0002${codes.length - 1}\u0002`;
+        i = found + n;
+        continue;
+      }
+      res += str.slice(i, i + n);
+      i += n;
+      continue;
+    }
+    res += str[i++];
+  }
+  return res;
+}
+function isMathExponentBold(prev, inner, next) {
+  const isWord = (ch) => /[A-Za-z0-9]/.test(ch);
+  const isDigit = (ch) => /[0-9]/.test(ch);
+  return isWord(prev) && (isDigit(inner[0]) || (isWord(next) && /\s/.test(inner)));
+}
+function stripInlineMarkdown(value) {
+  const raw = String(value ?? "");
+  if (!raw) return "";
+  const codes = [];
+  let s = extractInlineCodeSpans(raw, codes);
+  s = s.replace(/(?<!\*)\*\*\*(?!\s)((?:[^*\n]|\*(?!\*\*))+?)(?<!\s)\*\*\*(?!\*)/g, (m, inner) => (/^\*+$/.test(inner) ? m : inner));
+  s = s.replace(/\*\*(?!\s)((?:[^*\n]|\*(?!\*)|\*(?=\*\*(?!\*)))+?)(?<!\s)\*\*(?!\*)/g, (m, inner, offset, str) => {
+    if (/^\*+$/.test(inner)) return m;
+    const prev = offset > 0 ? str[offset - 1] : "";
+    const next = str[offset + m.length] || "";
+    if (isMathExponentBold(prev, inner, next)) return m;
+    return inner;
+  });
+  s = s.replace(/(^|[\s(>\[])\*\*(?!\s|\*)((?:[^*\n]|\*(?!\*))+?)(\s+)\*\*(?!\*)/g, "$1$2$3");
+  s = s.replace(/(^|[\s(>\[])\*\*\s+([^\s*\n](?:[^*\n]|\*(?!\*))*?)(?<!\s)\*\*(?!\*)/g, "$1$2");
+  s = s.replace(/(^|[^\w._])__(?!\s|_)((?:[^_\n]|_(?!_))+?)(?<!\s|_)__(?!\w|_|\.\w)/g, "$1$2");
+  s = s.replace(/(^|[\s(>\[])\*{2,3}(?=\S)/g, "$1");
+  s = s.replace(/(\S)\*{2,3}(?=$|[\s.,:;!?)\]\u2026"'<>])/g, "$1");
+  s = s.replace(/^\*{2,3}(?=\s|$)/g, "").replace(/(^|\s)\*{2,3}$/g, "$1");
+  return s.replace(/\u0002(\d+)\u0002/g, (_, n) => "`" + (codes[+n] ?? "") + "`");
+}
+function renderPreviewInline(value) {
+  const raw = String(value ?? "");
+  if (!raw) return "";
+  const codes = [];
+  let s = esc(extractInlineCodeSpans(raw, codes));
+  s = s.replace(/(?<!\*)\*\*\*(?!\s)((?:[^*\n]|\*(?!\*\*))+?)(?<!\s)\*\*\*(?!\*)/g, (m, inner) => (/^\*+$/.test(inner) ? m : `<strong><em>${inner}</em></strong>`));
+  s = s.replace(/\*\*(?!\s)((?:[^*\n]|\*(?!\*)|\*(?=\*\*(?!\*)))+?)(?<!\s)\*\*(?!\*)/g, (m, inner, offset, str) => {
+    if (/^\*+$/.test(inner)) return m;
+    const prev = offset > 0 ? str[offset - 1] : "";
+    const next = str[offset + m.length] || "";
+    if (isMathExponentBold(prev, inner, next)) return m;
+    return `<strong>${inner}</strong>`;
+  });
+  s = s.replace(/(^|[\s(>\[;])\*\*(?!\s|\*)((?:[^*\n]|\*(?!\*))+?)(\s+)\*\*(?!\*)/g, "$1<strong>$2</strong>$3");
+  s = s.replace(/(^|[\s(>\[;])\*\*\s+([^\s*\n](?:[^*\n]|\*(?!\*))*?)(?<!\s)\*\*(?!\*)/g, "$1<strong>$2</strong>");
+  s = s.replace(/(^|[^\w._])__(?!\s|_)((?:[^_\n]|_(?!_))+?)(?<!\s|_)__(?!\w|_|\.\w)/g, "$1<strong>$2</strong>");
+  s = s.replace(/(^|[\s(>\[;])\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[\s(>\[;])\*{2,3}(?=\S)/g, "$1");
+  s = s.replace(/(\S)\*{2,3}(?=$|[\s.,:;!?)\]\u2026<]|&quot;|&#39;)/g, "$1");
+  s = s.replace(/^\*{2,3}(?=\s|$)/g, "").replace(/(^|\s)\*{2,3}$/g, "$1");
+  return s.replace(/\u0002(\d+)\u0002/g, (_, n) => `<code>${esc(codes[+n] ?? "")}</code>`);
+}
+if (typeof window !== "undefined") {
+  window.stripInlineMarkdown = stripInlineMarkdown;
+  window.renderPreviewInline = renderPreviewInline;
+}
 function statusBadge(t) {
   if (t.attention) return '<span class="badge need"><span class="dot"></span>Needs You</span>';
   if (t.running) return `<span class="badge run"><span class="dot"></span>${t.turnAt ? `<span data-since="${t.turnAt}">${dur(Date.now() - t.turnAt)}</span>` : "Running"}</span>`;
@@ -1243,10 +1355,10 @@ function threadRow(t, { project = true, showOrigin = false, bodyMatch = false, c
   if (multi) bits.push(`<span class="badge mac">${esc(serverName(t.sid))}</span>`);
   if (showOrigin && t.origin === "cli") bits.push('<span class="badge cli">CLI</span>');
   if (bodyMatch) bits.push('<span class="badge match">In Messages</span>');
-  const msg = t.lastErr ? `<span class="msg err">${esc(t.lastErr)}</span>` : t.lastMsg ? `<span class="msg">${esc(t.lastMsg)}</span>` : "";
+  const msg = t.lastErr ? `<span class="msg err">${renderPreviewInline(t.lastErr)}</span>` : t.lastMsg ? `<span class="msg">${renderPreviewInline(t.lastMsg)}</span>` : "";
   const label = cleanThreadText(t.displayTitle) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Untitled";
   const modelHTML = threadModelBadge(t, prov);
-  return `<button class="row" data-sid="${t.sid}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"><div class="main"><div class="t">${esc(label)}</div>` +
+  return `<button class="row" data-sid="${t.sid}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"><div class="main"><div class="t">${renderPreviewInline(label)}</div>` +
     `<div class="s">${bits.join("")}${msg}</div></div><div class="row-meta"><span class="when">${ago(t.recency)}</span>${modelHTML}</div>${chevron ? `<span class="row-chev">${I.chev}</span>` : ""}</button>`;
 }
 function homeRunningKey(t) {
@@ -1271,7 +1383,8 @@ function homeRunningRowHTML(t, opts = {}) {
   if (!metaBits.length && !livePart) metaBits.push(providerName(prov));
   const sub = `${livePart}${metaBits.length ? `<span class="panel-sub-sep">${esc(metaBits.join(", "))}</span>` : ""}`;
   const cls = `panel-row${held ? " is-held" : ""}${fading ? " is-settling" : ""}`;
-  return `<button type="button" class="${cls}" data-run-key="${esc(homeRunningKey(t))}" data-sid="${esc(t.sid)}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"${t.hasSwarm ? ' data-swarm="1"' : ""}>${providerLogoSVG(prov)}<span class="panel-copy"><span class="panel-title">${esc(title)}</span><span class="panel-sub panel-sub-row">${sub}</span></span>${!held && t.attention ? '<span class="badge need">Needs You</span>' : ""}${I.chev}</button>`;
+  const titleHTML = typeof renderPreviewInline === "function" ? renderPreviewInline(title) : esc(title);
+  return `<button type="button" class="${cls}" data-run-key="${esc(homeRunningKey(t))}" data-sid="${esc(t.sid)}" data-id="${esc(t.id)}" data-provider="${esc(prov)}"${t.hasSwarm ? ' data-swarm="1"' : ""}>${providerLogoSVG(prov)}<span class="panel-copy"><span class="panel-title">${titleHTML}</span><span class="panel-sub panel-sub-row">${sub}</span></span>${!held && t.attention ? '<span class="badge need">Needs You</span>' : ""}${I.chev}</button>`;
 }
 function projectsOf(threads, withDB, excluded = new Set(), filter = null) {
   const by = new Map();
@@ -1279,6 +1392,7 @@ function projectsOf(threads, withDB, excluded = new Set(), filter = null) {
   if (withDB) {
     for (const [id, c] of conns) {
       if (S.machine !== "all" && S.machine !== id) continue;
+      if (c?.hostCaps?.agents === false || String(c?.s?.platform || "").toLowerCase() === "android") continue;
       const provs = activeFilter === "all" ? PROVIDERS : [activeFilter];
       for (const prov of provs) {
         if (excluded.has(id + ":" + prov) || excluded.has(id)) continue;
@@ -1419,6 +1533,18 @@ function renderHome() {
   if (!S.servers.length) {
     paintHomeList(list, `<div class="empty"><b>Pair A Computer</b>Run fastcontrol on your computer, then ${Native?.scanPairingQr ? "scan its pairing QR code" : "add it in Settings"}.${Native?.scanPairingQr ? `<div class="empty-actions"><button type="button" class="btn primary scan-qr-btn" data-scan-qr>${I.qr}<span>Scan QR Code</span></button></div>` : ""}</div>`);
     return;
+  }
+  if (typeof window.renderPhoneHomeHTML === "function") {
+    const phoneTarget = S.machine && S.machine !== "all"
+      ? S.machine
+      : (S.servers.every((s) => String(s.platform || "").toLowerCase() === "android" || conns.get(s.id)?.hostCaps?.agents === false) ? activeMacId() : "");
+    if (phoneTarget) {
+      const phoneHtml = window.renderPhoneHomeHTML(phoneTarget);
+      if (phoneHtml) {
+        paintHomeList(list, phoneHtml);
+        return;
+      }
+    }
   }
   // Hold steady while the initial multi-provider threads burst arrives (max 160ms) so Recent never bounces.
   if (lastHomeListEl === list && lastHomeListHtml && !S.query && hasPendingHomeSync()) {
@@ -1620,6 +1746,18 @@ $("home-list").addEventListener("click", (e) => {
     try { Native?.scanPairingQr?.(); } catch {}
     return;
   }
+  const phoneAct = e.target.closest("[data-phone-do]");
+  if (phoneAct) {
+    const pid = phoneAct.dataset.phoneId || activeMacId();
+    const act = phoneAct.dataset.phoneDo;
+    if (act === "screen") window.openLiveScreen?.(pid);
+    else if (act === "panel") window.openPanel?.(pid, true);
+    else if (act === "reconnect") {
+      const c = conns.get(pid);
+      if (c) { c.paused = false; c.backoff = 300; c.connect(true); }
+    }
+    return;
+  }
   if (window.handleTreeInteraction?.(e, renderHome)) return;
   const native = e.target.closest("[data-native-group]");
   if (native) { if (typeof pushNavSnapshot === "function") pushNavSnapshot(); openNativeGroup(native.dataset.server, native.dataset.nativeGroup, true, native.dataset.groupProvider); return; }
@@ -1817,7 +1955,8 @@ function leaveThread() {
 function renderThreadHeader() {
   const t = findThread(S.sid, S.id) || {};
   const m = S.meta || {};
-  $("t-title").textContent = cleanThreadText(t.displayTitle) || cleanThreadText(m.title) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Thread";
+  const rawHeaderTitle = cleanThreadText(t.displayTitle) || cleanThreadText(m.title) || cleanThreadText(t.title) || cleanThreadText(t.preview) || "Thread";
+  $("t-title").textContent = (typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(rawHeaderTitle) : rawHeaderTitle) || "Thread";
   const c = conn();
   const cwd = m.cwd || t.cwd;
   const branch = m.branch || t.branch;
@@ -2336,16 +2475,17 @@ function stepHTML(s, t, key, active = false) {
       if (!text) return "";
       const head = text.match(/^\*\*(.+?)\*\*/);
       const rest = head ? text.slice(head[0].length).trim() : text;
-      icon = I.think; label = esc(head ? head[1] : firstLine(text));
+      const headText = head ? head[1] : firstLine(text);
+      icon = I.think; label = typeof renderPreviewInline === "function" ? renderPreviewInline(headText) : esc(headText);
       body = rest ? `<div class="think md">${md(rest)}</div>` : "";
       break;
     }
     case "tool": icon = I.plug; label = `<code>${esc(s.title)}</code>`; body = s.body ? `<pre>${outputLines(s.body)}</pre>` : ""; if (running) x = '<span class="x run">Running</span>'; else if (s.status === "failed" || s.status === "declined") x = `<span class="x bad">${s.status === "declined" ? "Declined" : "Failed"}</span>`; break;
-    case "image": return `<div class="image-item"><div class="step-h"><span class="lbl">${esc(s.title || "Image")}</span></div>${imagesHTML(s.images)}</div>`;
-    case "search": icon = I.globe; label = "Searched " + esc(s.title); break;
-    case "agent": if (window.agentStepHTML) return window.agentStepHTML(s,t,key); icon = I.agent; label = "Subagent " + esc(s.title); break;
-    case "error": return `<div class="step err"><div class="step-h">${I.warn}<span class="lbl">${esc(s.text)}</span></div></div>`;
-    case "info": return (s.text && !hiddenTool(s) ? `<div class="step info"><div class="step-h"><span class="lbl">${esc(s.text)}</span></div></div>` : "") + imagesHTML(s.images) + audioHTMLs(s.audio);
+    case "image": return `<div class="image-item"><div class="step-h"><span class="lbl">${typeof renderPreviewInline === "function" ? renderPreviewInline(s.title || "Image") : esc(s.title || "Image")}</span></div>${imagesHTML(s.images)}</div>`;
+    case "search": icon = I.globe; label = "Searched " + (typeof renderPreviewInline === "function" ? renderPreviewInline(s.title) : esc(s.title)); break;
+    case "agent": if (window.agentStepHTML) return window.agentStepHTML(s,t,key); icon = I.agent; label = "Subagent " + (typeof renderPreviewInline === "function" ? renderPreviewInline(s.title) : esc(s.title)); break;
+    case "error": return `<div class="step err"><div class="step-h">${I.warn}<span class="lbl">${typeof renderPreviewInline === "function" ? renderPreviewInline(s.text) : esc(s.text)}</span></div></div>`;
+    case "info": return (s.text && !hiddenTool(s) ? `<div class="step info"><div class="step-h"><span class="lbl">${typeof renderPreviewInline === "function" ? renderPreviewInline(s.text) : esc(s.text)}</span></div></div>` : "") + imagesHTML(s.images) + audioHTMLs(s.audio);
     default: return imagesHTML(s.images) + audioHTMLs(s.audio);
   }
   const tog = body ? ` data-tog="${esc(key)}"` : "";
@@ -2362,11 +2502,11 @@ function hiddenTool(it) {
   return false;
 }
 function messageHTML(text, markdown = false, streaming = false) {
-  const prose = value => markdown ? md(value) : esc(value);
+  const prose = value => markdown ? md(value, { streaming }) : esc(value);
   const render = parts => parts.map(part => {
-    if (part.kind === "reply") return `<div class="question-reply"><div class="answered-question">${esc(part.question)}</div><div class="answered-value">${esc(part.answer)}</div></div>`;
+    if (part.kind === "reply") return `<div class="question-reply"><div class="answered-question">${typeof renderPreviewInline === "function" ? renderPreviewInline(part.question) : esc(part.question)}</div><div class="answered-value">${esc(part.answer)}</div></div>`;
     if (part.kind === "context") return part.text || part.parts?.length ? `<details class="message-context"><summary>${esc(part.title)}</summary><div>${part.parts ? render(part.parts) : prose(part.text)}</div></details>` : `<div class="message-context">${esc(part.title)}</div>`;
-    return markdown ? md(part.text) : `<div>${esc(part.text)}</div>`;
+    return markdown ? md(part.text, { streaming }) : `<div>${esc(part.text)}</div>`;
   }).join("");
   return render(MessageContent.parse(text,0,streaming));
 }
@@ -2822,35 +2962,225 @@ function md(src, context = {}) {
       : "";
     return `<div class="md-carousel" role="region" aria-roledescription="carousel" aria-label="Media Carousel" data-carousel-count="${slides.length}" data-carousel-index="0">${bar}<div class="md-carousel-track" tabindex="0">${slideHTML}</div></div>`;
   };
-  const inline = (s) => {
+  const streaming = !!context.streaming;
+  const extractCodes = (str, codes, allowStreamClose = false) => {
+    let res = "", i = 0;
+    while (i < str.length) {
+      if (str[i] === "`") {
+        let n = 0;
+        while (i + n < str.length && str[i + n] === "`") n++;
+        let j = i + n, found = -1;
+        while (j < str.length) {
+          if (str[j] === "`") {
+            let m = 0;
+            while (j + m < str.length && str[j + m] === "`") m++;
+            if (m === n) { found = j; break; }
+            j += m;
+          } else {
+            j++;
+          }
+        }
+        if (found > i + n) {
+          let body = str.slice(i + n, found);
+          if (body.length >= 2 && body.startsWith(" ") && body.endsWith(" ") && /[^ ]/.test(body)) {
+            body = body.slice(1, -1);
+          }
+          codes.push(body);
+          res += `\u0002${codes.length - 1}\u0002`;
+          i = found + n;
+          continue;
+        }
+        if (allowStreamClose && n === 1 && i + 1 < str.length) {
+          codes.push(str.slice(i + 1));
+          res += `\u0002${codes.length - 1}\u0002`;
+          break;
+        }
+        res += str.slice(i, i + n);
+        i += n;
+        continue;
+      }
+      res += str[i++];
+    }
+    return res;
+  };
+  const isMathExp = (prev, inner, next) => {
+    const isWord = (ch) => /[A-Za-z0-9]/.test(ch);
+    const isDigit = (ch) => /[0-9]/.test(ch);
+    return isWord(prev) && (isDigit(inner[0]) || (isWord(next) && /\s/.test(inner)));
+  };
+  const formatEmphasis = (str, allowStreamClose = false) => {
+    let t = str;
+    t = t.replace(/(?<!\*)\*\*\*(?!\s)((?:[^*\n]|\*(?!\*\*))+?)(?<!\s)\*\*\*(?!\*)/g, (m, inner) => (/^\*+$/.test(inner) ? m : `<b><i>${inner}</i></b>`));
+    t = t.replace(/\*\*(?!\s)((?:[^*\n]|\*(?!\*)|\*(?=\*\*(?!\*)))+?)(?<!\s)\*\*(?!\*)/g, (m, inner, offset, full) => {
+      if (/^\*+$/.test(inner)) return m;
+      const prev = offset > 0 ? full[offset - 1] : "";
+      const next = full[offset + m.length] || "";
+      if (isMathExp(prev, inner, next)) return m;
+      return `<b>${inner}</b>`;
+    });
+    t = t.replace(/(^|[\s(>\[;])\*\*(?!\s|\*)((?:[^*\n]|\*(?!\*))+?)(\s+)\*\*(?!\*)/g, "$1<b>$2</b>$3");
+    t = t.replace(/(^|[\s(>\[;])\*\*\s+([^\s*\n](?:[^*\n]|\*(?!\*))*?)(?<!\s)\*\*(?!\*)/g, "$1<b>$2</b>");
+    t = t.replace(/(^|[^\w._])__(?!\s|_)((?:[^_\n]|_(?!_))+?)(?<!\s|_)__(?!\w|_|\.\w)/g, "$1<b>$2</b>");
+    t = t.replace(/(^|[\s(>\[;])\*(?!\s|\*)([^*\n]+?)(?<!\s|\*)\*(?!\*)/g, "$1<i>$2</i>");
+    if (allowStreamClose) {
+      t = t.replace(/(^|[\s(>\[;])\*\*\*(?!\s|\*)([^\n]+?)\*{0,2}$/g, "$1<b><i>$2</i></b>");
+      t = t.replace(/(^|[\s(>\[;])\*\*(?!\s|\*)([^\n]+?)\*?$/g, "$1<b>$2</b>");
+    }
+    t = t.replace(/(^|[\s(>\[;])\*{2,3}(?=\S)/g, "$1");
+    t = t.replace(/(\S)\*{2,3}(?=$|[\s.,:;!?)\]\u2026<]|&quot;|&#39;)/g, "$1");
+    t = t.replace(/^\*{2,3}(?=\s|$)/g, "").replace(/(^|\s)\*{2,3}$/g, "$1");
+    return t;
+  };
+  const balanceBlockLines = (rawBlockLines) => {
+    if (rawBlockLines.length <= 1) return rawBlockLines;
+    const text = rawBlockLines.join("\n");
+    if (!text.includes("**")) return rawBlockLines;
+    const hasClosingAhead = (marker, fromIdx) => {
+      let i = fromIdx;
+      while (i < text.length) {
+        if (text[i] === "`") {
+          let n = 0;
+          while (i + n < text.length && text[i + n] === "`") n++;
+          let j = i + n, found = -1;
+          while (j < text.length) {
+            if (text[j] === "`") {
+              let m = 0;
+              while (j + m < text.length && text[j + m] === "`") m++;
+              if (m === n) { found = j; break; }
+              j += m;
+            } else j++;
+          }
+          i = found > i + n ? found + n : i + n;
+          continue;
+        }
+        if (text.startsWith(marker, i)) {
+          const prev = i > 0 ? text[i - 1] : "";
+          const after = text[i + marker.length] || "";
+          if (prev && !/\s/.test(prev) && after !== "*") return true;
+        }
+        i++;
+      }
+      return false;
+    };
+    let res = "", openMarker = "", i = 0;
+    while (i < text.length) {
+      if (text[i] === "`") {
+        let n = 0;
+        while (i + n < text.length && text[i + n] === "`") n++;
+        let j = i + n, found = -1;
+        while (j < text.length) {
+          if (text[j] === "`") {
+            let m = 0;
+            while (j + m < text.length && text[j + m] === "`") m++;
+            if (m === n) { found = j; break; }
+            j += m;
+          } else j++;
+        }
+        const end = found > i + n ? found + n : i + n;
+        res += text.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (text[i] === "\n") {
+        if (openMarker) {
+          const trimmed = res.replace(/[ \t]+$/, "");
+          const trail = res.slice(trimmed.length);
+          let leadEnd = i + 1;
+          while (leadEnd < text.length && (text[leadEnd] === " " || text[leadEnd] === "\t")) leadEnd++;
+          const lead = text.slice(i + 1, leadEnd);
+          res = trimmed + openMarker + trail + "\n" + lead + openMarker;
+          i = leadEnd;
+        } else {
+          res += "\n";
+          i++;
+        }
+        continue;
+      }
+      if (text[i] === "*") {
+        let run = 0;
+        while (i + run < text.length && text[i + run] === "*") run++;
+        if (run === 2 || run === 3) {
+          const marker = text.slice(i, i + run);
+          const prev = i > 0 ? text[i - 1] : "";
+          const next = text[i + run] || "";
+          if (!openMarker) {
+            const mathLike = /[A-Za-z0-9]/.test(prev) && /[0-9]/.test(next);
+            if (!mathLike && next && !/\s/.test(next) && (hasClosingAhead(marker, i + run) || streaming)) {
+              openMarker = marker;
+            }
+          } else if (marker === openMarker && prev && !/\s/.test(prev)) {
+            openMarker = "";
+          }
+        }
+        res += text.slice(i, i + run);
+        i += run;
+        continue;
+      }
+      res += text[i++];
+    }
+    return res.split("\n");
+  };
+  const inline = (s, isLastLine = false) => {
+    const codes = [];
     const images = [];
+    const links = [];
+    s = extractCodes(String(s ?? ""), codes, streaming && isLastLine);
     s = MessageContent.renderFileCitations(s, ({path, label}) => {
       images.push(fileHTML(resolve(path), label, false, server));
       return `\u0001${images.length - 1}\u0001`;
     });
-    s = s.replace(/`[^`\n]+`|(!?)\[([^\]]*)\]\(([^)\n]+)\)/g, (match, image, alt, path) => {
-      if (match.startsWith("`")) return match;
-      path=resolve(path);
-      if (isAudioPath(path)) images.push(audioHTML(path, alt, server));
-      else if (image) images.push(imageHTML(path.trim(), alt || "Image", server));
-      else if (/^(\/|[a-z]:[\\/])/i.test(audioPath(path))) images.push(fileHTML(path,alt,false,server));
+    s = s.replace(/(!?)\[([^\]]*)\]\(([^)\n]+)\)/g, (match, image, alt, path) => {
+      const resolvedPath = resolve(path.replace(/\u0002(\d+)\u0002/g, (_, n) => "`" + (codes[+n] ?? "") + "`"));
+      const rawAlt = alt.replace(/\u0002(\d+)\u0002/g, (_, n) => codes[+n] ?? "");
+      const boldWrap = !image && /^\*\*(.+)\*\*$/.test(rawAlt.trim());
+      const cleanAlt = rawAlt.replace(/\*{2,3}([^*\n]+?)\*{2,3}/g, "$1").replace(/(^|\s)\*{2,3}|\*{2,3}($|\s)/g, "$1$2").trim();
+      let widget = "";
+      if (isAudioPath(resolvedPath)) widget = audioHTML(resolvedPath, cleanAlt, server);
+      else if (image) widget = imageHTML(resolvedPath.trim(), cleanAlt || "Image", server);
+      else if (/^(\/|[a-z]:[\\/])/i.test(audioPath(resolvedPath))) widget = fileHTML(resolvedPath, cleanAlt, false, server);
       else return match;
+      images.push(boldWrap ? `<b>${widget}</b>` : widget);
       return `\u0001${images.length - 1}\u0001`;
     });
-    return esc(s)
-    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>")
-    .replace(/(^|[\s(])\*([^*\n]+)\*/g, "$1<i>$2</i>")
-    .replace(/\[([^\]]+)\]\((sidecar:\/\/swarm[^)\s]*)\)/gi, '<button type="button" class="link-btn swarm-inline-open" data-open-swarm="$2">$1</button>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<code title="$2">$1</code>')
-    .replace(/\u0001(\d+)\u0001/g, (_, n) => images[+n] || "");
+    s = esc(s);
+    s = s.replace(/\[([^\]]+)\]\((sidecar:\/\/swarm[^)\s]*)\)/gi, (_, label, href) => {
+      links.push(`<button type="button" class="link-btn swarm-inline-open" data-open-swarm="${href}">${formatEmphasis(label, false)}</button>`);
+      return `\u0003${links.length - 1}\u0003`;
+    });
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, href) => {
+      links.push(`<a href="${href}" target="_blank" rel="noopener">${formatEmphasis(label, false)}</a>`);
+      return `\u0003${links.length - 1}\u0003`;
+    });
+    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, href) => {
+      links.push(`<code title="${href}">${formatEmphasis(label, false)}</code>`);
+      return `\u0003${links.length - 1}\u0003`;
+    });
+    s = formatEmphasis(s, streaming && isLastLine);
+    return s
+      .replace(/\u0003(\d+)\u0003/g, (_, n) => links[+n] || "")
+      .replace(/\u0002(\d+)\u0002/g, (_, n) => `<code>${esc(codes[+n] ?? "")}</code>`)
+      .replace(/\u0001(\d+)\u0001/g, (_, n) => images[+n] || "");
   };
-  let out = "", list = null, para = [];
-  const endPara = () => { if (para.length) { out += `<p>${para.map(line=>`<span class="prose-line">${line}</span>`).join("")}</p>`; para = []; } };
-  const endList = () => { if (list) { out += `</${list}>`; list = null; } };
+  let out = "", list = null, listItem = [], para = [];
+  const endPara = (atEnd = false) => {
+    if (!para.length) return;
+    const balanced = balanceBlockLines(para);
+    out += `<p>${balanced.map((l, idx) => `<span class="prose-line">${inline(l, atEnd && idx === balanced.length - 1)}</span>`).join("")}</p>`;
+    para = [];
+  };
+  const flushListItem = (atEnd = false) => {
+    if (!listItem.length) return;
+    const balanced = balanceBlockLines(listItem);
+    out += `<li>${balanced.map((l, idx) => inline(l, atEnd && idx === balanced.length - 1)).join("<br>")}</li>`;
+    listItem = [];
+  };
+  const endList = (atEnd = false) => {
+    flushListItem(atEnd);
+    if (list) { out += `</${list}>`; list = null; }
+  };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const isFinalLine = i === lines.length - 1;
     const blockMatch = line.match(/^\u0000(\d+)\u0000$/);
     if (blockMatch) {
       endPara(); endList();
@@ -2861,10 +3191,14 @@ function md(src, context = {}) {
     }
     if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
       endPara(); endList();
-      const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
-      out += '<div class="md-table" role="region" aria-label="Scrollable Table" tabindex="0"><table><thead><tr>' + cells(line).map((c) => `<th scope="col">${c}</th>`).join("") + "</tr></thead><tbody>";
+      const cells = (l, lastRow) => l.trim().replace(/^\||\|$/g, "").split("|").map((c, ci, arr) => inline(c.trim(), lastRow && ci === arr.length - 1));
+      out += '<div class="md-table" role="region" aria-label="Scrollable Table" tabindex="0"><table><thead><tr>' + cells(line, false).map((c) => `<th scope="col">${c}</th>`).join("") + "</tr></thead><tbody>";
       i += 2;
-      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { out += "<tr>" + cells(lines[i]).map((c) => `<td>${c}</td>`).join("") + "</tr>"; i++; }
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) {
+        const lastRow = i === lines.length - 1;
+        out += "<tr>" + cells(lines[i], lastRow).map((c) => `<td>${c}</td>`).join("") + "</tr>";
+        i++;
+      }
       i--; out += "</tbody></table></div>";
       continue;
     }
@@ -2873,13 +3207,14 @@ function md(src, context = {}) {
       endPara();
       const tag = li[1] ? "ol" : "ul";
       if (list !== tag) { endList(); out += `<${tag}>`; list = tag; }
-      out += `<li>${inline(li[2])}</li>`;
+      else flushListItem();
+      listItem = [li[2]];
       continue;
     }
-    if (list && /^\s{2,}\S/.test(line)) { out = out.replace(/<\/li>$/, "<br>" + inline(line.trim()) + "</li>"); continue; }
+    if (list && /^\s{2,}\S/.test(line)) { listItem.push(line.trim()); continue; }
     endList();
-    const hd = line.match(/^(#{1,4})\s+(.*)$/);
-    if (hd) { endPara(); out += `<h${hd[1].length}>${inline(hd[2])}</h${hd[1].length}>`; continue; }
+    const hd = line.match(/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?$/);
+    if (hd) { endPara(); const lvl = Math.min(4, hd[1].length); out += `<h${lvl}>${inline(hd[2], isFinalLine)}</h${lvl}>`; continue; }
     const bq = line.match(/^>\s?(.*)$/);
     if (bq) {
       endPara();
@@ -2888,21 +3223,23 @@ function md(src, context = {}) {
         i++;
         bqLines.push(lines[i].replace(/^>\s?/, ""));
       }
+      const bqAtEnd = i === lines.length - 1;
       const alertMatch = bqLines[0].trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]$/i);
       if (alertMatch) {
         const kind = alertMatch[1].toLowerCase();
         const title = kind.charAt(0).toUpperCase() + kind.slice(1);
-        const bodyLines = bqLines.slice(1).filter((l) => l.trim() !== "");
-        out += `<blockquote class="md-alert md-alert-${kind}"><div class="md-alert-title">${title}</div><div class="md-alert-body">${bodyLines.map((l) => `<span class="prose-line">${inline(l)}</span>`).join("")}</div></blockquote>`;
+        const bodyLines = balanceBlockLines(bqLines.slice(1).filter((l) => l.trim() !== ""));
+        out += `<blockquote class="md-alert md-alert-${kind}"><div class="md-alert-title">${title}</div><div class="md-alert-body">${bodyLines.map((l, idx) => `<span class="prose-line">${inline(l, bqAtEnd && idx === bodyLines.length - 1)}</span>`).join("")}</div></blockquote>`;
       } else {
-        out += `<blockquote>${bqLines.map((l) => `<span class="prose-line">${inline(l)}</span>`).join("")}</blockquote>`;
+        const balancedBq = balanceBlockLines(bqLines);
+        out += `<blockquote>${balancedBq.map((l, idx) => `<span class="prose-line">${inline(l, bqAtEnd && idx === balancedBq.length - 1)}</span>`).join("")}</blockquote>`;
       }
       continue;
     }
     if (line.trim() === "") { endPara(); continue; }
-    para.push(inline(line));
+    para.push(line);
   }
-  endPara(); endList();
+  endPara(true); endList(true);
   return out;
 }
 
@@ -3020,7 +3357,9 @@ function asyncQuestionReply(itemID, answers) {
 
 function cardHTML(key, title, sub, body) {
   const min = S.minCards.has(key);
-  return `<div class="card${min ? " min" : ""}" data-card="${esc(key)}"><button class="card-h" data-min="${esc(key)}" aria-expanded="${!min}"><span class="dot"></span><span class="ttl">${esc(min && sub ? sub : title)}</span>${I.down}</button><div class="card-b">${body}</div></div>`;
+  const ttlText = min && sub ? sub : title;
+  const ttlHTML = typeof renderPreviewInline === "function" ? renderPreviewInline(ttlText) : esc(ttlText);
+  return `<div class="card${min ? " min" : ""}" data-card="${esc(key)}"><button class="card-h" data-min="${esc(key)}" aria-expanded="${!min}"><span class="dot"></span><span class="ttl">${ttlHTML}</span>${I.down}</button><div class="card-b">${body}</div></div>`;
 }
 function titleCaseLabel(value) {
   return String(value || "").replace(/[_-]+/g, " ").trim().replace(/\b[a-z]/g, (c) => c.toUpperCase());
@@ -3061,7 +3400,9 @@ function optionHTML(label, description, action, multi = false) {
   const title = label.replace(/\s*\(Recommended\)\s*$/i, "");
   const roleAttr = action === "data-pick" ? (multi ? ' role="checkbox" aria-checked="false" aria-pressed="false"' : ' aria-pressed="false"') : "";
   const mark = multi ? `<span class="choice-mark" aria-hidden="true">${I.check}</span>` : '<span class="choice-mark" aria-hidden="true"></span>';
-  return `<button type="button" class="opt${multi ? " multi" : ""}" ${action}="${esc(label)}"${roleAttr}>${mark}<span class="choice-text"><span class="choice-title">${esc(title)}</span>${description ? `<span class="choice-desc">${esc(description)}</span>` : ""}</span>${recommended ? '<span class="recommended">Recommended</span>' : ""}</button>`;
+  const titleHTML = typeof renderPreviewInline === "function" ? renderPreviewInline(title) : esc(title);
+  const descHTML = description ? (typeof renderPreviewInline === "function" ? renderPreviewInline(description) : esc(description)) : "";
+  return `<button type="button" class="opt${multi ? " multi" : ""}" ${action}="${esc(label)}"${roleAttr}>${mark}<span class="choice-text"><span class="choice-title">${titleHTML}</span>${descHTML ? `<span class="choice-desc">${descHTML}</span>` : ""}</span>${recommended ? '<span class="recommended">Recommended</span>' : ""}</button>`;
 }
 function answerFieldHTML(key, secret = false) {
   return `<div class="answer-field"><label for="answer-${esc(key)}">Your Answer</label><div class="answer-entry"><input id="answer-${esc(key)}" data-other data-answer-key="${esc(key)}" placeholder="Write Your Answer" type="${secret ? 'password' : 'text'}" enterkeyhint="done">${Native?.startVoice && !secret ? `<button type="button" class="icon-btn answer-mic" data-answer-voice="${esc(key)}" aria-label="Record Answer">${$('voice').innerHTML}</button>` : ''}</div></div>`;
@@ -3094,10 +3435,11 @@ function renderCards() {
       // A file request refers to the newest edit in the turn; show its diff.
       const edit = q.kind === "file" ? [...((S.turns[S.turns.length - 1] || {}).items || [])].reverse().find((i) => i && i.k === "file") : null;
       const files = edit ? (edit.title || "").split("\n").filter(Boolean).map((f) => base(stepFilePath(f))).join(", ") : "";
+      const pInline = (v) => (typeof renderPreviewInline === "function" ? renderPreviewInline(v) : esc(v));
       const detail = q.kind === "command"
-        ? `${cmd ? `<pre>${esc(cmd)}</pre>` : ""}${why.length ? `<div class="why">${esc(why.join("\n\n"))}</div>` : ""}`
+        ? `${cmd ? `<pre>${esc(cmd)}</pre>` : ""}${why.length ? `<div class="why">${pInline(why.join("\n\n"))}</div>` : ""}`
         : q.kind === "file"
-          ? `${q.body ? `<div class="why">${esc(q.body)}</div>` : ""}${edit ? `<pre>${diffLines(edit.body || "")}</pre>` : ""}`
+          ? `${q.body ? `<div class="why">${pInline(q.body)}</div>` : ""}${edit ? `<pre>${diffLines(edit.body || "")}</pre>` : ""}`
           : isPlan
             ? (q.body ? `<div class="plan-preview md">${md(q.body)}</div>` : "")
             : (q.body ? `<pre>${esc(q.body)}</pre>` : "");
@@ -4243,6 +4585,7 @@ function openSheet(name, opts = {}, fromBack = false) {
   }
   if (S.sheet === "agent" && name !== "agent") window.disposeAgentViewer?.();
   if (S.sheet === "document") window.disposeDocumentViewer?.();
+  if (S.sheet === "onboarding" && name !== "onboarding") window.disposeMacOnboarding?.();
   sheetGeneration++;
   if (!S.sheet) {
     sheetStack = [];
@@ -4264,7 +4607,7 @@ function openSheet(name, opts = {}, fromBack = false) {
   resetSheetSwipeStyles(sh, scrim);
   sh.inert = false;
   scrim.style.pointerEvents = "";
-  sh.className = "sheet" + (["diff","image","usage","agents","agent","document"].includes(name) ? " full" : name === "effort" ? " effort" : "");
+  sh.className = "sheet" + (["diff","image","usage","agents","agent","document"].includes(name) ? " full" : name === "effort" ? " effort" : name === "onboarding" ? " onboard-sheet" : "");
   sh.style.bottom = name === "effort" ? `${$("composer").offsetHeight + 24}px` : "";
   sh.onclick = null;
   sh.onkeydown = null;
@@ -4281,6 +4624,7 @@ function closeSheet(fromPop) {
   }
   if (S.sheet === "agent") window.disposeAgentViewer?.();
   if (S.sheet === "document") window.disposeDocumentViewer?.();
+  if (S.sheet === "onboarding") window.disposeMacOnboarding?.();
   S.sheet = null; S.sheetOpts = null; S.redraw = null;
   sheetStack = [];
   const reading=S.sheetReading;S.sheetReading=null;
@@ -4676,7 +5020,8 @@ const SHEETS = {
   rename(sh) {
     const source={server:S.sid,id:S.id,provider:S.provider};
     const t=findThread(source.server,source.id) || {};
-    const title=cleanThreadText(t.displayTitle) || cleanThreadText(S.meta?.title) || cleanThreadText(t.title) || '';
+    const rawRenameTitle=cleanThreadText(t.displayTitle) || cleanThreadText(S.meta?.title) || cleanThreadText(t.title) || '';
+    const title=typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(rawRenameTitle) : rawRenameTitle;
     sh.innerHTML=`<div class="grip"></div><h2>Rename Chat</h2><div class="field"><label for="chat-title">Title</label><input id="chat-title" value="${esc(title)}" autocomplete="off"></div><p class="rename-error" role="status"></p><div class="sheet-actions"><button class="btn" data-rename-cancel>Cancel</button><span class="grow"></span><button class="btn primary" data-rename-save>Save</button></div>`;
     const field=sh.querySelector('input'),save=sh.querySelector('[data-rename-save]');
     const submit=async()=>{
@@ -4799,6 +5144,12 @@ const SHEETS = {
   },
 
   computers(sh) {
+    const iconFor = (x) => {
+      const p = typeof x === "string"
+        ? (window.panelState?.data?.get?.(x)?.platform || S.servers.find((s) => s.id === x)?.platform || "")
+        : (x?.platform || "");
+      return String(p).toLowerCase() === "android" ? (I.phone || I.mac) : I.mac;
+    };
     const draw = () => {
       const multi = S.servers.length > 1;
       const rows = S.servers.map((s) => {
@@ -4806,11 +5157,11 @@ const SHEETS = {
         const healthy = c?.ok && c.state !== "wait";
         const detail = healthy ? "" : computerStatus(c);
         const side = S.machine === s.id ? I.check : `<span class="dot ${computerDotClass(c)}"></span>`;
-        return mi("m:" + s.id, I.mac, s.name || hostOf(s.url), detail, side);
+        return mi("m:" + s.id, iconFor(s), s.name || hostOf(s.url), detail, side);
       }).join("");
       const allRow = multi ? mi("m:all", I.mac, "All Computers", "", S.machine === "all" ? I.check : "") : "";
       const activeId = activeMacId();
-      const panelRow = activeId && typeof window.openPanel === "function" ? mi("panel:" + activeId, I.mac, `Open ${serverName(activeId)} Control Panel`, "", I.chev) : "";
+      const panelRow = activeId && typeof window.openPanel === "function" ? mi("panel:" + activeId, iconFor(activeId), `Open ${serverName(activeId)} Control Panel`, "", I.chev) : "";
       const addRow = mi("add", I.plus, "Add Computer", "", I.chev);
       sh.innerHTML = `<div class="grip"></div><h2>Computers</h2>${rows}${allRow}${panelRow}${addRow}`;
     };
@@ -4853,6 +5204,7 @@ const SHEETS = {
       const prevName = sh.querySelector("#sv-name")?.value || "";
       const prevPin = sh.querySelector("#sv-url")?.dataset.pin || "";
       const prevAlts = sh.querySelector("#sv-url")?.dataset.alts || "";
+      const prevPlatform = sh.querySelector("#sv-url")?.dataset.platform || "";
       const notifyControls = `<h3>Notifications</h3>` +
         (Native && !isDesktop ? `<button type="button" role="switch" aria-checked="${notif}" class="switch-row" data-x="notif" title="Enable Background Alerts On This Phone"><span>Push Notifications</span><span class="switch" aria-hidden="true"></span></button>` : "") +
         notifyItems.map((item) => {
@@ -4867,18 +5219,54 @@ const SHEETS = {
             ? `<div class="pair-code-box"><span class="pair-code-val mono">${esc(localPairCode.formatted)}</span><button type="button" class="btn" data-x="copy-pair-code">Copy Code</button><button type="button" class="btn" data-x="gen-pair-code">New Code</button></div>`
             : `<button type="button" class="mi" data-x="gen-pair-code">${I.lock}<span class="txt">Show 6-Digit Pairing Code</span>${I.chev}</button>`)
         : "";
+      const iconFor = (x) => (String(x?.platform || "").toLowerCase() === "android" ? (I.phone || I.mac) : I.mac);
       const nearbyHTML = nearby.length
         ? `<h3>Nearby Computers</h3>` + nearby.map((n) =>
-            `<button type="button" class="mi computer" data-nearby-url="${esc(n.url)}" data-nearby-name="${esc(n.name || n.host || "")}" data-nearby-alts="${esc(JSON.stringify(n.alts || []))}"${n.tls ? ' title="Enter The 6-Digit Pairing Code From This Computer"' : ""}>${I.mac || ""}<span class="txt">${esc(n.name || n.host || hostOf(n.url))}<span class="d">${esc(n.url)}</span></span>${I.chev}</button>`
+            `<button type="button" class="mi computer" data-nearby-url="${esc(n.url)}" data-nearby-name="${esc(n.name || n.host || "")}" data-nearby-alts="${esc(JSON.stringify(n.alts || []))}" data-nearby-platform="${esc(n.platform || "")}"${n.tls ? ' title="Enter The 6-Digit Pairing Code From This Computer"' : ""}>${iconFor(n) || ""}<span class="txt">${esc(n.name || n.host || hostOf(n.url))}<span class="d">${esc(n.url)}</span></span>${I.chev}</button>`
           ).join("")
         : "";
+
+      const hostModeHTML = (!isDesktop && typeof Native?.openAndroidHostSettings === "function")
+        ? (() => {
+            let label = "Off";
+            try {
+              const hs = JSON.parse(Native.getAndroidHostState?.() || "null");
+              if (hs && hs.enabled) {
+                if (hs.streaming) label = "Streaming";
+                else if (hs.running && hs.turboAvailable) label = "Turbo 120 FPS";
+                else if (hs.running) label = "Ready";
+                else label = "Starting";
+              }
+            } catch {}
+            return `<h3>This Phone</h3>` + mi("host-mode", I.phone || I.mac, "Host Mode", label, I.chev);
+          })()
+        : "";
+      const macSetupHTML = (isDesktop && Native?.clientPlatform?.() === "macos" && typeof Native?.getMacOnboardingState === "function")
+        ? (() => {
+            let label = "Ready";
+            try {
+              const st = JSON.parse(Native.getMacOnboardingState() || "null");
+              if (st && (st.inReadOnlyVolume || !st.daemonRunning || !st.screenRecording || !st.accessibility)) label = "Action Needed";
+            } catch {}
+            return `<h3>This Mac</h3>` + mi("mac-onboarding", I.shieldok || I.gear, "Setup Guide", label, I.chev);
+          })()
+        : "";
+
+      const rawVer = String((typeof Native?.appVersion === "function" ? Native.appVersion() : "") || "0.8.0").trim() || "0.8.0";
+      const appVer = /^v/i.test(rawVer) ? "v" + rawVer.slice(1) : "v" + rawVer;
+      const githubSVG = '<svg class="agent-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>';
+      const aboutHTML = `<h3>About</h3>` +
+        `<div class="mi about-row"><img class="about-icon" src="icon.svg" alt="" width="20" height="20"><span class="txt">FastControl<span class="d">${esc(appVer)}</span></span></div>` +
+        `<a class="mi about-link" href="https://github.com/qazi0/fastcontrol" target="_blank" rel="noopener noreferrer">${githubSVG}<span class="txt">GitHub<span class="d">github.com/qazi0/fastcontrol</span></span>${I.chev || ""}</a>`;
 
       sh.innerHTML = `<div class="grip"></div><h2>Settings</h2>` +
         (S.servers.length ? `<h3>Computers</h3>` : "") +
         S.servers.map((s) => {
           const c = conns.get(s.id);
-          return `<button type="button" class="mi computer" data-panel="${esc(s.id)}">${I.mac || ""}<span class="txt">${esc(s.name || hostOf(s.url))}<span class="d computer-status" data-computer-status="${esc(s.id)}">${esc(computerStatus(c))}</span></span><span class="dot ${computerDotClass(c)}"></span>${I.chev}</button>`;
+          return `<button type="button" class="mi computer" data-panel="${esc(s.id)}">${iconFor(s) || ""}<span class="txt">${esc(s.name || hostOf(s.url))}<span class="d computer-status" data-computer-status="${esc(s.id)}">${esc(computerStatus(c))}</span></span><span class="dot ${computerDotClass(c)}"></span>${I.chev}</button>`;
         }).join("") +
+        hostModeHTML +
+        macSetupHTML +
         pairCodeHTML +
         notifyControls +
         (Native?.checkAppUpdates ? mi('app-updates',I.download,'Check For Updates','fastcontrol '+esc(Native.appVersion()),I.chev) : '') +
@@ -4888,34 +5276,39 @@ const SHEETS = {
         `<div class="field"><input id="sv-url" placeholder="Pairing Link Or http://100.64.0.2:8787" autocomplete="off" autocapitalize="off" spellcheck="false" inputmode="url"></div>` +
         `<div class="field"><input id="sv-token" placeholder="6-Digit Pairing Code Or Token" autocomplete="off" autocapitalize="off" spellcheck="false"></div>` +
         `<div class="field"><input id="sv-name" placeholder="Name (Optional)" autocomplete="off"></div>` +
-        `<div class="sheet-actions"><span class="grow"></span><button class="btn primary" data-x="add">Add Computer</button></div>`;
+        `<div class="sheet-actions"><span class="grow"></span><button class="btn primary" data-x="add">Add Computer</button></div>` +
+        aboutHTML;
       const u = sh.querySelector("#sv-url");
       if (u) {
         if (prevUrl) u.value = prevUrl;
         if (prevPin) u.dataset.pin = prevPin;
         if (prevAlts) u.dataset.alts = prevAlts;
+        if (prevPlatform) u.dataset.platform = prevPlatform;
         if (prevTok) sh.querySelector("#sv-token").value = prevTok;
         if (prevName) sh.querySelector("#sv-name").value = prevName;
         u.oninput = () => {
           u.dataset.pin="";
           u.dataset.alts="";
+          u.dataset.platform="";
           const m = u.value.match(/^(https?:\/\/[^/#?\s]+)\/?#t=([0-9a-f]+)/) || u.value.match(/^fastcontrol:\/\/pair\?(.*)$/);
           if (!m) return;
-          if (m[2]) { const hash=new URL(u.value).hash;u.dataset.pin=new URLSearchParams(hash.slice(1)).get("pin") || "";u.value = m[1]; sh.querySelector("#sv-token").value = m[2]; }
-          else { const p = new URLSearchParams(m[1]); u.dataset.pin=p.get("pin") || ""; u.dataset.alts=p.get("alts") || ""; u.value = p.get("url") || ""; sh.querySelector("#sv-token").value = p.get("t") || ""; sh.querySelector("#sv-name").value = p.get("name") || ""; }
+          if (m[2]) { const hp=new URLSearchParams(new URL(u.value).hash.slice(1));u.dataset.pin=hp.get("pin") || "";u.dataset.platform=hp.get("platform") || "";u.value = m[1]; sh.querySelector("#sv-token").value = m[2]; }
+          else { const p = new URLSearchParams(m[1]); u.dataset.pin=p.get("pin") || ""; u.dataset.alts=p.get("alts") || ""; u.dataset.platform=p.get("platform") || ""; u.value = p.get("url") || ""; sh.querySelector("#sv-token").value = p.get("t") || ""; sh.querySelector("#sv-name").value = p.get("name") || ""; }
         };
       }
     };
     S.redraw = draw;
     draw();
     sh.onclick = async (e) => {
+      if (e.target.closest('[data-act="host-mode"]')) { closeSheet(); try { Native.openAndroidHostSettings(); } catch {} return; }
+      if (e.target.closest('[data-act="mac-onboarding"]')) { openSheet("onboarding"); return; }
       if(e.target.closest('[data-act="app-updates"]')){openSheet('update');Native.checkAppUpdates(true);return;}
       const nearbyBtn = e.target.closest("[data-nearby-url]");
       if (nearbyBtn) {
         const u = sh.querySelector("#sv-url");
         const n = sh.querySelector("#sv-name");
         const t = sh.querySelector("#sv-token");
-        if (u) { u.value = nearbyBtn.dataset.nearbyUrl || ""; u.dataset.pin = ""; u.dataset.alts = nearbyBtn.dataset.nearbyAlts || ""; }
+        if (u) { u.value = nearbyBtn.dataset.nearbyUrl || ""; u.dataset.pin = ""; u.dataset.alts = nearbyBtn.dataset.nearbyAlts || ""; u.dataset.platform = nearbyBtn.dataset.nearbyPlatform || ""; }
         if (n) n.value = nearbyBtn.dataset.nearbyName || "";
         t?.focus();
         return;
@@ -4975,6 +5368,7 @@ const SHEETS = {
         let url = urlInput.value.trim();
         let token = sh.querySelector("#sv-token").value.trim();
         let pin = urlInput.dataset.pin || "";
+        let platform = String(urlInput.dataset.platform || "").trim().toLowerCase();
         let alts = [];
         try { const parsed = JSON.parse(urlInput.dataset.alts || "[]"); if (Array.isArray(parsed)) alts = parsed; } catch {}
         let name = sh.querySelector("#sv-name").value.trim();
@@ -5005,9 +5399,10 @@ const SHEETS = {
             token = d.token;
             pin = String(d.pin || peerPin || "").toLowerCase();
             if (!name && d.name) name = String(d.name);
+            if (d.platform) platform = String(d.platform).trim().toLowerCase();
             if (Array.isArray(d.urls)) alts = [...alts, ...d.urls];
             const existed = findMatchingServer(url, token, pin, alts) >= 0;
-            const s = addServer({ url, token, name, custom: !!sh.querySelector("#sv-name").value.trim(), pin, alts });
+            const s = addServer({ url, token, name, custom: !!sh.querySelector("#sv-name").value.trim(), pin, alts, platform });
             S.machine = s.id; store.set("machine", s.id);
             syncActiveConns(false);
             closeSheet(); renderHome();
@@ -5027,7 +5422,7 @@ const SHEETS = {
         xBtn.disabled = false; xBtn.textContent = "Add Computer";
         if (!ok) { Native?.clearRelayPairing?.();toast(msg); return; }
         const existed = findMatchingServer(url, token, pin, alts) >= 0;
-        const s = addServer({ url, token, name, custom: !!name, pin, alts });
+        const s = addServer({ url, token, name, custom: !!name, pin, alts, platform });
         Native?.clearRelayPairing?.();
         S.machine = s.id; store.set("machine", s.id);
         syncActiveConns(false);
@@ -5035,6 +5430,9 @@ const SHEETS = {
         toast((existed ? "Updated " : "Paired With ") + (s.name || hostOf(s.url)));
       }
     };
+  },
+  onboarding(sh, opts) {
+    window.renderMacOnboardingSheet?.(sh, opts);
   },
 };
 
@@ -5056,8 +5454,9 @@ window.onQrScanResult = function (result) {
     const name = String(result.name || "").trim();
     const pin = String(result.pin || "").trim();
     const alts = Array.isArray(result.alts) ? result.alts : [];
+    const platform = String(result.platform || "").trim().toLowerCase();
     const existed = findMatchingServer(url, token, pin, alts) >= 0;
-    const s = addServer({ url, token, name, custom: false, pin, alts });
+    const s = addServer({ url, token, name, custom: false, pin, alts, platform });
     S.machine = s.id;
     store.set("machine", s.id);
     syncActiveConns(false);
@@ -5075,8 +5474,9 @@ window.onAndroidIntent = function () {
   try { const j = Native.consumeLaunchIntent(); if (!j) return; it = JSON.parse(j); } catch { return; }
   if (it.type === "pair" && it.url && it.token) {
     const alts = Array.isArray(it.alts) ? it.alts : [];
+    const platform = String(it.platform || "").trim().toLowerCase();
     const existed = findMatchingServer(it.url, it.token, it.pin || "", alts) >= 0;
-    const s = addServer({ url: it.url, token: it.token, name: it.name || "", pin: it.pin || "", alts });
+    const s = addServer({ url: it.url, token: it.token, name: it.name || "", pin: it.pin || "", alts, platform });
     S.machine = s.id; store.set("machine", s.id);
     syncActiveConns(false);
     toast((existed ? "Updated " : "Paired With ") + (s.name || hostOf(s.url)));

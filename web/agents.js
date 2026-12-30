@@ -253,10 +253,11 @@ function agentRow(agent) {
   const statusHTML = agentStatusBadgeHTML(agent, { showFinished: false });
   const whenHTML = agent.recency ? `<span class="agent-when">${ago(agent.recency)}</span>` : "";
   const showPath = !!agent.agentPath && agent.agentPath !== label && base(agent.agentPath) !== label;
+  const previewHTML = (v) => (typeof renderPreviewInline === "function" ? renderPreviewInline(v) : esc(v));
   const subHTML = (statusHTML || detail)
-    ? `<span class="agent-sub">${statusHTML}${detail ? `<span class="agent-preview">${esc(detail)}</span>` : ""}</span>`
+    ? `<span class="agent-sub">${statusHTML}${detail ? `<span class="agent-preview">${previewHTML(detail)}</span>` : ""}</span>`
     : "";
-  return `<button type="button" class="agent-row" data-open-agent="${esc(agent.id)}">${agent.kind === "command" ? I.term : I.agent}<span class="agent-copy"><span class="agent-row-head"><span class="agent-name">${esc(label)}</span>${whenHTML}</span>${subHTML}${showPath ? `<span class="agent-path">${esc(agent.agentPath)}</span>` : ""}</span>${I.chev}</button>`;
+  return `<button type="button" class="agent-row" data-open-agent="${esc(agent.id)}">${agent.kind === "command" ? I.term : I.agent}<span class="agent-copy"><span class="agent-row-head"><span class="agent-name">${previewHTML(label)}</span>${whenHTML}</span>${subHTML}${showPath ? `<span class="agent-path">${esc(agent.agentPath)}</span>` : ""}</span>${I.chev}</button>`;
 }
 
 function paintAgentList(opts, entry) {
@@ -307,7 +308,7 @@ SHEETS.agents = (sh, opts) => {
   refreshAgentList(opts);
 };
 
-window.agentStepHTML = (item, turn, key) => `<div class="step" data-entry="${esc(key)}"><button type="button" class="step-h agent-link" data-agent-id="${esc(item.agentId || "")}" data-agent-path="${esc(item.agentPath || "")}" data-agent-parent="${esc(turn.agentParent || S.id)}" data-agent-provider="${esc(turn.agentProvider || S.provider)}">${item.agentKind === "command" ? I.term : I.agent}<span class="lbl">${item.agentKind === "command" ? "Background" : item.agentKind === "workflow" ? "Workflow" : "Subsession"} ${esc(item.title || item.agentPath || "")}</span>${I.chev}</button></div>`;
+window.agentStepHTML = (item, turn, key) => `<div class="step" data-entry="${esc(key)}"><button type="button" class="step-h agent-link" data-agent-id="${esc(item.agentId || "")}" data-agent-path="${esc(item.agentPath || "")}" data-agent-parent="${esc(turn.agentParent || S.id)}" data-agent-provider="${esc(turn.agentProvider || S.provider)}">${item.agentKind === "command" ? I.term : I.agent}<span class="lbl">${item.agentKind === "command" ? "Background" : item.agentKind === "workflow" ? "Workflow" : "Subsession"} ${typeof renderPreviewInline === "function" ? renderPreviewInline(item.title || item.agentPath || "") : esc(item.title || item.agentPath || "")}</span>${I.chev}</button></div>`;
 document.addEventListener("click", async event => {
   const button = event.target.closest("[data-agent-parent]");
   if (!button) return;
@@ -337,8 +338,9 @@ function paintAgentViewer(more = false, animate = true) {
     renderTurn(el, { ...turn, items, key: "agent:" + view.id + ":" + turn.key, originalKey: turn.key, agentParent: view.id, agentProvider: view.provider }, animate && !!view.loaded && !more); nodes.push(el);
   }
   for (const request of view.meta?.requests || []) {
+    const pInline = (v) => (typeof renderPreviewInline === "function" ? renderPreviewInline(v) : esc(v));
     const block = document.createElement("aside"); block.className = "agent-request"; block.dataset.entry = "agent:" + view.id + ":request:" + request.id;
-    block.innerHTML = `<b>${esc(request.title || "Waiting For Input In Parent Chat")}</b>${request.body ? `<pre>${esc(request.body)}</pre>` : ""}${(request.questions || []).map(question => `<div class="md">${md(question.question || "")}<ul>${(question.options || []).map(option => `<li>${esc(option.label || option)}</li>`).join("")}</ul></div>`).join("")}`;
+    block.innerHTML = `<b>${pInline(request.title || "Waiting For Input In Parent Chat")}</b>${request.body ? `<pre>${esc(request.body)}</pre>` : ""}${(request.questions || []).map(question => `<div class="md">${md(question.question || "")}<ul>${(question.options || []).map(option => `<li>${pInline(option.label || option)}</li>`).join("")}</ul></div>`).join("")}`;
     nodes.push(block);
   }
   if (!nodes.length) { const empty = document.createElement("div"); empty.className = "empty"; empty.textContent = "No Messages Yet"; nodes.push(empty); }
@@ -354,7 +356,7 @@ function paintAgentViewer(more = false, animate = true) {
     if (view.info?.rosterName) merged.agentName = view.info.rosterName;
     else if (!view.meta.agentName && view.info?.agentName) merged.agentName = view.info.agentName;
     const nextTitle = agentLabel(merged);
-    if (nextTitle) titleEl.textContent = nextTitle;
+    if (nextTitle) titleEl.textContent = typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(nextTitle) : nextTitle;
   }
   const connected = conns.get(view.server)?.ok;
   const waiting = !!view.meta?.requests?.length;

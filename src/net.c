@@ -404,6 +404,7 @@ void net_mdns_start_ex(
     (void)TXTRecordSetValue(&txt, "agents", 1u, "1");
     (void)TXTRecordSetValue(&txt, "screen", 1u, screen_val);
     (void)TXTRecordSetValue(&txt, "voice", 1u, voice_val);
+    (void)TXTRecordSetValue(&txt, "platform", 6u, "darwin");
     if (has_screen && udp_port > 0u) {
         char udp_val[16];
         snprintf(udp_val, sizeof(udp_val), "%u", (unsigned int)udp_port);
@@ -466,6 +467,7 @@ void net_mdns_start_ex(
     char arg_screen_off[] = "screen=0";
     char arg_voice_on[] = "voice=1";
     char arg_voice_off[] = "voice=0";
+    char arg_platform[] = "platform=linux";
     char arg_udp[32];
     char arg_fp[32];
     char arg_host[160];
@@ -483,7 +485,7 @@ void net_mdns_start_ex(
         snprintf(arg_host, sizeof(arg_host), "host=%s", short_host);
     }
 
-    char *argv[16];
+    char *argv[18];
     size_t argc = 0u;
     argv[argc++] = arg_bin;
     argv[argc++] = arg_flag;
@@ -502,6 +504,7 @@ void net_mdns_start_ex(
     argv[argc++] = arg_agents;
     argv[argc++] = has_screen ? arg_screen_on : arg_screen_off;
     argv[argc++] = has_voice ? arg_voice_on : arg_voice_off;
+    argv[argc++] = arg_platform;
     if (arg_udp[0] != '\0') {
         argv[argc++] = arg_udp;
     }

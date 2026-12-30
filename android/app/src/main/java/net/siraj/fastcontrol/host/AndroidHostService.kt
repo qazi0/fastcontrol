@@ -1,0 +1,1467 @@
+package net.siraj.fastcontrol.host
+
+import android.app.Activity
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.DisplayMetrics
+import android.util.Log
+import android.view.WindowManager
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import net.siraj.fastcontrol.MainActivity
+import net.siraj.fastcontrol.NetworkMonitor
+import net.siraj.fastcontrol.R
+import net.siraj.fastcontrol.bridge.MdConstants
+import net.siraj.fastcontrol.bridge.NativeHostListener
+import net.siraj.fastcontrol.bridge.NativeTelemetry
+import net.siraj.fastcontrol.bridge.ScreenHostNative
+import net.siraj.fastcontrol.bridge.ScreenNative
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.Base64
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class AndroidHostUiState(
+    val enabled: Boolean = false,
+    val running: Boolean = false,
+    val streaming: Boolean = false,
+    val turboAvailable: Boolean = false,
+    val activeMode: String = "none", // "turbo", "tier2", "none"
+    val screenOff: Boolean = false,
+    val locked: Boolean = false,
+    val accessibilityEnabled: Boolean = false,
+    val hasMediaProjectionGrant: Boolean = false,
+    val hostName: String = "Android",
+    val httpPort: Int = AndroidHostSettings.DEFAULT_HTTP_PORT,
+    val udpPort: Int = MdConstants.DEFAULT_PORT,
+    val primaryUrl: String = "",
+    val allUrls: List<String> = emptyList(),
+    val pairingUri: String = "",
+    val tlsPinHex: String = "",
+    val pairingCodeFormatted: String = "",
+    val pairingCodeExpiresAtMs: Long = 0L,
+    val peerName: String = "",
+    val peerIp: String = "",
+    val pairedDeviceCount: Int = 0,
+    val lastError: String = "",
+)
+
+/**
+ * Always-on Android Duplex Host service (0% idle CPU when no viewer is connected).
+ *
+ * Lifecycle:
+ * - Starts strictly with FOREGROUND_SERVICE_TYPE_SPECIAL_USE at idle, boot, and Turbo Mode.
+ * - Promotes dynamically to SPECIAL_USE | MEDIA_PROJECTION only when Tier 2 fallback capture
+ *   is actively streaming, and demotes immediately when the peer disconnects.
+ * - Prefers Turbo Mode (@fastcontrol_shell_v1, up to 120 fps, zero cast popups, lockscreen
+ *   unlock, physical screen-off) and falls back automatically to Tier 2 Pure App Mode.
+ */
+class AndroidHostService : Service() {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "fc-android-host").apply { isDaemon = true }
+    }
+    private val running = AtomicBoolean(false)
+    private val mediaProjectionFgsActive = AtomicBoolean(false)
+
+    private lateinit var store: HostIdentityStore
+    private lateinit var nsdAdvertiser: HostNsdAdvertiser
+    private var networkMonitor: NetworkMonitor? = null
+
+    @Volatile private var settings = AndroidHostSettings()
+    @Volatile private var bearerToken: String = ""
+    @Volatile private var tlsMaterial: HostTlsMaterial? = null
+    @Volatile private var hostX25519PkB64: String = ""
+    @Volatile private var hostEd25519PkB64: String = ""
+    @Volatile private var nativeHostHandle: Long = 0L
+    @Volatile private var httpServer: HostHttpServer? = null
+
+    private val backendLock = Any()
+    @Volatile private var turboBackend: TurboShellHostBackend? = null
+    @Volatile private var tier2Backend: Tier2MediaProjectionBackend? = null
+    @Volatile private var activeBackend: HostCaptureBackend? = null
+    @Volatile private var lastStreamRequest = HostStreamRequest()
+    @Volatile private var peerConnected = false
+    @Volatile private var peerName = ""
+    @Volatile private var peerIp = ""
+    @Volatile private var turboAvailable = false
+    @Volatile private var turboMaxFps = 120
+    @Volatile private var turboHevcSupported = true
+    @Volatile private var displayWidth = 1080
+    @Volatile private var displayHeight = 2400
+    @Volatile private var screenOff = false
+    @Volatile private var locked = false
+    @Volatile private var lastSentAndroidStatePacked = -1
+    @Volatile private var lastError = ""
+    private val lastClipboardSentAtMs = AtomicLong(0L)
+    @Volatile private var lastClipboardSentText = ""
+    private val lastTurboReprobeMs = AtomicLong(0L)
+
+    private val fpsWindowStartMs = AtomicLong(0L)
+    private var fpsWindowFrames = 0
+    private var fpsWindowBytes = 0L
+
+    private val nativeListener = object : NativeHostListener {
+        override fun onSessionState(state: Int, telemetry: NativeTelemetry) {
+            worker.execute { handleNativeSessionState(state, telemetry) }
+        }
+
+        override fun onStreamConfig(
+            targetWidth: Int,
+            targetHeight: Int,
+            targetFps: Int,
+            maxBitrateKbps: Int,
+            codec: Int,
+            preset: Int,
+            flags: Int,
+        ) {
+            worker.execute {
+                val maxW = if (targetWidth > 0) targetWidth.coerceIn(256, 4096) else 2400
+                val maxH = if (targetHeight > 0) targetHeight.coerceIn(256, 4096) else 2400
+                val fps = if (targetFps > 0) targetFps.coerceIn(15, 120) else 120
+                val bitrateBps = (if (maxBitrateKbps > 0) maxBitrateKbps else 16_000)
+                    .coerceIn(500, 60_000) * 1000
+                val streamAudio = (flags and STREAM_FLAG_AUDIO) != 0
+                val req = HostStreamRequest(
+                    maxWidth = maxW,
+                    maxHeight = maxH,
+                    targetFps = fps,
+                    bitrateBps = bitrateBps,
+                    codec = if (codec == MdConstants.CODEC_HEVC || codec == MdConstants.CODEC_H264) {
+                        codec
+                    } else {
+                        MdConstants.CODEC_H264
+                    },
+                    streamAudio = streamAudio,
+                )
+                lastStreamRequest = req
+                val cur = activeBackend
+                if (cur != null && cur.isActive) {
+                    cur.reconfigure(req)
+                    val h = nativeHostHandle
+                    if (h != 0L) {
+                        ScreenHostNative.nativeHostSetActiveCodec(h, cur.activeCodec)
+                    }
+                } else if (peerConnected) {
+                    startCaptureBackendLocked(req)
+                }
+            }
+        }
+
+        override fun onIdrRequested() {
+            activeBackend?.requestKeyframe()
+        }
+
+        override fun onBitrateTarget(targetKbps: Int, targetFps: Int) {
+            val bps = targetKbps.coerceIn(500, 60_000) * 1000
+            activeBackend?.setBitrate(bps)
+        }
+
+        override fun onMouseInput(action: Int, button: Int, clickCount: Int, modifiers: Int, x: Int, y: Int) {
+            activeBackend?.injectMouse(action, button, x, y)
+        }
+
+        override fun onScrollInput(dxPx: Int, dyPx: Int, modifiers: Int, phase: Int) {
+            activeBackend?.injectScroll(dxPx, dyPx, phase)
+        }
+
+        override fun onKeyInput(macKeycode: Int, isDown: Boolean, modifiers: Int) {
+            activeBackend?.injectKey(macKeycode, isDown, modifiers)
+        }
+
+        override fun onTextInput(utf8Bytes: ByteArray) {
+            val text = String(utf8Bytes, Charsets.UTF_8)
+            if (text.isNotEmpty()) {
+                activeBackend?.injectText(text)
+            }
+        }
+
+        override fun onMacroInput(macroKind: Int) {
+            handleMacro(macroKind)
+        }
+
+        override fun onClipboardText(utf8Bytes: ByteArray) {
+            val text = String(utf8Bytes, Charsets.UTF_8)
+            if (text.isNotEmpty()) {
+                worker.execute { applyIncomingClipboardText(text, paste = false) }
+            }
+        }
+
+        override fun onClipboardImage(imageBytes: ByteArray, paste: Boolean) {
+            if (imageBytes.isNotEmpty()) {
+                val mime = if (imageBytes.size >= 4 &&
+                    imageBytes[0] == 0x89.toByte() &&
+                    imageBytes[1] == 0x50.toByte()
+                ) {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                }
+                worker.execute { applyIncomingClipboardImage(imageBytes, mime, paste) }
+            }
+        }
+
+        override fun onWakeDisplay() {
+            worker.execute { wakeDisplay() }
+        }
+
+        override fun onAndroidAction(actionId: Int, arg: Int) {
+            worker.execute { performAndroidActionInternal(actionId, arg) }
+        }
+
+        override fun onPeerDisconnect() {
+            worker.execute {
+                peerConnected = false
+                peerName = ""
+                peerIp = ""
+                stopCaptureBackendLocked()
+                publishUiState()
+                httpServer?.bumpAndBroadcastControlPanel()
+            }
+        }
+    }
+
+    private val backendCallbacks = object : HostBackendCallbacks {
+        override fun onVideoFrame(
+            annexB: ByteArray,
+            length: Int,
+            frameId: Int,
+            ptsUs: Long,
+            codec: Int,
+            width: Int,
+            height: Int,
+            flags: Int,
+        ) {
+            val handle = nativeHostHandle
+            if (handle == 0L || length <= 0) return
+            displayWidth = width
+            displayHeight = height
+            ScreenHostNative.nativeHostSendVideo(
+                handle = handle,
+                bitstream = annexB,
+                length = length,
+                frameId = frameId,
+                ptsUs = ptsUs,
+                codec = codec,
+                width = width,
+                height = height,
+                flags = flags,
+            )
+            recordVideoPerf(handle, length, width, height)
+        }
+
+        override fun onAudioFrame(
+            pcm16: ByteArray,
+            length: Int,
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            format: Int,
+            frameSamples: Int,
+        ) {
+            val handle = nativeHostHandle
+            if (handle == 0L || length <= 0) return
+            ScreenHostNative.nativeHostSendAudio(
+                handle = handle,
+                pcmBytes = pcm16,
+                length = length,
+                seq = seq,
+                ptsUs = ptsUs,
+                sampleRate = sampleRate,
+                channels = channels,
+                format = format,
+                frameSamples = frameSamples,
+            )
+        }
+
+        override fun onDisplayStateChanged(
+            width: Int,
+            height: Int,
+            screenOff: Boolean,
+            locked: Boolean,
+            maxRefreshHz: Int,
+        ) {
+            if (width > 0 && height > 0) {
+                displayWidth = width
+                displayHeight = height
+            }
+            this@AndroidHostService.screenOff = screenOff
+            this@AndroidHostService.locked = locked
+            emitAndroidStateToPeer(force = false)
+            publishUiState()
+            httpServer?.bumpAndBroadcastControlPanel()
+        }
+
+        override fun onClipboardChanged(text: String) {
+            if (!settings.autoSyncClipboard || text.isEmpty()) return
+            val now = SystemClock.elapsedRealtime()
+            if (text == lastClipboardSentText && now - lastClipboardSentAtMs.get() < 1_500L) {
+                return
+            }
+            val handle = nativeHostHandle
+            if (handle == 0L || !peerConnected) return
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            if (bytes.size <= 262_144) {
+                ScreenHostNative.nativeHostSendClipboardText(handle, bytes)
+            }
+        }
+
+        override fun onBackendError(message: String, fatal: Boolean) {
+            Log.w(TAG, "Capture backend error (fatal=$fatal): $message")
+            lastError = message
+            if (!fatal) {
+                publishUiState()
+                return
+            }
+            worker.execute {
+                val cur = activeBackend
+                if (cur != null && cur.mode == HostCaptureMode.TURBO && peerConnected) {
+                    // Attempt automatic Tier 2 fallback if grant is available.
+                    stopCaptureBackendLocked()
+                    turboAvailable = false
+                    if (mediaProjectionGrant != null) {
+                        startCaptureBackendLocked(lastStreamRequest)
+                    }
+                }
+                publishUiState()
+            }
+        }
+    }
+
+    private val httpDelegate = object : HostControlDelegate {
+        override fun getHostName(): String = settings.hostName
+        override fun getBearerToken(): String = bearerToken
+        override fun getTlsPinHex(): String = if (settings.useTls) tlsMaterial?.pinHex.orEmpty() else ""
+        override fun isTlsEnabled(): Boolean = settings.useTls
+        override fun getHttpPort(): Int = httpServer?.boundPort?.takeIf { it > 0 } ?: settings.httpPort
+        override fun getUdpPort(): Int {
+            val h = nativeHostHandle
+            val bound = if (h != 0L) ScreenHostNative.nativeHostGetBoundPort(h) else 0
+            return if (bound > 0) bound else settings.udpPort
+        }
+
+        override fun getReachableUrls(): List<String> =
+            HostNetworkAddresses.buildUrls(settings.useTls, getHttpPort())
+
+        override fun getUdpEndpoints(): List<HostEndpointInfo> =
+            HostNetworkAddresses.buildUdpEndpoints(getUdpPort())
+
+        override fun getControlPanelJson(rev: Long): JSONObject = buildControlPanelJson(rev)
+
+        override fun applyControlPanelPatch(patch: JSONObject): JSONObject {
+            val cur = settings
+            val updated = cur.copy(
+                autoSyncClipboard = if (patch.has("autoSyncClipboard")) {
+                    patch.optBoolean("autoSyncClipboard", cur.autoSyncClipboard)
+                } else {
+                    cur.autoSyncClipboard
+                },
+            )
+            settings = updated
+            store.saveSettings(updated)
+            return buildControlPanelJson(0L)
+        }
+
+        override fun handleScreenBootstrap(body: JSONObject): HostHttpActionResult =
+            handleBootstrapRequest(body)
+
+        override fun handleScreenSessionDelete(): JSONObject {
+            val h = nativeHostHandle
+            if (h != 0L) {
+                ScreenHostNative.nativeHostDisconnectPeer(h)
+            }
+            worker.execute {
+                peerConnected = false
+                peerName = ""
+                peerIp = ""
+                stopCaptureBackendLocked()
+                publishUiState()
+                httpServer?.bumpAndBroadcastControlPanel()
+            }
+            return JSONObject().put("ok", true).put("streaming", false)
+        }
+
+        override fun handleScreenDeviceRevoke(clientX25519PkB64: String): HostHttpActionResult {
+            val pkBytes = runCatching { Base64.getUrlDecoder().decode(clientX25519PkB64) }.getOrNull()
+                ?: return HostHttpActionResult(400, JSONObject().put("ok", false).put("error", "invalid key"))
+            if (pkBytes.size != 32) {
+                return HostHttpActionResult(400, JSONObject().put("ok", false).put("error", "invalid key length"))
+            }
+            val h = nativeHostHandle
+            val rc = if (h != 0L) ScreenHostNative.nativeHostRevokeDevice(h, pkBytes) else MD_ERR_INVALID_ARG
+            val removed = store.revokePairedClient(clientX25519PkB64)
+            publishUiState()
+            return if (rc == MD_OK || removed) {
+                HostHttpActionResult(200, JSONObject().put("ok", true).put("revoked", true))
+            } else {
+                HostHttpActionResult(404, JSONObject().put("ok", false).put("revoked", false))
+            }
+        }
+
+        override fun getDisplayDimensions(): Pair<Int, Int> = displayWidth to displayHeight
+
+        override fun handleGetClipboardText(): String? = readClipboardText()
+
+        override fun handleSetClipboardText(text: String, paste: Boolean): Boolean =
+            applyIncomingClipboardText(text, paste)
+
+        override fun handleSetClipboardImage(bytes: ByteArray, mimeType: String, paste: Boolean): Boolean =
+            applyIncomingClipboardImage(bytes, mimeType, paste)
+
+        override fun handleAndroidAction(actionName: String, enabled: Boolean?): HostHttpActionResult {
+            val (actionId, arg) = mapActionName(actionName, enabled)
+                ?: return HostHttpActionResult(
+                    400,
+                    JSONObject().put("ok", false).put("error", "unsupported action"),
+                )
+            val ok = performAndroidActionInternal(actionId, arg)
+            return HostHttpActionResult(
+                if (ok) 200 else 503,
+                JSONObject()
+                    .put("ok", ok)
+                    .put("action", actionName.lowercase())
+                    .put("screenOff", screenOff)
+                    .put("captureMode", currentCaptureMode().jsonValue),
+            )
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        store = HostIdentityStore(this)
+        nsdAdvertiser = HostNsdAdvertiser(this)
+        turboBackend = TurboShellHostBackend { store.loadShellIpcSecretBytes() }
+        tier2Backend = Tier2MediaProjectionBackend(
+            context = this,
+            consumeProjectionGrant = { consumeMediaProjectionGrant() },
+            onRequireMediaProjectionFgs = { active -> setMediaProjectionFgs(active) },
+            onProjectionInvalidated = { invalidateMediaProjectionGrant() },
+        )
+        readDisplayMetricsFallback()
+        ensureNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android 12+ requires startForeground immediately on startForegroundService().
+        promoteForeground(includeMediaProjection = mediaProjectionFgsActive.get())
+
+        val action = intent?.action.orEmpty()
+        if (action == ACTION_STOP) {
+            store.setHostEnabled(false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!running.getAndSet(true)) {
+            worker.execute { startHostStack() }
+        } else if (action == ACTION_START || action == ACTION_REFRESH) {
+            worker.execute {
+                probeTurboStatus()
+                if (action == ACTION_REFRESH) {
+                    refreshTlsAndDiscoveryIfNeeded()
+                }
+                publishUiState()
+                updateNotification()
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        running.set(false)
+        if (instance === this) instance = null
+        networkMonitor?.stop()
+        networkMonitor = null
+        nsdAdvertiser.stop()
+        httpServer?.stop()
+        httpServer = null
+
+        synchronized(backendLock) {
+            stopCaptureBackendLocked()
+        }
+        val h = nativeHostHandle
+        nativeHostHandle = 0L
+        if (h != 0L) {
+            ScreenHostNative.nativeHostStop(h)
+            ScreenHostNative.nativeHostDestroy(h)
+        }
+        worker.shutdownNow()
+        peerConnected = false
+        peerName = ""
+        peerIp = ""
+        screenOff = false
+        publishUiState(serviceRunning = false)
+        super.onDestroy()
+    }
+
+    private fun startHostStack() {
+        try {
+            settings = store.loadSettings().copy(enabled = true)
+            store.setHostEnabled(true)
+            bearerToken = store.loadOrCreateBearerToken()
+            probeTurboStatus()
+
+            // 1. Initialize C17 screen_core host UDP transport.
+            ScreenHostNative.ensureLoaded()
+            val seeds = store.loadOrCreateUdpIdentitySeeds()
+            val pubKeys = ScreenNative.nativeIdentityPublicKeys(seeds)
+            if (pubKeys == null || pubKeys.size < 64) {
+                throw IllegalStateException("Unable to derive host UDP public keys")
+            }
+            hostX25519PkB64 = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(pubKeys.copyOfRange(0, 32))
+            hostEd25519PkB64 = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(pubKeys.copyOfRange(32, 64))
+
+            val handle = ScreenHostNative.nativeHostCreate(
+                seed64 = seeds,
+                listenPort = settings.udpPort,
+                hostName = settings.hostName,
+                listener = nativeListener,
+            )
+            if (handle == 0L) {
+                throw IllegalStateException("nativeHostCreate failed")
+            }
+            nativeHostHandle = handle
+
+            // Restore previously paired Mac/desktop clients so 0-RTT resume works across reboots.
+            for (client in store.loadPairedClients()) {
+                runCatching {
+                    ScreenHostNative.nativeHostRegisterDevice(
+                        handle = handle,
+                        x25519Pk = client.x25519Bytes(),
+                        ed25519Pk = client.ed25519Bytes(),
+                        deviceName = client.deviceName,
+                    )
+                }
+            }
+
+            val startRc = ScreenHostNative.nativeHostStart(handle)
+            if (startRc != MD_OK) {
+                throw IllegalStateException("nativeHostStart failed ($startRc)")
+            }
+
+            // 2. Start HTTP/HTTPS + RFC 6455 /ws server.
+            val sslCtx = if (settings.useTls) {
+                val mat = refreshTlsMaterial()
+                mat.buildSslContext()
+            } else {
+                null
+            }
+            val server = HostHttpServer(httpDelegate)
+            try {
+                server.start(settings.httpPort, sslCtx)
+            } catch (ex: Exception) {
+                Log.w(TAG, "Preferred port ${settings.httpPort} busy (${ex.message}), falling back to ephemeral port")
+                server.start(0, sslCtx)
+            }
+            httpServer = server
+
+            // 3. Advertise `_fastcontrol._tcp.` via mDNS.
+            val actualUdp = ScreenHostNative.nativeHostGetBoundPort(handle).takeIf { it > 0 }
+                ?: settings.udpPort
+            nsdAdvertiser.start(
+                HostNsdAdvertiser.AdvertiseConfig(
+                    hostName = settings.hostName,
+                    httpPort = server.boundPort,
+                    udpPort = actualUdp,
+                    useTls = settings.useTls,
+                    token = bearerToken,
+                ),
+            )
+
+            // 4. Watch Wi-Fi / Tailscale transitions to keep TLS SANs & mDNS fresh.
+            mainHandler.post {
+                networkMonitor?.stop()
+                networkMonitor = NetworkMonitor(
+                    context = this,
+                    tag = "HostNetMon",
+                    onChange = {
+                        worker.execute {
+                            refreshTlsAndDiscoveryIfNeeded()
+                            publishUiState()
+                        }
+                    },
+                ).also { it.start() }
+            }
+
+            lastError = ""
+            publishUiState()
+            updateNotification()
+        } catch (ex: Throwable) {
+            Log.e(TAG, "Failed to start Android Host stack", ex)
+            lastError = ex.message ?: "Failed to start host"
+            publishUiState()
+        }
+    }
+
+    private fun refreshTlsMaterial(): HostTlsMaterial {
+        val addrs = HostNetworkAddresses.discoverIpv4Addresses().map { it.ip }
+        val ipSans = (addrs + "127.0.0.1").distinct()
+        val label = HostNsdAdvertiser.sanitizeHostLabel(settings.hostName)
+        val dnsSans = listOf("localhost", "$label.local")
+        val mat = store.loadOrRefreshTlsMaterial(
+            commonName = settings.hostName,
+            dnsSans = dnsSans,
+            ipSans = ipSans,
+        )
+        tlsMaterial = mat
+        return mat
+    }
+
+    private fun refreshTlsAndDiscoveryIfNeeded() {
+        val server = httpServer ?: return
+        if (!running.get()) return
+        if (settings.useTls) {
+            val prevSig = tlsMaterial?.sanSignature
+            val nextMat = refreshTlsMaterial()
+            if (prevSig != null && prevSig != nextMat.sanSignature) {
+                val port = server.boundPort.takeIf { it > 0 } ?: settings.httpPort
+                runCatching {
+                    val sslCtx = nextMat.buildSslContext()
+                    server.start(port, sslCtx)
+                }.onFailure { ex ->
+                    Log.w(TAG, "TLS server SAN reload failed: ${ex.message}")
+                }
+            }
+        }
+        nsdAdvertiser.refreshOnNetworkChange()
+    }
+
+    private fun maybeReprobeTurbo(timeoutMs: Int = 400) {
+        if (peerConnected) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastTurboReprobeMs.get()
+        if (now - prev < TURBO_REPROBE_COOLDOWN_MS) return
+        if (!lastTurboReprobeMs.compareAndSet(prev, now)) return
+        val wasTurbo = turboAvailable
+        probeTurboStatus(timeoutMs = timeoutMs)
+        if (turboAvailable != wasTurbo) {
+            publishUiState()
+            updateNotification()
+        }
+    }
+
+    private fun probeTurboStatus(timeoutMs: Int = 1_200) {
+        val secret = store.loadShellIpcSecretBytes()
+        if (secret == null) {
+            turboAvailable = false
+            return
+        }
+        val ack = ShellDaemonClient().probe(secret, timeoutMs = timeoutMs)
+        if (ack != null) {
+            turboAvailable = true
+            if (ack.dispW > 0 && ack.dispH > 0) {
+                displayWidth = ack.dispW
+                displayHeight = ack.dispH
+            }
+            if (ack.maxRefreshHz > 0) {
+                turboMaxFps = ack.maxRefreshHz.coerceIn(60, 120)
+            }
+            turboHevcSupported = ack.supportsHevc
+            screenOff = ack.physicalScreenOff
+            locked = ack.locked
+        } else {
+            turboAvailable = false
+        }
+    }
+
+    private fun handleNativeSessionState(state: Int, telemetry: NativeTelemetry) {
+        when (state) {
+            MdConstants.STATE_CONNECTED -> {
+                peerConnected = true
+                peerName = telemetry.peerName.ifBlank { "Mac" }
+                peerIp = telemetry.peerIp
+                lastSentAndroidStatePacked = -1
+                synchronized(backendLock) {
+                    if (activeBackend?.isActive != true) {
+                        startCaptureBackendLocked(lastStreamRequest)
+                    }
+                }
+                emitAndroidStateToPeer(force = true)
+                publishUiState()
+                updateNotification()
+                httpServer?.bumpAndBroadcastControlPanel()
+            }
+            MdConstants.STATE_DISCONNECTED, MdConstants.STATE_IDLE -> {
+                peerConnected = false
+                peerName = ""
+                peerIp = ""
+                synchronized(backendLock) {
+                    stopCaptureBackendLocked()
+                }
+                publishUiState()
+                updateNotification()
+                httpServer?.bumpAndBroadcastControlPanel()
+            }
+            else -> {
+                publishUiState()
+            }
+        }
+    }
+
+    private fun startCaptureBackendLocked(request: HostStreamRequest) {
+        synchronized(backendLock) {
+            if (activeBackend?.isActive == true) {
+                activeBackend?.reconfigure(request)
+                return
+            }
+            // Prefer Turbo Mode (@fastcontrol_shell_v1) first.
+            val turbo = turboBackend
+            if (turbo != null && store.loadShellIpcSecretBytes() != null) {
+                if (turbo.start(request, backendCallbacks)) {
+                    activeBackend = turbo
+                    turboAvailable = true
+                    displayWidth = turbo.displayWidth
+                    displayHeight = turbo.displayHeight
+                    screenOff = turbo.isScreenOff
+                    locked = turbo.isLocked
+                    lastError = ""
+                    val h = nativeHostHandle
+                    if (h != 0L) {
+                        ScreenHostNative.nativeHostSetActiveCodec(h, turbo.activeCodec)
+                        ScreenHostNative.nativeHostSetVideoActive(h, true)
+                    }
+                    emitAndroidStateToPeer(force = true)
+                    publishUiState()
+                    updateNotification()
+                    return
+                } else {
+                    turboAvailable = false
+                }
+            }
+
+            // Automatic fallback to Tier 2 Pure App Mode (MediaProjection + AccessibilityService).
+            val tier2 = tier2Backend
+            if (tier2 != null && tier2.start(request, backendCallbacks)) {
+                activeBackend = tier2
+                displayWidth = tier2.displayWidth
+                displayHeight = tier2.displayHeight
+                screenOff = false
+                locked = tier2.isLocked
+                lastError = ""
+                val h = nativeHostHandle
+                if (h != 0L) {
+                    ScreenHostNative.nativeHostSetActiveCodec(h, tier2.activeCodec)
+                    ScreenHostNative.nativeHostSetVideoActive(h, true)
+                }
+                emitAndroidStateToPeer(force = true)
+                publishUiState()
+                updateNotification()
+                return
+            }
+
+            lastError = "Screen capture permission required"
+            publishUiState()
+        }
+    }
+
+    private fun stopCaptureBackendLocked() {
+        synchronized(backendLock) {
+            val cur = activeBackend
+            activeBackend = null
+            cur?.stop()
+            screenOff = false
+            val h = nativeHostHandle
+            if (h != 0L) {
+                ScreenHostNative.nativeHostSetVideoActive(h, false)
+            }
+            if (mediaProjectionFgsActive.get()) {
+                setMediaProjectionFgs(false)
+            }
+        }
+    }
+
+    private fun emitAndroidStateToPeer(force: Boolean) {
+        val h = nativeHostHandle
+        if (h == 0L || !peerConnected) return
+        val mode = currentCaptureMode()
+        val isLocked = activeBackend?.isLocked ?: isKeyguardLockedNow()
+        locked = isLocked
+        val packed = ((if (screenOff) 1 else 0) shl 16) or ((mode.wireCode and 0xFF) shl 8) or (if (isLocked) 1 else 0)
+        if (!force && packed == lastSentAndroidStatePacked) return
+        lastSentAndroidStatePacked = packed
+        ScreenHostNative.nativeHostSendAndroidState(h, screenOff, mode.wireCode, isLocked)
+    }
+
+    private fun currentCaptureMode(): HostCaptureMode {
+        val cur = activeBackend
+        if (cur != null) return cur.mode
+        return if (turboAvailable) HostCaptureMode.TURBO else HostCaptureMode.TIER2
+    }
+
+    private fun handleBootstrapRequest(body: JSONObject): HostHttpActionResult {
+        val h = nativeHostHandle
+        if (h == 0L) {
+            return HostHttpActionResult(503, JSONObject().put("available", false).put("error", "host not running"))
+        }
+        val xpkB64 = body.optString("clientX25519Pk", "").trim()
+        val epkB64 = body.optString("clientEd25519Pk", "").trim()
+        val devName = body.optString("deviceName", "Mac").trim().ifEmpty { "Mac" }.take(60)
+        val xpk = runCatching { Base64.getUrlDecoder().decode(xpkB64) }.getOrNull()
+        val epk = runCatching { Base64.getUrlDecoder().decode(epkB64) }.getOrNull()
+        if (xpk == null || xpk.size != 32 || epk == null || epk.size != 32) {
+            return HostHttpActionResult(400, JSONObject().put("available", false).put("error", "invalid client keys"))
+        }
+        val seqFloor = ScreenHostNative.nativeHostRegisterDevice(h, xpk, epk, devName)
+        if (seqFloor < 0L) {
+            return HostHttpActionResult(500, JSONObject().put("available", false).put("error", "register failed ($seqFloor)"))
+        }
+        store.upsertPairedClient(
+            PairedHostClient(
+                clientX25519PkB64 = xpkB64,
+                clientEd25519PkB64 = epkB64,
+                deviceName = devName,
+                handshakeSeqFloor = seqFloor,
+            ),
+        )
+        publishUiState()
+        maybeReprobeTurbo()
+
+        val eps = JSONArray()
+        for (ep in httpDelegate.getUdpEndpoints()) {
+            eps.put(
+                JSONObject()
+                    .put("host", ep.host)
+                    .put("port", ep.port)
+                    .put("kind", ep.kind),
+            )
+        }
+        val canRecord = turboAvailable || mediaProjectionGrant != null
+        val canControl = turboAvailable || isAccessibilityEnabled(this)
+        val maxFps = if (turboAvailable) turboMaxFps else 60
+        val codecStr = if (turboAvailable && turboHevcSupported) "hevc" else "h264"
+
+        val resp = JSONObject()
+            .put("available", true)
+            .put("udpPort", httpDelegate.getUdpPort())
+            .put("hostX25519Pk", hostX25519PkB64)
+            .put("hostEd25519Pk", hostEd25519PkB64)
+            .put("hostName", settings.hostName)
+            .put("platform", "android")
+            .put(
+                "capabilities",
+                JSONObject()
+                    .put("freefall", false)
+                    .put("speech", false)
+                    .put("voice", false)
+                    .put("clipboard", true)
+                    .put("gui", false),
+            )
+            .put("endpoints", eps)
+            .put("codec", codecStr)
+            .put("displayWidth", displayWidth)
+            .put("displayHeight", displayHeight)
+            .put("maxFps", maxFps)
+            .put(
+                "permissions",
+                JSONObject()
+                    .put("screenRecording", canRecord)
+                    .put("accessibility", canControl),
+            )
+            .put("handshakeSeqFloor", seqFloor)
+            .put("registered", true)
+        return HostHttpActionResult(200, resp)
+    }
+
+    private fun buildControlPanelJson(rev: Long): JSONObject {
+        maybeReprobeTurbo()
+        val h = nativeHostHandle
+        val tel = if (h != 0L && peerConnected) ScreenHostNative.nativeHostGetTelemetry(h) else null
+        val metricsObj: Any = if (tel != null && peerConnected) {
+            JSONObject()
+                .put("fps", tel.fpsX10 / 10.0)
+                .put("rttMs", tel.rttUs / 1000.0)
+                .put("captureEncodeMs", tel.captureEncodeUs / 1000.0)
+                .put("bitrateKbps", tel.bitrateKbps)
+                .put("width", if (tel.videoWidth > 0) tel.videoWidth else displayWidth)
+                .put("height", if (tel.videoHeight > 0) tel.videoHeight else displayHeight)
+                .put("codec", if (tel.codec == MdConstants.CODEC_HEVC) "hevc" else "h264")
+                .put("path", pathKindString(tel.activePath))
+                .put("peerIp", tel.peerIp)
+        } else {
+            JSONObject.NULL
+        }
+
+        val canRecord = turboAvailable || mediaProjectionGrant != null
+        val canControl = turboAvailable || isAccessibilityEnabled(this)
+
+        return JSONObject()
+            .put("t", "controlPanel")
+            .put("rev", rev)
+            .put("host", settings.hostName)
+            .put("platform", "android")
+            .put("capabilities", HostHttpServer.androidCapabilitiesJson(includeSpeech = true))
+            .put(
+                "screen",
+                JSONObject()
+                    .put("available", true)
+                    .put("udpPort", httpDelegate.getUdpPort())
+                    .put("streaming", peerConnected && activeBackend?.isActive == true)
+                    .put("captureMode", currentCaptureMode().jsonValue)
+                    .put("screenOff", screenOff)
+                    .put(
+                        "permissions",
+                        JSONObject()
+                            .put("screenRecording", canRecord)
+                            .put("accessibility", canControl),
+                    )
+                    .put("metrics", metricsObj),
+            )
+            .put(
+                "settings",
+                JSONObject()
+                    .put("autoSyncClipboard", settings.autoSyncClipboard)
+                    .put("cursorHighlightGlow", false)
+                    .put("mouseMode", "direct")
+                    .put("sttProvider", "android")
+                    .put("freefallProvider", ""),
+            )
+            .put(
+                "speech",
+                JSONObject()
+                    .put("available", false)
+                    .put("engines", JSONArray())
+                    .put("installable", false)
+                    .put("installing", false)
+                    .put("progress", 0)
+                    .put("error", "")
+                    .put("formats", JSONArray()),
+            )
+            .put(
+                "freefall",
+                JSONObject()
+                    .put("available", false)
+                    .put("provider", "")
+                    .put("running", false)
+                    .put("state", "idle")
+                    .put("detail", "Unavailable")
+                    .put("providers", JSONArray()),
+            )
+            .put(
+                "agents",
+                JSONObject()
+                    .put("runningTotal", 0)
+                    .put(
+                        "providers",
+                        JSONObject()
+                            .put("codex", JSONObject().put("available", false).put("running", 0))
+                            .put("claude", JSONObject().put("available", false).put("running", 0))
+                            .put("antigravity", JSONObject().put("available", false).put("running", 0))
+                            .put("grok", JSONObject().put("available", false).put("signedIn", false).put("running", 0)),
+                    )
+                    .put("activeSessions", JSONArray()),
+            )
+            .put("recoveryPeers", JSONArray())
+            .put("quotas", JSONObject())
+    }
+
+    private fun handleMacro(macroKind: Int) {
+        val backend = activeBackend ?: return
+        when (macroKind) {
+            1, 14 -> { // ENTER
+                backend.injectKey(0x24, true, 0)
+                backend.injectKey(0x24, false, 0)
+            }
+            2 -> backend.performAction(ShellIpcWire.ACTION_BACK, 0)
+            9 -> { // Copy
+                backend.injectKey(0x08, true, MdConstants.MOD_CTRL)
+                backend.injectKey(0x08, false, MdConstants.MOD_CTRL)
+            }
+            10 -> { // Paste
+                backend.injectKey(0x09, true, MdConstants.MOD_CTRL)
+                backend.injectKey(0x09, false, MdConstants.MOD_CTRL)
+            }
+            11 -> { // Undo
+                backend.injectKey(0x06, true, MdConstants.MOD_CTRL)
+                backend.injectKey(0x06, false, MdConstants.MOD_CTRL)
+            }
+        }
+    }
+
+    private fun performAndroidActionInternal(actionId: Int, arg: Int): Boolean {
+        if (actionId == ShellIpcWire.ACTION_SCREEN_OFF && !settings.allowScreenOff) {
+            return false
+        }
+        val active = activeBackend
+        val ok = when {
+            active != null -> active.performAction(actionId, arg)
+            turboAvailable -> turboBackend?.performAction(actionId, arg) == true
+            else -> tier2Backend?.performAction(actionId, arg) == true
+        }
+        if (actionId == ShellIpcWire.ACTION_SCREEN_OFF && ok) {
+            screenOff = active?.isScreenOff ?: turboBackend?.isScreenOff ?: false
+        }
+        emitAndroidStateToPeer(force = false)
+        publishUiState()
+        httpServer?.bumpAndBroadcastControlPanel()
+        return ok
+    }
+
+    private fun wakeDisplay() {
+        val active = activeBackend
+        if (active != null && active.mode == HostCaptureMode.TURBO) {
+            active.performAction(ShellIpcWire.ACTION_WAKE, 0)
+            return
+        }
+        if (turboAvailable) {
+            if (turboBackend?.performAction(ShellIpcWire.ACTION_WAKE, 0) == true) return
+        }
+        @Suppress("DEPRECATION")
+        runCatching {
+            val pm = getSystemService(PowerManager::class.java) ?: return@runCatching
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "fastcontrol:host_wake",
+            )
+            wl.acquire(1_500L)
+            mainHandler.postDelayed({ runCatching { if (wl.isHeld) wl.release() } }, 1_500L)
+        }
+    }
+
+    private fun readClipboardText(): String? {
+        activeBackend?.getClipboardText()?.let { return it }
+        if (turboAvailable) {
+            turboBackend?.getClipboardText()?.let { return it }
+        }
+        return tier2Backend?.getClipboardText()
+    }
+
+    private fun applyIncomingClipboardText(text: String, paste: Boolean): Boolean {
+        lastClipboardSentText = text
+        lastClipboardSentAtMs.set(SystemClock.elapsedRealtime())
+        val active = activeBackend
+        if (active != null && active.setClipboardText(text, paste)) return true
+        if (turboAvailable && turboBackend?.setClipboardText(text, paste) == true) return true
+        return tier2Backend?.setClipboardText(text, paste) == true
+    }
+
+    private fun applyIncomingClipboardImage(bytes: ByteArray, mimeType: String, paste: Boolean): Boolean {
+        return try {
+            val ext = if (mimeType == "image/png") "png" else "jpg"
+            val dir = File(cacheDir, "host_clipboard").apply { mkdirs() }
+            val file = File(dir, "clip_${System.currentTimeMillis()}.$ext")
+            FileOutputStream(file).use { it.write(bytes) }
+            pruneOldClipboardImages(dir, keepCount = 4)
+            val uri = FileProvider.getUriForFile(this, "$packageName.clipboard", file)
+            mainHandler.post {
+                runCatching {
+                    val cm = getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newUri(contentResolver, "FastControl Image", uri))
+                    if (paste) {
+                        activeBackend?.injectKey(0x09, true, MdConstants.MOD_CTRL)
+                        activeBackend?.injectKey(0x09, false, MdConstants.MOD_CTRL)
+                    }
+                }
+            }
+            true
+        } catch (ex: Throwable) {
+            Log.w(TAG, "Clipboard image write failed: ${ex.message}")
+            false
+        }
+    }
+
+    private fun pruneOldClipboardImages(dir: File, keepCount: Int) {
+        val files = dir.listFiles { f -> f.isFile && f.name.startsWith("clip_") } ?: return
+        if (files.size <= keepCount) return
+        files.sortedByDescending { it.lastModified() }
+            .drop(keepCount)
+            .forEach { runCatching { it.delete() } }
+    }
+
+    private fun recordVideoPerf(handle: Long, frameLen: Int, width: Int, height: Int) {
+        val now = SystemClock.elapsedRealtime()
+        if (fpsWindowStartMs.get() == 0L) {
+            fpsWindowStartMs.set(now)
+            fpsWindowFrames = 1
+            fpsWindowBytes = frameLen.toLong()
+            return
+        }
+        fpsWindowFrames++
+        fpsWindowBytes += frameLen.toLong()
+        val elapsedMs = now - fpsWindowStartMs.get()
+        if (elapsedMs >= 1_000L) {
+            val fpsX10 = ((fpsWindowFrames * 10_000L) / elapsedMs).toInt()
+            val bitrateKbps = ((fpsWindowBytes * 8L) / elapsedMs).toInt()
+            ScreenHostNative.nativeHostUpdatePerf(handle, 0, fpsX10, bitrateKbps, width, height)
+            fpsWindowStartMs.set(now)
+            fpsWindowFrames = 0
+            fpsWindowBytes = 0L
+        }
+    }
+
+    private fun consumeMediaProjectionGrant(): Pair<Int, Intent>? {
+        val grant = mediaProjectionGrant ?: return null
+        if (Build.VERSION.SDK_INT >= 34) {
+            mediaProjectionGrant = null
+            publishUiState()
+        }
+        return grant
+    }
+
+    private fun invalidateMediaProjectionGrant() {
+        if (mediaProjectionGrant != null) {
+            mediaProjectionGrant = null
+        }
+        publishUiState()
+    }
+
+    private fun setMediaProjectionFgs(active: Boolean): Boolean {
+        if (mediaProjectionFgsActive.get() == active) return true
+        val ok = if (Looper.myLooper() == Looper.getMainLooper()) {
+            promoteForeground(includeMediaProjection = active)
+        } else {
+            val result = AtomicBoolean(false)
+            val latch = java.util.concurrent.CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    result.set(promoteForeground(includeMediaProjection = active))
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            result.get()
+        }
+        mediaProjectionFgsActive.set(active && ok)
+        return ok
+    }
+
+    private fun promoteForeground(includeMediaProjection: Boolean): Boolean {
+        val notif = buildNotification()
+        val ok = runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                val type = if (includeMediaProjection) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                }
+                startForeground(FG_NOTIFICATION_ID, notif, type)
+            } else if (Build.VERSION.SDK_INT >= 29 && includeMediaProjection) {
+                startForeground(FG_NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+            } else {
+                startForeground(FG_NOTIFICATION_ID, notif)
+            }
+            true
+        }.getOrElse { ex ->
+            Log.w(TAG, "startForeground(mediaProjection=$includeMediaProjection) failed: ${ex.message}")
+            if (includeMediaProjection) {
+                mediaProjectionGrant = null
+                mediaProjectionFgsActive.set(false)
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        startForeground(FG_NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    } else {
+                        startForeground(FG_NOTIFICATION_ID, notif)
+                    }
+                }
+                publishUiState()
+            }
+            false
+        }
+        return ok
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        val ch = NotificationChannel(CHANNEL_ID, "Host Mode", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "Keeps FastControl reachable from your Mac"
+            setShowBadge(false)
+        }
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun buildNotification(): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            data = android.net.Uri.parse("fastcontrol://host")
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            101,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopIntent = Intent(this, AndroidHostService::class.java).apply { action = ACTION_STOP }
+        val stopPi = PendingIntent.getService(
+            this,
+            102,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val subtitle = when {
+            peerConnected && peerName.isNotBlank() -> "Controlled By $peerName"
+            peerConnected -> "Controlled From Mac"
+            turboAvailable -> "Ready (Turbo 120 FPS)"
+            else -> "Ready For Mac Connection"
+        }
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setSmallIcon(R.drawable.ic_stat_relay)
+            .setContentTitle("FastControl Host")
+            .setContentText(subtitle)
+            .setOngoing(true)
+            .setContentIntent(contentPi)
+            .addAction(Notification.Action.Builder(null, "Stop", stopPi).build())
+            .build()
+    }
+
+    private fun updateNotification() {
+        mainHandler.post {
+            if (!running.get()) return@post
+            runCatching {
+                getSystemService(NotificationManager::class.java)
+                    ?.notify(FG_NOTIFICATION_ID, buildNotification())
+            }
+        }
+    }
+
+    private fun readDisplayMetricsFallback() {
+        val wm = getSystemService(WindowManager::class.java) ?: return
+        if (Build.VERSION.SDK_INT >= 30) {
+            val b = wm.maximumWindowMetrics.bounds
+            if (b.width() > 0 && b.height() > 0) {
+                displayWidth = b.width()
+                displayHeight = b.height()
+            }
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay?.getRealMetrics(dm)
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                displayWidth = dm.widthPixels
+                displayHeight = dm.heightPixels
+            }
+        }
+    }
+
+    private fun isKeyguardLockedNow(): Boolean =
+        runCatching { getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true }
+            .getOrDefault(false)
+
+    private fun publishUiState(serviceRunning: Boolean = running.get()) {
+        val urls = if (serviceRunning) httpDelegate.getReachableUrls() else emptyList()
+        val pin = if (serviceRunning && settings.useTls) tlsMaterial?.pinHex.orEmpty() else ""
+        val uri = if (serviceRunning && urls.isNotEmpty() && bearerToken.isNotEmpty()) {
+            HostNetworkAddresses.buildPairingUri(
+                urls = urls,
+                token = bearerToken,
+                hostName = settings.hostName,
+                pinHex = pin,
+            )
+        } else {
+            ""
+        }
+        val activeOffer = httpServer?.currentPairingCode()
+        val pairedCount = runCatching { store.loadPairedClients().size }.getOrDefault(0)
+        _stateFlow.value = AndroidHostUiState(
+            enabled = store.isHostEnabled(),
+            running = serviceRunning,
+            streaming = peerConnected && activeBackend?.isActive == true,
+            turboAvailable = turboAvailable,
+            activeMode = currentCaptureMode().jsonValue,
+            screenOff = screenOff,
+            locked = locked,
+            accessibilityEnabled = isAccessibilityEnabled(this),
+            hasMediaProjectionGrant = mediaProjectionGrant != null,
+            hostName = settings.hostName,
+            httpPort = httpDelegate.getHttpPort(),
+            udpPort = httpDelegate.getUdpPort(),
+            primaryUrl = urls.firstOrNull().orEmpty(),
+            allUrls = urls,
+            pairingUri = uri,
+            tlsPinHex = pin,
+            pairingCodeFormatted = activeOffer?.formatted.orEmpty(),
+            pairingCodeExpiresAtMs = activeOffer?.expiresAtMs ?: 0L,
+            peerName = peerName,
+            peerIp = peerIp,
+            pairedDeviceCount = pairedCount,
+            lastError = lastError,
+        )
+    }
+
+    internal fun generateNewPairingCode(): HostPairingCode? {
+        val offer = httpServer?.generatePairingCode()
+        publishUiState()
+        return offer
+    }
+
+    companion object {
+        private const val TAG = "FastControlHostSvc"
+        private const val CHANNEL_ID = "host_mode"
+        private const val FG_NOTIFICATION_ID = 41
+        private const val ACTION_START = "net.siraj.fastcontrol.host.START"
+        private const val ACTION_STOP = "net.siraj.fastcontrol.host.STOP"
+        private const val ACTION_REFRESH = "net.siraj.fastcontrol.host.REFRESH"
+        private const val MD_OK = 0
+        private const val MD_ERR_INVALID_ARG = -1
+        private const val STREAM_FLAG_AUDIO = 1 shl 3
+        private const val TURBO_REPROBE_COOLDOWN_MS = 1_500L
+
+        @Volatile private var instance: AndroidHostService? = null
+        @Volatile private var mediaProjectionGrant: Pair<Int, Intent>? = null
+
+        private val _stateFlow = MutableStateFlow(AndroidHostUiState())
+        val stateFlow: StateFlow<AndroidHostUiState> = _stateFlow.asStateFlow()
+
+        fun start(context: Context) {
+            val app = context.applicationContext
+            HostIdentityStore(app).setHostEnabled(true)
+            val intent = Intent(app, AndroidHostService::class.java).apply { action = ACTION_START }
+            if (Build.VERSION.SDK_INT >= 26) {
+                app.startForegroundService(intent)
+            } else {
+                app.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val app = context.applicationContext
+            HostIdentityStore(app).setHostEnabled(false)
+            app.stopService(Intent(app, AndroidHostService::class.java))
+            refreshIdleSnapshot(app)
+        }
+
+        fun setEnabled(context: Context, enabled: Boolean) {
+            if (enabled) start(context) else stop(context)
+        }
+
+        fun startIfEnabled(context: Context) {
+            val app = context.applicationContext
+            if (HostIdentityStore(app).isHostEnabled()) {
+                start(app)
+            } else {
+                refreshIdleSnapshot(app)
+            }
+        }
+
+        fun storeMediaProjectionGrant(context: Context, resultCode: Int, data: Intent) {
+            if (resultCode == Activity.RESULT_OK) {
+                mediaProjectionGrant = resultCode to Intent(data)
+                refresh(context)
+            }
+        }
+
+        fun onShellSecretUpdated(context: Context) {
+            refresh(context)
+        }
+
+        fun refresh(context: Context) {
+            val svc = instance
+            if (svc != null) {
+                svc.worker.execute {
+                    svc.probeTurboStatus()
+                    svc.publishUiState()
+                }
+            } else {
+                refreshIdleSnapshot(context.applicationContext)
+            }
+        }
+
+        internal fun generatePairingCode(): HostPairingCode? = instance?.generateNewPairingCode()
+
+        fun isAccessibilityEnabled(context: Context): Boolean {
+            if (FastControlAccessibilityService.isEnabled) return true
+            val enabled = runCatching {
+                Settings.Secure.getString(
+                    context.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                ).orEmpty()
+            }.getOrDefault("")
+            val pkg = context.packageName
+            return enabled.contains("$pkg/.host.FastControlAccessibilityService") ||
+                enabled.contains("$pkg/$pkg.host.FastControlAccessibilityService")
+        }
+
+        private fun refreshIdleSnapshot(app: Context) {
+            val store = HostIdentityStore(app)
+            val s = store.loadSettings()
+            val secret = store.loadShellIpcSecretBytes()
+            val pairedCount = runCatching { store.loadPairedClients().size }.getOrDefault(0)
+            _stateFlow.value = _stateFlow.value.copy(
+                enabled = s.enabled,
+                running = instance != null,
+                streaming = false,
+                activeMode = if (secret != null && _stateFlow.value.turboAvailable) "turbo" else "none",
+                accessibilityEnabled = isAccessibilityEnabled(app),
+                hasMediaProjectionGrant = mediaProjectionGrant != null,
+                hostName = s.hostName,
+                httpPort = s.httpPort,
+                udpPort = s.udpPort,
+                pairedDeviceCount = pairedCount,
+            )
+            if (secret != null) {
+                Thread({
+                    val ok = ShellDaemonClient().probe(secret, timeoutMs = 1_000) != null
+                    _stateFlow.value = _stateFlow.value.copy(
+                        turboAvailable = ok,
+                        activeMode = if (ok) "turbo" else if (mediaProjectionGrant != null) "tier2" else "none",
+                    )
+                }, "fc-host-probe").apply { isDaemon = true; start() }
+            }
+        }
+
+        internal fun mapActionName(name: String, enabled: Boolean?): Pair<Int, Int>? =
+            when (name.trim().lowercase()) {
+                "back" -> ShellIpcWire.ACTION_BACK to 0
+                "home" -> ShellIpcWire.ACTION_HOME to 0
+                "recents", "overview" -> ShellIpcWire.ACTION_RECENTS to 0
+                "wake" -> ShellIpcWire.ACTION_WAKE to 0
+                "power" -> ShellIpcWire.ACTION_POWER to 0
+                "screen_off", "screenoff" -> {
+                    val arg = when (enabled) {
+                        true -> 1
+                        false -> 0
+                        null -> 2
+                    }
+                    ShellIpcWire.ACTION_SCREEN_OFF to arg
+                }
+                "volume_up", "vol_up" -> ShellIpcWire.ACTION_VOLUME_UP to 0
+                "volume_down", "vol_down" -> ShellIpcWire.ACTION_VOLUME_DOWN to 0
+                "notifications" -> ShellIpcWire.ACTION_NOTIFICATIONS to 0
+                else -> null
+            }
+
+        private fun pathKindString(kind: Int): String = when (kind) {
+            MdConstants.PATH_LAN -> "lan"
+            MdConstants.PATH_TAILSCALE -> "tailscale"
+            MdConstants.PATH_DIRECT -> "direct"
+            else -> "unknown"
+        }
+    }
+}

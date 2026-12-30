@@ -30,7 +30,9 @@ static size_t md_rel_queue_limit(MdCtrlKind kind, const uint8_t *payload, size_t
     }
     if (kind == MD_CTRL_INPUT_SCROLL ||
         kind == MD_CTRL_INPUT_TEXT ||
-        kind == MD_CTRL_INPUT_MACRO) {
+        kind == MD_CTRL_INPUT_MACRO ||
+        kind == MD_CTRL_ANDROID_ACTION ||
+        kind == MD_CTRL_ANDROID_STATE) {
         return MD_REL_INPUT_CAP;
     }
     return MD_REL_GENERAL_CAP;
@@ -90,6 +92,8 @@ static bool md_rel_is_high_priority(MdCtrlKind kind) {
         case MD_CTRL_FREEFALL_STOP:
         case MD_CTRL_FREEFALL_CONFIG:
         case MD_CTRL_FREEFALL_EVENT:
+        case MD_CTRL_ANDROID_ACTION:
+        case MD_CTRL_ANDROID_STATE:
             return true;
         default:
             return false;

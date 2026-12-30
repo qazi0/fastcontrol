@@ -193,6 +193,7 @@ typedef struct FcMacViewerConfig {
     char token[128];
     char tls_pin[65];
     char host_name[128];
+    char host_platform[32];
     char data_dir[512];
     uint16_t target_width;
     uint16_t target_height;
@@ -245,6 +246,10 @@ typedef void (*FcViewerAudioFn)(void *ctx,
                                 uint8_t channels,
                                 uint8_t format,
                                 uint16_t frame_samples);
+typedef void (*FcViewerAndroidStateFn)(void *ctx,
+                                       bool screen_off,
+                                       uint8_t capture_mode,
+                                       bool locked);
 
 typedef struct FcMacViewerCallbacks {
     void *user_ctx;
@@ -254,6 +259,7 @@ typedef struct FcMacViewerCallbacks {
     FcViewerCursorFn on_cursor;
     FcViewerCursorShapeFn on_cursor_shape;
     FcViewerAudioFn on_audio;
+    FcViewerAndroidStateFn on_android_state;
 } FcMacViewerCallbacks;
 
 MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
@@ -268,6 +274,12 @@ MdStatus fc_mac_viewer_session_send_scroll(FcMacViewerSession *sess,
                                            const MdScrollEvent *ev);
 MdStatus fc_mac_viewer_session_send_key(FcMacViewerSession *sess,
                                         const MdKeyEvent *ev);
+MdStatus fc_mac_viewer_session_send_text(FcMacViewerSession *sess,
+                                         const char *utf8,
+                                         size_t len);
+MdStatus fc_mac_viewer_session_send_android_action(FcMacViewerSession *sess,
+                                                   uint8_t action_id,
+                                                   uint8_t arg);
 MdStatus fc_mac_viewer_session_send_clipboard(FcMacViewerSession *sess,
                                               const char *utf8,
                                               size_t len);
@@ -330,6 +342,37 @@ size_t fc_mac_audio_jb_pull(FcMacAudioJitterBuf *jb,
                             uint64_t now_us);
 void fc_mac_audio_jb_get_stats(const FcMacAudioJitterBuf *jb,
                                FcMacAudioJitterStats *out_stats);
+
+/* macOS desktop app first-launch self-setup and onboarding state helpers (src/screen/macos/md_mac_app.mm). */
+typedef struct FcMacSelfSetupResult {
+    bool in_applications;
+    bool in_read_only_volume;
+    bool cli_symlink_ready;
+    bool plist_written;
+    bool plist_ready;
+    char app_path[1024];
+    char plist_path[1024];
+} FcMacSelfSetupResult;
+
+bool fc_macos_ensure_self_setup_fs(const char *home_dir,
+                                   const char *bundle_path_override,
+                                   const char *exec_path_override,
+                                   FcMacSelfSetupResult *out_res);
+
+bool fc_macos_build_onboarding_state_json(const char *home_dir,
+                                          bool daemon_running,
+                                          bool daemon_has_perms,
+                                          bool daemon_screen_recording,
+                                          bool daemon_accessibility,
+                                          bool screen_rec_requested,
+                                          const char *pair_link,
+                                          const char *pair_code,
+                                          const char *pair_code_formatted,
+                                          int pair_code_expires_in,
+                                          const char *bundle_path_override,
+                                          const char *exec_path_override,
+                                          char *out_json,
+                                          size_t out_cap);
 
 #ifdef __cplusplus
 }

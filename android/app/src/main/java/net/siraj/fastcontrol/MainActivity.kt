@@ -12,6 +12,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -54,6 +55,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import net.siraj.fastcontrol.host.AndroidHostService
 import net.siraj.fastcontrol.session.EXTRA_SHARE_CONSUMED
 import net.siraj.fastcontrol.session.KeepScreenOnOwner
 import net.siraj.fastcontrol.session.ScreenIdentityStore
@@ -64,6 +66,7 @@ import net.siraj.fastcontrol.session.SharedPayload
 import net.siraj.fastcontrol.session.decideShareRoute
 import net.siraj.fastcontrol.session.extractSharedTextPayload
 import net.siraj.fastcontrol.ui.FastControlTheme
+import net.siraj.fastcontrol.ui.HostSettingsSheet
 import net.siraj.fastcontrol.ui.LiveScreenOverlay
 import net.siraj.fastcontrol.ui.QrScannerOverlay
 import org.json.JSONArray
@@ -123,6 +126,7 @@ class MainActivity : ComponentActivity() {
         private const val REQ_QR_SCAN = 7
         private const val REQ_SCREEN_MIC = 8
         private const val REQ_SCREEN_PASTE_IMAGE = 9
+        private const val REQ_HOST_MEDIA_PROJECTION = 10
         private const val BACKGROUND_PAUSE_DELAY_MS = 2_500L
         private const val DISCOVERY_BURST_MS = 20_000L
 
@@ -246,6 +250,7 @@ class MainActivity : ComponentActivity() {
     private val popupCatchers = ArrayList<WebView>()
     private var pendingScreenMicCallback: (() -> Unit)? = null
     private val qrScannerVisible = mutableStateOf(false)
+    private val hostSettingsVisible = mutableStateOf(false)
 
     private val keepScreenOnOwner = KeepScreenOnOwner { keepOn ->
         runOnUiThread {
@@ -408,7 +413,9 @@ class MainActivity : ComponentActivity() {
             setContent {
                 FastControlTheme {
                     val screenState by screenController.state.collectAsState()
+                    val hostState by AndroidHostService.stateFlow.collectAsState()
                     val showQr by qrScannerVisible
+                    val showHostSheet by hostSettingsVisible
                     LaunchedEffect(screenState.visible, showQr) {
                         onLiveScreenVisibilityChanged(screenState.visible, showQr)
                     }
@@ -435,6 +442,33 @@ class MainActivity : ComponentActivity() {
                             onClose = {
                                 qrScannerVisible.value = false
                                 deliverQrScanResult(JSONObject().put("ok", false).put("cancelled", true).toString())
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    if (showHostSheet) {
+                        HostSettingsSheet(
+                            state = hostState,
+                            onToggleEnabled = { enabled ->
+                                AndroidHostService.setEnabled(applicationContext, enabled)
+                            },
+                            onCopyPairingLink = { uri ->
+                                getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("FastControl Pairing", uri))
+                            },
+                            onGenerateCode = {
+                                AndroidHostService.generatePairingCode()
+                            },
+                            onOpenAccessibilitySettings = {
+                                runCatching {
+                                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                }
+                            },
+                            onRequestScreenCapture = {
+                                requestHostMediaProjection()
+                            },
+                            onClose = {
+                                hostSettingsVisible.value = false
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -496,10 +530,12 @@ class MainActivity : ComponentActivity() {
             },
         )
 
+        AndroidHostService.startIfEnabled(applicationContext)
         if (savedInstanceState == null) {
             ScreenShortcuts.syncDynamicShortcuts(applicationContext)
-            val launchedScreen = handleScreenShortcutIntent(intent)
-            if (!launchedScreen && !handleShareIntent(intent, fromSavedState = false)) {
+            val launchedHost = handleHostSettingsIntent(intent)
+            val launchedScreen = !launchedHost && handleScreenShortcutIntent(intent)
+            if (!launchedHost && !launchedScreen && !handleShareIntent(intent, fromSavedState = false)) {
                 pendingLaunch = describeIntent(intent)
             }
             webView.loadUrl(START_URL)
@@ -570,6 +606,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         resetBackExit()
+        if (handleHostSettingsIntent(intent)) {
+            return
+        }
         if (handleScreenShortcutIntent(intent)) {
             return
         }
@@ -597,6 +636,7 @@ class MainActivity : ComponentActivity() {
         VoiceCaptureService.observer = voiceObserver
         ImageUploads.observer = uploadObserver
         screenController.onHostResumed()
+        AndroidHostService.refresh(applicationContext)
         evalWeb("window.restoreAttachmentUploads && window.restoreAttachmentUploads()")
         launchPendingVoice()
         updateVoiceScreenState()
@@ -1040,6 +1080,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleHostSettingsIntent(intent: Intent?): Boolean {
+        val data = intent?.data ?: return false
+        if (intent.action == Intent.ACTION_VIEW &&
+            data.scheme == "fastcontrol" &&
+            data.host == "host"
+        ) {
+            AndroidHostService.refresh(applicationContext)
+            hostSettingsVisible.value = true
+            return true
+        }
+        return false
+    }
+
+    private fun requestHostMediaProjection() {
+        val mgr = getSystemService(MediaProjectionManager::class.java) ?: return
+        try {
+            startActivityForResult(mgr.createScreenCaptureIntent(), REQ_HOST_MEDIA_PROJECTION)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Screen Capture Permission Is Unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     /** Turns a launch intent into the JSON string handed to the page by consumeLaunchIntent. */
     private fun handleScreenShortcutIntent(intent: Intent?): Boolean {
         intent ?: return false
@@ -1161,6 +1223,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleBackPress() {
         if (isDestroyed) return
+        if (hostSettingsVisible.value) {
+            resetBackExit()
+            hostSettingsVisible.value = false
+            return
+        }
         if (::screenController.isInitialized && screenController.isScreenVisible()) {
             resetBackExit()
             screenController.onBack()
@@ -1382,6 +1449,12 @@ class MainActivity : ComponentActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_HOST_MEDIA_PROJECTION) {
+            if (resultCode == RESULT_OK && data != null) {
+                AndroidHostService.storeMediaProjectionGrant(applicationContext, resultCode, data)
+            }
+            return
+        }
         if (requestCode == REQ_SCREEN_PASTE_IMAGE) {
             val uri = if (resultCode == RESULT_OK) data?.data else null
             if (uri != null) {
@@ -2000,6 +2073,58 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun scanPairingQr() = withActivity { act ->
             act.runOnUiThread { act.launchQrScanner() }
+        }
+
+        @JavascriptInterface
+        fun openAndroidHostSettings() = withActivity { act ->
+            act.runOnUiThread {
+                AndroidHostService.refresh(appContext)
+                act.hostSettingsVisible.value = true
+            }
+        }
+
+        @JavascriptInterface
+        fun setAndroidHostEnabled(enabled: Boolean) {
+            AndroidHostService.setEnabled(appContext, enabled)
+        }
+
+        @JavascriptInterface
+        fun getAndroidHostState(): String {
+            val s = AndroidHostService.stateFlow.value
+            return JSONObject()
+                .put("enabled", s.enabled)
+                .put("running", s.running)
+                .put("streaming", s.streaming)
+                .put("turboAvailable", s.turboAvailable)
+                .put("activeMode", s.activeMode)
+                .put("screenOff", s.screenOff)
+                .put("accessibilityEnabled", s.accessibilityEnabled)
+                .put("hasMediaProjectionGrant", s.hasMediaProjectionGrant)
+                .put("hostName", s.hostName)
+                .put("httpPort", s.httpPort)
+                .put("udpPort", s.udpPort)
+                .put("primaryUrl", s.primaryUrl)
+                .put("pairingUri", s.pairingUri)
+                .put("pairingCode", s.pairingCodeFormatted)
+                .put("peerName", s.peerName)
+                .put("pairedDeviceCount", s.pairedDeviceCount)
+                .put("lastError", s.lastError)
+                .toString()
+        }
+
+        @JavascriptInterface
+        fun generateAndroidHostPairCode(): String {
+            val offer = AndroidHostService.generatePairingCode()
+            return if (offer != null) {
+                JSONObject()
+                    .put("ok", true)
+                    .put("code", offer.code)
+                    .put("formatted", offer.formatted)
+                    .put("expiresInSec", offer.expiresInSec)
+                    .toString()
+            } else {
+                JSONObject().put("ok", false).toString()
+            }
         }
     }
 }

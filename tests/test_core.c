@@ -7,6 +7,8 @@
 
 #include "types.h"
 #include "screen/fc_gui.h"
+#include "screen/md_input.h"
+#include "../src/screen/core/md_internal.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -466,6 +468,13 @@ static void test_pairing_and_webfs(void) {
           "LAN URL should be preferred primary");
     CHECK(strstr(link, "t=tok12345") != NULL, "token missing in pairing URI");
     CHECK(strstr(link, "alts=") != NULL, "alts missing for multi-URL pairing");
+#if defined(__APPLE__)
+    CHECK(strstr(link, "&platform=darwin") != NULL, "darwin platform missing in pairing URI");
+#elif defined(_WIN32)
+    CHECK(strstr(link, "&platform=windows") != NULL, "windows platform missing in pairing URI");
+#else
+    CHECK(strstr(link, "&platform=linux") != NULL, "linux platform missing in pairing URI");
+#endif
 
     const char *urls_tls[] = {"http://127.0.0.1:8788", "https://100.67.66.88:8788", "https://192.168.1.101:8788"};
     const char *pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2621,6 +2630,237 @@ static void test_http_peer_conn_caps(void) {
     hub_destroy(hub);
 }
 
+/* 21. Android host wire protocol (MD_CTRL_ANDROID_ACTION/STATE, 120 fps ABR, reliable priority, platform HTTP) */
+typedef struct RelCapSendCtx {
+    uint8_t first_ctrl_kind;
+    size_t sent_count;
+} RelCapSendCtx;
+
+static MdStatus rel_cap_send_cb(void *ctx,
+                                uint8_t msg_type,
+                                const MdReliableHeader *hdr,
+                                const uint8_t *payload) {
+    (void)payload;
+    RelCapSendCtx *sc = (RelCapSendCtx *)ctx;
+    if (!sc || !hdr) {
+        return MD_ERR_PROTOCOL;
+    }
+    if (msg_type == (uint8_t)MD_MSG_RELIABLE_CTRL) {
+        if (sc->sent_count == 0u) {
+            sc->first_ctrl_kind = hdr->ctrl_kind;
+        }
+        sc->sent_count++;
+    }
+    return MD_OK;
+}
+
+static void test_android_host_protocol(void) {
+    /* 1. MD_CTRL_ANDROID_ACTION round-trip across all valid actions (1..9) */
+    uint8_t buf[16];
+    size_t wlen = 0u;
+    for (uint8_t id = (uint8_t)MD_ANDROID_ACTION_BACK;
+         id <= (uint8_t)MD_ANDROID_ACTION_NOTIFICATIONS;
+         ++id) {
+        uint8_t arg = (id == (uint8_t)MD_ANDROID_ACTION_SCREEN_OFF) ? MD_ANDROID_SCREEN_TOGGLE : 0u;
+        MdAndroidActionCmd in_cmd = { id, arg };
+        MdAndroidActionCmd out_cmd = { 0u, 0u };
+        CHECK(md_input_encode_android_action(&in_cmd, buf, sizeof(buf), &wlen) == MD_OK,
+              "encode android action failed");
+        CHECK(wlen == MD_ANDROID_ACTION_WIRE_LEN && buf[0] == id && buf[1] == arg,
+              "encoded android action bytes mismatch");
+        CHECK(md_input_decode_android_action(buf, wlen, &out_cmd) == MD_OK,
+              "decode android action failed");
+        CHECK(out_cmd.action_id == id && out_cmd.arg == arg,
+              "decoded android action mismatch");
+    }
+
+    /* Screen Off explicit arg modes 0 (on), 1 (off), 2 (toggle), reject 3 */
+    for (uint8_t mode = 0u; mode <= MD_ANDROID_SCREEN_TOGGLE; ++mode) {
+        MdAndroidActionCmd cmd = { (uint8_t)MD_ANDROID_ACTION_SCREEN_OFF, mode };
+        MdAndroidActionCmd dec = { 0u, 0u };
+        CHECK(md_input_encode_android_action(&cmd, buf, sizeof(buf), &wlen) == MD_OK,
+              "screen off mode encode failed");
+        CHECK(md_input_decode_android_action(buf, wlen, &dec) == MD_OK && dec.arg == mode,
+              "screen off mode decode failed");
+    }
+    MdAndroidActionCmd bad_screen_arg = { (uint8_t)MD_ANDROID_ACTION_SCREEN_OFF, 3u };
+    CHECK(md_input_encode_android_action(&bad_screen_arg, buf, sizeof(buf), &wlen) == MD_ERR_INVALID_ARG,
+          "invalid screen off arg must be rejected on encode");
+    uint8_t bad_action_wire[2] = { (uint8_t)MD_ANDROID_ACTION_SCREEN_OFF, 3u };
+    MdAndroidActionCmd dec_cmd = { 0u, 0u };
+    CHECK(md_input_decode_android_action(bad_action_wire, sizeof(bad_action_wire), &dec_cmd) == MD_ERR_PROTOCOL,
+          "invalid screen off arg must be rejected on decode");
+
+    /* Invalid action IDs and lengths */
+    MdAndroidActionCmd bad_id_lo = { 0u, 0u };
+    MdAndroidActionCmd bad_id_hi = { 10u, 0u };
+    CHECK(md_input_encode_android_action(&bad_id_lo, buf, sizeof(buf), &wlen) == MD_ERR_INVALID_ARG,
+          "action 0 must fail encode");
+    CHECK(md_input_encode_android_action(&bad_id_hi, buf, sizeof(buf), &wlen) == MD_ERR_INVALID_ARG,
+          "action 10 must fail encode");
+    CHECK(md_input_encode_android_action(&(MdAndroidActionCmd){ MD_ANDROID_ACTION_BACK, 0u }, buf, 1u, &wlen) == MD_ERR_BUFFER_TOO_SMALL,
+          "tiny action buffer must fail");
+    CHECK(md_input_decode_android_action(buf, 1u, &dec_cmd) == MD_ERR_PROTOCOL,
+          "short action wire must fail");
+    CHECK(md_input_decode_android_action(buf, 3u, &dec_cmd) == MD_ERR_PROTOCOL,
+          "long action wire must fail");
+
+    /* 2. MD_CTRL_ANDROID_STATE round-trip, bool normalization, and validation */
+    MdAndroidStateMsg st_in = { 1u, MD_ANDROID_CAPTURE_TURBO, 1u, 0xABu };
+    MdAndroidStateMsg st_out;
+    memset(&st_out, 0, sizeof(st_out));
+    CHECK(md_input_encode_android_state(&st_in, buf, sizeof(buf), &wlen) == MD_OK,
+          "encode android state failed");
+    CHECK(wlen == MD_ANDROID_STATE_WIRE_LEN && buf[0] == 1u && buf[1] == 1u && buf[2] == 1u && buf[3] == 0u,
+          "encoded android state bytes mismatch");
+    CHECK(md_input_decode_android_state(buf, wlen, &st_out) == MD_OK,
+          "decode android state failed");
+    CHECK(st_out.screen_off == 1u && st_out.capture_mode == MD_ANDROID_CAPTURE_TURBO &&
+          st_out.locked == 1u && st_out.reserved == 0u,
+          "decoded android state mismatch");
+
+    MdAndroidStateMsg st_tier2 = { 0u, MD_ANDROID_CAPTURE_TIER2, 0u, 0u };
+    CHECK(md_input_encode_android_state(&st_tier2, buf, sizeof(buf), &wlen) == MD_OK,
+          "encode tier2 android state failed");
+    CHECK(md_input_decode_android_state(buf, wlen, &st_out) == MD_OK &&
+          st_out.screen_off == 0u && st_out.capture_mode == MD_ANDROID_CAPTURE_TIER2 && st_out.locked == 0u,
+          "decode tier2 android state failed");
+
+    MdAndroidStateMsg bad_mode = { 0u, 3u, 0u, 0u };
+    CHECK(md_input_encode_android_state(&bad_mode, buf, sizeof(buf), &wlen) == MD_ERR_INVALID_ARG,
+          "invalid capture_mode must fail encode");
+    uint8_t bad_state_wire[4] = { 0u, 3u, 0u, 0u };
+    CHECK(md_input_decode_android_state(bad_state_wire, sizeof(bad_state_wire), &st_out) == MD_ERR_PROTOCOL,
+          "invalid capture_mode must fail decode");
+    CHECK(md_input_encode_android_state(&st_tier2, buf, 3u, &wlen) == MD_ERR_BUFFER_TOO_SMALL,
+          "tiny state buffer must fail");
+    CHECK(md_input_decode_android_state(buf, 3u, &st_out) == MD_ERR_PROTOCOL,
+          "short state wire must fail");
+
+    /* 3. 120 FPS portrait stream config round-trip & ABR non-clamping */
+    MdStreamConfig sc_in;
+    memset(&sc_in, 0, sizeof(sc_in));
+    sc_in.target_width = 1080u;
+    sc_in.target_height = 2400u;
+    sc_in.target_fps = 120u;
+    sc_in.max_bitrate_kbps = 24000u;
+    sc_in.codec = MD_CODEC_HEVC;
+    sc_in.preset = MD_QUALITY_CRISP_TEXT;
+    sc_in.hi_dpi = (uint8_t)(MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_AUDIO);
+
+    uint8_t sc_wire[32];
+    size_t sc_len = 0u;
+    MdStreamConfig sc_out;
+    memset(&sc_out, 0, sizeof(sc_out));
+    CHECK(md_wire_encode_stream_config(&sc_in, sc_wire, sizeof(sc_wire), &sc_len) == MD_OK,
+          "encode 120fps stream config failed");
+    CHECK(md_wire_decode_stream_config(sc_wire, sc_len, &sc_out) == MD_OK,
+          "decode 120fps stream config failed");
+    CHECK(sc_out.target_width == 1080u && sc_out.target_height == 2400u &&
+          sc_out.target_fps == 120u && sc_out.max_bitrate_kbps == 24000u &&
+          sc_out.codec == MD_CODEC_HEVC && sc_out.hi_dpi == (MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_AUDIO),
+          "120fps stream config values mismatch");
+
+    MdAbrController abr;
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 24000u, 120u);
+    CHECK(abr.base_fps == 120u && abr.target_fps == 120u,
+          "md_abr_init must preserve 120 fps without clamping to 60");
+
+    /* Upgrading 60 -> 120 fps while uncongested must raise target_fps immediately */
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 24000u, 60u);
+    CHECK(abr.target_fps == 60u, "initial 60 fps expected");
+    md_abr_set_stream_config(&abr, &sc_in);
+    CHECK(abr.base_fps == 120u && abr.target_fps == 120u,
+          "md_abr_set_stream_config must raise target_fps from 60 to 120 immediately when uncongested");
+
+    /* 4. Reliable Tier 2 queue priority for MD_CTRL_ANDROID_ACTION and MD_CTRL_ANDROID_STATE */
+    MdReliableChannel rel;
+    md_reliable_init(&rel);
+    const uint8_t bulk[8] = { 'c', 'l', 'i', 'p', 't', 'e', 'x', 't' };
+    for (size_t i = 0u; i < MD_REL_GENERAL_CAP; ++i) {
+        CHECK(md_reliable_enqueue(&rel, MD_CTRL_CLIPBOARD_TEXT, bulk, sizeof(bulk)) == MD_OK,
+              "bulk clipboard enqueue should succeed up to general cap");
+    }
+    CHECK(md_reliable_enqueue(&rel, MD_CTRL_CLIPBOARD_TEXT, bulk, sizeof(bulk)) == MD_ERR_BUSY,
+          "bulk clipboard enqueue above general cap must return MD_ERR_BUSY");
+
+    uint8_t act_wire[MD_ANDROID_ACTION_WIRE_LEN];
+    size_t act_len = 0u;
+    MdAndroidActionCmd back_cmd = { (uint8_t)MD_ANDROID_ACTION_BACK, 0u };
+    CHECK(md_input_encode_android_action(&back_cmd, act_wire, sizeof(act_wire), &act_len) == MD_OK,
+          "encode back cmd failed");
+    CHECK(md_reliable_enqueue(&rel, MD_CTRL_ANDROID_ACTION, act_wire, act_len) == MD_OK,
+          "MD_CTRL_ANDROID_ACTION must be admitted into Tier 2 when bulk Tier 1 is full");
+
+    uint8_t st_wire[MD_ANDROID_STATE_WIRE_LEN];
+    size_t st_len = 0u;
+    CHECK(md_input_encode_android_state(&st_in, st_wire, sizeof(st_wire), &st_len) == MD_OK,
+          "encode state msg failed");
+    CHECK(md_reliable_enqueue(&rel, MD_CTRL_ANDROID_STATE, st_wire, st_len) == MD_OK,
+          "MD_CTRL_ANDROID_STATE must be admitted into Tier 2 when bulk Tier 1 is full");
+
+    /* High-priority android action must preempt queued bulk clipboard items on pump */
+    RelCapSendCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    md_reliable_pump(&rel, 1000000ULL, rel_cap_send_cb, &sctx);
+    CHECK(sctx.sent_count > 0u && sctx.first_ctrl_kind == (uint8_t)MD_CTRL_ANDROID_ACTION,
+          "high-priority MD_CTRL_ANDROID_ACTION must preempt bulk Tier 1 messages");
+    md_reliable_destroy(&rel);
+
+    /* 5. Desktop HTTP /pairing and /api/pair/exchange expose platform field */
+    int port = find_free_tcp_port();
+    CHECK(port > 0, "find_free_tcp_port failed for platform HTTP test");
+    if (port <= 0) {
+        return;
+    }
+    RelayConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = port;
+    snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
+    snprintf(cfg.host_name, sizeof(cfg.host_name), "platform-host");
+    snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef0123456789abcdef");
+
+    Hub *hub = hub_create(&cfg);
+    CHECK(hub != NULL, "hub_create for platform HTTP test failed");
+    if (!hub) {
+        return;
+    }
+    const char *bind_ips[] = {"127.0.0.1"};
+    HttpServer *srv = NULL;
+    CHECK(http_server_start(hub, NULL, bind_ips, 1u, port, &srv) == STATUS_OK && srv != NULL,
+          "http_server_start for platform test failed");
+    if (!srv) {
+        hub_destroy(hub);
+        return;
+    }
+
+    char req_buf[512];
+    char resp_buf[4096];
+    snprintf(req_buf, sizeof(req_buf),
+             "GET /pairing HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n",
+             cfg.token);
+    CHECK(loopback_http_exchange(port, req_buf, resp_buf, sizeof(resp_buf)), "GET /pairing failed");
+    CHECK(strstr(resp_buf, "200 OK") != NULL && strstr(resp_buf, "\"platform\":") != NULL,
+          "/pairing must include platform field");
+
+    char pair_code[7];
+    uint32_t ttl = 0u;
+    CHECK(hub_generate_pair_code(hub, pair_code, &ttl), "generate pair code failed");
+    char body_buf[64];
+    snprintf(body_buf, sizeof(body_buf), "{\"code\":\"%s\"}", pair_code);
+    snprintf(req_buf, sizeof(req_buf),
+             "POST /api/pair/exchange HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+             strlen(body_buf), body_buf);
+    CHECK(loopback_http_exchange(port, req_buf, resp_buf, sizeof(resp_buf)), "POST /api/pair/exchange failed");
+    CHECK(strstr(resp_buf, "200 OK") != NULL && strstr(resp_buf, "\"platform\":") != NULL,
+          "/api/pair/exchange must include platform field");
+
+    http_server_stop(srv);
+    http_server_destroy(srv);
+    hub_destroy(hub);
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -2695,6 +2935,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_gui_ocr_core);
     RUN_TEST(test_antigravity_model_resolution);
     RUN_TEST(test_http_peer_conn_caps);
+    RUN_TEST(test_android_host_protocol);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

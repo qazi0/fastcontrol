@@ -100,7 +100,7 @@ void md_abr_set_stream_config(MdAbrController *abr, const MdStreamConfig *cfg) {
     abr->configured_max_kbps = cfg->max_bitrate_kbps;
     if (cfg->target_fps >= 15u && cfg->target_fps <= 144u) {
         abr->base_fps = cfg->target_fps;
-        if (abr->target_fps > abr->base_fps) {
+        if (abr->target_fps > abr->base_fps || abr->congested_streak == 0u) {
             abr->target_fps = abr->base_fps;
         }
     }

@@ -59,6 +59,22 @@ typedef struct MdJniGlobals {
     jmethodID mid_on_device_paired;
     jmethodID mid_on_cursor_pos;
     jmethodID mid_on_audio_frame;
+
+    jclass cls_host_listener;
+    jmethodID mid_host_on_session_state;
+    jmethodID mid_host_on_stream_config;
+    jmethodID mid_host_on_idr_requested;
+    jmethodID mid_host_on_bitrate_target;
+    jmethodID mid_host_on_mouse_input;
+    jmethodID mid_host_on_scroll_input;
+    jmethodID mid_host_on_key_input;
+    jmethodID mid_host_on_text_input;
+    jmethodID mid_host_on_macro_input;
+    jmethodID mid_host_on_clipboard_text;
+    jmethodID mid_host_on_clipboard_image;
+    jmethodID mid_host_on_wake_display;
+    jmethodID mid_host_on_android_action;
+    jmethodID mid_host_on_peer_disconnect;
 } MdJniGlobals;
 
 static MdJniGlobals g_jni;
@@ -423,6 +439,9 @@ static void md_jni_cleanup_globals(JNIEnv *env) {
         if (g_jni.cls_listener != NULL) {
             (*env)->DeleteGlobalRef(env, g_jni.cls_listener);
         }
+        if (g_jni.cls_host_listener != NULL) {
+            (*env)->DeleteGlobalRef(env, g_jni.cls_host_listener);
+        }
     }
     if (g_jni.detach_key_ready) {
         (void)pthread_key_delete(g_jni.detach_key);
@@ -457,13 +476,15 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
     g_jni.cls_window_info = md_jni_cache_class(env, "net/siraj/fastcontrol/bridge/NativeWindowInfo");
     g_jni.cls_agent_session = md_jni_cache_class(env, "net/siraj/fastcontrol/bridge/NativeAgentSession");
     g_jni.cls_listener = md_jni_cache_class(env, "net/siraj/fastcontrol/bridge/NativeSessionListener");
+    g_jni.cls_host_listener = md_jni_cache_class(env, "net/siraj/fastcontrol/bridge/NativeHostListener");
 
     if (g_jni.cls_string == NULL ||
         g_jni.cls_pairing_uri == NULL ||
         g_jni.cls_telemetry == NULL ||
         g_jni.cls_window_info == NULL ||
         g_jni.cls_agent_session == NULL ||
-        g_jni.cls_listener == NULL) {
+        g_jni.cls_listener == NULL ||
+        g_jni.cls_host_listener == NULL) {
         MD_LOGE("Failed to cache required JNI classes");
         md_jni_cleanup_globals(env);
         return JNI_ERR;
@@ -548,6 +569,38 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         "onAudioFrame",
         "([BIII)V");
 
+    g_jni.mid_host_on_session_state = md_jni_cache_method(
+        env,
+        g_jni.cls_host_listener,
+        "onSessionState",
+        "(ILnet/siraj/fastcontrol/bridge/NativeTelemetry;)V");
+    g_jni.mid_host_on_stream_config = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onStreamConfig", "(IIIIIII)V");
+    g_jni.mid_host_on_idr_requested = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onIdrRequested", "()V");
+    g_jni.mid_host_on_bitrate_target = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onBitrateTarget", "(II)V");
+    g_jni.mid_host_on_mouse_input = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onMouseInput", "(IIIIII)V");
+    g_jni.mid_host_on_scroll_input = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onScrollInput", "(IIII)V");
+    g_jni.mid_host_on_key_input = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onKeyInput", "(IZI)V");
+    g_jni.mid_host_on_text_input = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onTextInput", "([B)V");
+    g_jni.mid_host_on_macro_input = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onMacroInput", "(I)V");
+    g_jni.mid_host_on_clipboard_text = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onClipboardText", "([B)V");
+    g_jni.mid_host_on_clipboard_image = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onClipboardImage", "([BZ)V");
+    g_jni.mid_host_on_wake_display = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onWakeDisplay", "()V");
+    g_jni.mid_host_on_android_action = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onAndroidAction", "(II)V");
+    g_jni.mid_host_on_peer_disconnect = md_jni_cache_method(
+        env, g_jni.cls_host_listener, "onPeerDisconnect", "()V");
+
     if (g_jni.mid_string_ctor == NULL ||
         g_jni.str_utf8 == NULL ||
         g_jni.mid_pairing_uri_ctor == NULL ||
@@ -564,6 +617,20 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         g_jni.mid_on_device_paired == NULL ||
         g_jni.mid_on_cursor_pos == NULL ||
         g_jni.mid_on_audio_frame == NULL ||
+        g_jni.mid_host_on_session_state == NULL ||
+        g_jni.mid_host_on_stream_config == NULL ||
+        g_jni.mid_host_on_idr_requested == NULL ||
+        g_jni.mid_host_on_bitrate_target == NULL ||
+        g_jni.mid_host_on_mouse_input == NULL ||
+        g_jni.mid_host_on_scroll_input == NULL ||
+        g_jni.mid_host_on_key_input == NULL ||
+        g_jni.mid_host_on_text_input == NULL ||
+        g_jni.mid_host_on_macro_input == NULL ||
+        g_jni.mid_host_on_clipboard_text == NULL ||
+        g_jni.mid_host_on_clipboard_image == NULL ||
+        g_jni.mid_host_on_wake_display == NULL ||
+        g_jni.mid_host_on_android_action == NULL ||
+        g_jni.mid_host_on_peer_disconnect == NULL ||
         (*env)->ExceptionCheck(env)) {
         md_jni_clear_exception(env, "JNI_OnLoad");
         MD_LOGE("Failed to cache required JNI method IDs");
@@ -1994,6 +2061,860 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientDestroy(JNIEnv *env,
     pthread_mutex_unlock(&ctx->video_lock);
     pthread_mutex_destroy(&ctx->video_lock);
 
+    if (ctx->listener_ref != NULL) {
+        (*env)->DeleteGlobalRef(env, ctx->listener_ref);
+        ctx->listener_ref = NULL;
+    }
+    free(ctx);
+}
+
+/* ============================================================================
+ * Android Duplex Host Transport JNI Bindings (ScreenHostNative)
+ * ============================================================================ */
+
+#define MD_JNI_MAX_HOST_SLOTS 4u
+#define MD_JNI_HOST_HANDLE_TAG (1ULL << 61u)
+
+typedef struct MdJniHostCtx {
+    MdTransport *transport;
+    MdDeviceStore device_store;
+    jobject listener_ref;
+} MdJniHostCtx;
+
+typedef struct MdJniHostSlot {
+    MdJniHostCtx *ctx;
+    uint64_t generation;
+    uint32_t active_calls;
+    bool closing;
+} MdJniHostSlot;
+
+static pthread_mutex_t g_host_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_host_table_cv = PTHREAD_COND_INITIALIZER;
+static MdJniHostSlot g_host_slots[MD_JNI_MAX_HOST_SLOTS];
+static uint64_t g_host_next_generation = 1u;
+
+static jlong md_jni_register_host_ctx(MdJniHostCtx *ctx) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_host_table_lock);
+    for (uint32_t i = 0u; i < MD_JNI_MAX_HOST_SLOTS; i++) {
+        if (g_host_slots[i].ctx == NULL &&
+            !g_host_slots[i].closing &&
+            g_host_slots[i].active_calls == 0u) {
+            uint64_t gen = g_host_next_generation++;
+            if (gen == 0u || gen >= (1ULL << 44u)) {
+                g_host_next_generation = 1u;
+                gen = g_host_next_generation++;
+            }
+            g_host_slots[i].ctx = ctx;
+            g_host_slots[i].generation = gen;
+            g_host_slots[i].active_calls = 0u;
+            g_host_slots[i].closing = false;
+            uint64_t encoded = MD_JNI_HOST_HANDLE_TAG | (gen << 16u) | (uint64_t)(i + 1u);
+            pthread_mutex_unlock(&g_host_table_lock);
+            return (jlong)encoded;
+        }
+    }
+    pthread_mutex_unlock(&g_host_table_lock);
+    MD_LOGE("JNI host handle table exhausted");
+    return 0;
+}
+
+static bool md_jni_decode_host_handle(jlong handle, uint32_t *out_idx, uint64_t *out_gen) {
+    if (handle <= 0) {
+        return false;
+    }
+    uint64_t raw = (uint64_t)handle;
+    if ((raw & MD_JNI_HOST_HANDLE_TAG) == 0u) {
+        return false;
+    }
+    uint64_t untagged = raw & ~MD_JNI_HOST_HANDLE_TAG;
+    uint32_t slot_one = (uint32_t)(untagged & 0xFFFFu);
+    uint64_t gen = untagged >> 16u;
+    if (slot_one == 0u || slot_one > MD_JNI_MAX_HOST_SLOTS || gen == 0u) {
+        return false;
+    }
+    *out_idx = slot_one - 1u;
+    *out_gen = gen;
+    return true;
+}
+
+static MdJniHostCtx *md_jni_acquire_host_ctx(jlong handle, uint32_t *out_idx) {
+    uint32_t idx = 0u;
+    uint64_t gen = 0u;
+    if (!md_jni_decode_host_handle(handle, &idx, &gen)) {
+        return NULL;
+    }
+    pthread_mutex_lock(&g_host_table_lock);
+    MdJniHostSlot *slot = &g_host_slots[idx];
+    if (slot->ctx == NULL || slot->closing || slot->generation != gen || slot->ctx->transport == NULL) {
+        pthread_mutex_unlock(&g_host_table_lock);
+        return NULL;
+    }
+    slot->active_calls++;
+    MdJniHostCtx *ctx = slot->ctx;
+    pthread_mutex_unlock(&g_host_table_lock);
+    *out_idx = idx;
+    return ctx;
+}
+
+static void md_jni_release_host_ctx(uint32_t idx) {
+    if (idx >= MD_JNI_MAX_HOST_SLOTS) {
+        return;
+    }
+    pthread_mutex_lock(&g_host_table_lock);
+    if (g_host_slots[idx].active_calls > 0u) {
+        g_host_slots[idx].active_calls--;
+    }
+    if (g_host_slots[idx].active_calls == 0u && g_host_slots[idx].closing) {
+        pthread_cond_broadcast(&g_host_table_cv);
+    }
+    pthread_mutex_unlock(&g_host_table_lock);
+}
+
+static void md_host_cb_on_session_state(void *user_ctx,
+                                        MdSessionState state,
+                                        const MdTelemetrySnapshot *telemetry) {
+    MdJniHostCtx *ctx = (MdJniHostCtx *)user_ctx;
+    if (ctx == NULL || ctx->listener_ref == NULL) {
+        return;
+    }
+    JNIEnv *env = NULL;
+    bool detach_now = false;
+    if (!md_jni_acquire_env(&env, &detach_now)) {
+        return;
+    }
+    md_jni_set_in_callback(true);
+    if ((*env)->PushLocalFrame(env, 16) != 0) {
+        md_jni_clear_exception(env, "PushLocalFrame(host_state)");
+        md_jni_set_in_callback(false);
+        md_jni_release_env(detach_now);
+        return;
+    }
+    MdTelemetrySnapshot empty_snap;
+    memset(&empty_snap, 0, sizeof(empty_snap));
+    empty_snap.session_state = state;
+    const MdTelemetrySnapshot *use_snap = telemetry != NULL ? telemetry : &empty_snap;
+    jobject tel_obj = md_jni_build_telemetry(env, use_snap);
+    if (tel_obj != NULL) {
+        (*env)->CallVoidMethod(
+            env, ctx->listener_ref, g_jni.mid_host_on_session_state, (jint)state, tel_obj);
+        md_jni_clear_exception(env, "host.onSessionState");
+    }
+    (*env)->PopLocalFrame(env, NULL);
+    md_jni_set_in_callback(false);
+    md_jni_release_env(detach_now);
+}
+
+static void md_host_cb_on_idr_requested(void *user_ctx) {
+    MdJniHostCtx *ctx = (MdJniHostCtx *)user_ctx;
+    if (ctx == NULL || ctx->listener_ref == NULL) {
+        return;
+    }
+    JNIEnv *env = NULL;
+    bool detach_now = false;
+    if (!md_jni_acquire_env(&env, &detach_now)) {
+        return;
+    }
+    md_jni_set_in_callback(true);
+    (*env)->CallVoidMethod(env, ctx->listener_ref, g_jni.mid_host_on_idr_requested);
+    md_jni_clear_exception(env, "host.onIdrRequested");
+    md_jni_set_in_callback(false);
+    md_jni_release_env(detach_now);
+}
+
+static void md_host_cb_on_bitrate_target(void *user_ctx,
+                                         uint32_t target_kbps,
+                                         uint32_t target_fps) {
+    MdJniHostCtx *ctx = (MdJniHostCtx *)user_ctx;
+    if (ctx == NULL || ctx->listener_ref == NULL) {
+        return;
+    }
+    JNIEnv *env = NULL;
+    bool detach_now = false;
+    if (!md_jni_acquire_env(&env, &detach_now)) {
+        return;
+    }
+    md_jni_set_in_callback(true);
+    (*env)->CallVoidMethod(
+        env,
+        ctx->listener_ref,
+        g_jni.mid_host_on_bitrate_target,
+        (jint)target_kbps,
+        (jint)target_fps);
+    md_jni_clear_exception(env, "host.onBitrateTarget");
+    md_jni_set_in_callback(false);
+    md_jni_release_env(detach_now);
+}
+
+static void md_host_cb_on_ctrl_msg(void *user_ctx,
+                                   MdCtrlKind kind,
+                                   const uint8_t *payload,
+                                   size_t payload_len) {
+    MdJniHostCtx *ctx = (MdJniHostCtx *)user_ctx;
+    if (ctx == NULL || ctx->listener_ref == NULL) {
+        return;
+    }
+    JNIEnv *env = NULL;
+    bool detach_now = false;
+    if (!md_jni_acquire_env(&env, &detach_now)) {
+        return;
+    }
+    md_jni_set_in_callback(true);
+    if ((*env)->PushLocalFrame(env, 16) != 0) {
+        md_jni_clear_exception(env, "PushLocalFrame(host_ctrl)");
+        md_jni_set_in_callback(false);
+        md_jni_release_env(detach_now);
+        return;
+    }
+
+    switch (kind) {
+        case MD_CTRL_STREAM_CONFIG: {
+            MdStreamConfig cfg;
+            if (payload != NULL && md_wire_decode_stream_config(payload, payload_len, &cfg) == MD_OK) {
+                (*env)->CallVoidMethod(
+                    env,
+                    ctx->listener_ref,
+                    g_jni.mid_host_on_stream_config,
+                    (jint)cfg.target_width,
+                    (jint)cfg.target_height,
+                    (jint)cfg.target_fps,
+                    (jint)cfg.max_bitrate_kbps,
+                    (jint)cfg.codec,
+                    (jint)cfg.preset,
+                    (jint)cfg.hi_dpi);
+                md_jni_clear_exception(env, "host.onStreamConfig");
+            }
+            break;
+        }
+        case MD_CTRL_INPUT_MOUSE: {
+            MdMouseEvent ev;
+            if (payload != NULL && md_input_decode_mouse(payload, payload_len, &ev) == MD_OK) {
+                (*env)->CallVoidMethod(
+                    env,
+                    ctx->listener_ref,
+                    g_jni.mid_host_on_mouse_input,
+                    (jint)ev.action,
+                    (jint)ev.button,
+                    (jint)ev.click_count,
+                    (jint)ev.modifiers,
+                    (jint)ev.x,
+                    (jint)ev.y);
+                md_jni_clear_exception(env, "host.onMouseInput");
+            }
+            break;
+        }
+        case MD_CTRL_INPUT_SCROLL: {
+            MdScrollEvent ev;
+            if (payload != NULL && md_input_decode_scroll(payload, payload_len, &ev) == MD_OK) {
+                (*env)->CallVoidMethod(
+                    env,
+                    ctx->listener_ref,
+                    g_jni.mid_host_on_scroll_input,
+                    (jint)ev.dx_px,
+                    (jint)ev.dy_px,
+                    (jint)ev.modifiers,
+                    (jint)ev.phase);
+                md_jni_clear_exception(env, "host.onScrollInput");
+            }
+            break;
+        }
+        case MD_CTRL_INPUT_KEY: {
+            MdKeyEvent ev;
+            if (payload != NULL && md_input_decode_key(payload, payload_len, &ev) == MD_OK) {
+                (*env)->CallVoidMethod(
+                    env,
+                    ctx->listener_ref,
+                    g_jni.mid_host_on_key_input,
+                    (jint)ev.mac_keycode,
+                    (jboolean)(ev.is_down != 0u ? JNI_TRUE : JNI_FALSE),
+                    (jint)ev.modifiers);
+                md_jni_clear_exception(env, "host.onKeyInput");
+            }
+            break;
+        }
+        case MD_CTRL_INPUT_TEXT: {
+            if (payload != NULL && payload_len > 0u && payload_len <= 65536u) {
+                jbyteArray arr = md_jni_new_byte_array(env, payload, payload_len);
+                if (arr != NULL) {
+                    (*env)->CallVoidMethod(env, ctx->listener_ref, g_jni.mid_host_on_text_input, arr);
+                    md_jni_clear_exception(env, "host.onTextInput");
+                }
+            }
+            break;
+        }
+        case MD_CTRL_INPUT_MACRO: {
+            MdMacroKind macro = (MdMacroKind)0;
+            if (payload != NULL && md_input_decode_macro(payload, payload_len, &macro) == MD_OK) {
+                (*env)->CallVoidMethod(
+                    env, ctx->listener_ref, g_jni.mid_host_on_macro_input, (jint)macro);
+                md_jni_clear_exception(env, "host.onMacroInput");
+            }
+            break;
+        }
+        case MD_CTRL_CLIPBOARD_TEXT: {
+            if (payload != NULL && payload_len > 0u && payload_len <= 262144u) {
+                jbyteArray arr = md_jni_new_byte_array(env, payload, payload_len);
+                if (arr != NULL) {
+                    (*env)->CallVoidMethod(
+                        env, ctx->listener_ref, g_jni.mid_host_on_clipboard_text, arr);
+                    md_jni_clear_exception(env, "host.onClipboardText");
+                }
+            }
+            break;
+        }
+        case MD_CTRL_CLIPBOARD_IMAGE:
+        case MD_CTRL_CLIPBOARD_IMAGE_PASTE: {
+            if (payload != NULL && payload_len > 0u && payload_len <= MD_MAX_CTRL_PAYLOAD) {
+                jbyteArray arr = md_jni_new_byte_array(env, payload, payload_len);
+                if (arr != NULL) {
+                    jboolean do_paste =
+                        (kind == MD_CTRL_CLIPBOARD_IMAGE_PASTE) ? JNI_TRUE : JNI_FALSE;
+                    (*env)->CallVoidMethod(
+                        env, ctx->listener_ref, g_jni.mid_host_on_clipboard_image, arr, do_paste);
+                    md_jni_clear_exception(env, "host.onClipboardImage");
+                }
+            }
+            break;
+        }
+        case MD_CTRL_WAKE_DISPLAY: {
+            (*env)->CallVoidMethod(env, ctx->listener_ref, g_jni.mid_host_on_wake_display);
+            md_jni_clear_exception(env, "host.onWakeDisplay");
+            break;
+        }
+        case MD_CTRL_ANDROID_ACTION: {
+            MdAndroidActionCmd cmd;
+            if (payload != NULL && md_input_decode_android_action(payload, payload_len, &cmd) == MD_OK) {
+                (*env)->CallVoidMethod(
+                    env,
+                    ctx->listener_ref,
+                    g_jni.mid_host_on_android_action,
+                    (jint)cmd.action_id,
+                    (jint)cmd.arg);
+                md_jni_clear_exception(env, "host.onAndroidAction");
+            }
+            break;
+        }
+        case MD_CTRL_DISCONNECT: {
+            (*env)->CallVoidMethod(env, ctx->listener_ref, g_jni.mid_host_on_peer_disconnect);
+            md_jni_clear_exception(env, "host.onPeerDisconnect");
+            break;
+        }
+        default:
+            break;
+    }
+
+    (*env)->PopLocalFrame(env, NULL);
+    md_jni_set_in_callback(false);
+    md_jni_release_env(detach_now);
+}
+
+JNIEXPORT jlong JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostCreate(JNIEnv *env,
+                                                                    jclass clazz,
+                                                                    jbyteArray seed64,
+                                                                    jint listen_port,
+                                                                    jstring host_name,
+                                                                    jobject listener) {
+    (void)clazz;
+    if (seed64 == NULL || listener == NULL ||
+        listen_port < 0 || listen_port > 65535 ||
+        (*env)->GetArrayLength(env, seed64) != (jsize)(MD_KEY_LEN + MD_ED25519_SEED_LEN)) {
+        return 0;
+    }
+
+    uint8_t seeds[MD_KEY_LEN + MD_ED25519_SEED_LEN];
+    (*env)->GetByteArrayRegion(env, seed64, 0, (jsize)sizeof(seeds), (jbyte *)seeds);
+    if ((*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "GetByteArrayRegion(host_seed64)");
+        md_secure_wipe(seeds, sizeof(seeds));
+        return 0;
+    }
+
+    MdIdentity host_id;
+    memset(&host_id, 0, sizeof(host_id));
+    MdStatus id_st = md_identity_from_seeds(seeds, seeds + MD_KEY_LEN, &host_id);
+    md_secure_wipe(seeds, sizeof(seeds));
+    if (id_st != MD_OK) {
+        md_identity_wipe(&host_id);
+        return 0;
+    }
+
+    MdJniHostCtx *ctx = (MdJniHostCtx *)calloc(1u, sizeof(*ctx));
+    if (ctx == NULL) {
+        md_identity_wipe(&host_id);
+        return 0;
+    }
+    md_device_store_init(&ctx->device_store, NULL);
+    ctx->listener_ref = (*env)->NewGlobalRef(env, listener);
+    if (ctx->listener_ref == NULL || (*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "NewGlobalRef(host_listener)");
+        if (ctx->listener_ref != NULL) {
+            (*env)->DeleteGlobalRef(env, ctx->listener_ref);
+        }
+        md_identity_wipe(&host_id);
+        free(ctx);
+        return 0;
+    }
+
+    MdHostTransportConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.listen_port = (uint16_t)listen_port;
+    cfg.host_identity = &host_id;
+    cfg.device_store = &ctx->device_store;
+    md_copy_jstring_cstr(env, host_name, cfg.host_name, sizeof(cfg.host_name));
+    if (cfg.host_name[0] == '\0') {
+        memcpy(cfg.host_name, "Android", 8u);
+    }
+    cfg.callbacks.user_ctx = ctx;
+    cfg.callbacks.on_ctrl_msg = md_host_cb_on_ctrl_msg;
+    cfg.callbacks.on_idr_requested = md_host_cb_on_idr_requested;
+    cfg.callbacks.on_bitrate_target = md_host_cb_on_bitrate_target;
+    cfg.callbacks.on_session_state = md_host_cb_on_session_state;
+
+    MdStatus tr_st = md_transport_host_create(&cfg, &ctx->transport);
+    md_identity_wipe(&host_id);
+    if (tr_st != MD_OK || ctx->transport == NULL) {
+        MD_LOGE("md_transport_host_create failed: %d", (int)tr_st);
+        (*env)->DeleteGlobalRef(env, ctx->listener_ref);
+        free(ctx);
+        return 0;
+    }
+
+    jlong handle = md_jni_register_host_ctx(ctx);
+    if (handle == 0) {
+        md_transport_destroy(ctx->transport);
+        (*env)->DeleteGlobalRef(env, ctx->listener_ref);
+        free(ctx);
+        return 0;
+    }
+    return handle;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostStart(JNIEnv *env,
+                                                                   jclass clazz,
+                                                                   jlong handle) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    MdStatus st = md_transport_host_start(ctx->transport);
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostGetBoundPort(JNIEnv *env,
+                                                                          jclass clazz,
+                                                                          jlong handle) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return 0;
+    }
+    uint16_t port = md_transport_get_bound_port(ctx->transport);
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)port;
+}
+
+JNIEXPORT jlong JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostRegisterDevice(JNIEnv *env,
+                                                                            jclass clazz,
+                                                                            jlong handle,
+                                                                            jbyteArray x25519_pk,
+                                                                            jbyteArray ed25519_pk,
+                                                                            jstring device_name) {
+    (void)clazz;
+    if (x25519_pk == NULL || ed25519_pk == NULL ||
+        (*env)->GetArrayLength(env, x25519_pk) != (jsize)MD_KEY_LEN ||
+        (*env)->GetArrayLength(env, ed25519_pk) != (jsize)MD_ED25519_PK_LEN) {
+        return (jlong)MD_ERR_INVALID_ARG;
+    }
+    uint8_t xpk[MD_KEY_LEN];
+    uint8_t epk[MD_ED25519_PK_LEN];
+    (*env)->GetByteArrayRegion(env, x25519_pk, 0, (jsize)MD_KEY_LEN, (jbyte *)xpk);
+    (*env)->GetByteArrayRegion(env, ed25519_pk, 0, (jsize)MD_ED25519_PK_LEN, (jbyte *)epk);
+    if ((*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "GetByteArrayRegion(register_device)");
+        return (jlong)MD_ERR_INVALID_ARG;
+    }
+    char name_buf[MD_MAX_NAME_LEN];
+    md_copy_jstring_cstr(env, device_name, name_buf, sizeof(name_buf));
+    if (name_buf[0] == '\0') {
+        memcpy(name_buf, "Mac", 4u);
+    }
+
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jlong)MD_ERR_INVALID_ARG;
+    }
+    uint64_t seq_floor = 0u;
+    MdStatus st = md_transport_host_register_device(
+        ctx->transport, xpk, epk, name_buf, &seq_floor);
+    md_jni_release_host_ctx(slot_idx);
+    if (st != MD_OK) {
+        return (jlong)st;
+    }
+    if (seq_floor > (uint64_t)INT64_MAX) {
+        seq_floor = (uint64_t)INT64_MAX;
+    }
+    return (jlong)seq_floor;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostRevokeDevice(JNIEnv *env,
+                                                                          jclass clazz,
+                                                                          jlong handle,
+                                                                          jbyteArray x25519_pk) {
+    (void)clazz;
+    if (x25519_pk == NULL || (*env)->GetArrayLength(env, x25519_pk) != (jsize)MD_KEY_LEN) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint8_t xpk[MD_KEY_LEN];
+    (*env)->GetByteArrayRegion(env, x25519_pk, 0, (jsize)MD_KEY_LEN, (jbyte *)xpk);
+    if ((*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "GetByteArrayRegion(revoke_device)");
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    MdStatus st = md_transport_host_revoke_device(ctx->transport, xpk);
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendVideo(JNIEnv *env,
+                                                                       jclass clazz,
+                                                                       jlong handle,
+                                                                       jbyteArray bitstream,
+                                                                       jint length,
+                                                                       jint frame_id,
+                                                                       jlong pts_us,
+                                                                       jint codec,
+                                                                       jint width,
+                                                                       jint height,
+                                                                       jint flags) {
+    (void)clazz;
+    if (bitstream == NULL || length <= 0 || width <= 0 || width > 65535 ||
+        height <= 0 || height > 65535 || pts_us < 0) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    jsize arr_len = (*env)->GetArrayLength(env, bitstream);
+    if (length > arr_len || (size_t)length > MD_MAX_VIDEO_FRAME_LEN) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    jbyte *bytes = (*env)->GetByteArrayElements(env, bitstream, NULL);
+    if (bytes == NULL || (*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "GetByteArrayElements(host_video)");
+        if (bytes != NULL) {
+            (*env)->ReleaseByteArrayElements(env, bitstream, bytes, JNI_ABORT);
+        }
+        md_jni_release_host_ctx(slot_idx);
+        return (jint)MD_ERR_NOMEM;
+    }
+    MdStatus st = md_transport_host_send_video(
+        ctx->transport,
+        (const uint8_t *)bytes,
+        (size_t)length,
+        (uint32_t)frame_id,
+        (uint64_t)pts_us,
+        (MdVideoCodec)codec,
+        (uint16_t)width,
+        (uint16_t)height,
+        (uint8_t)(flags & 0xFF));
+    (*env)->ReleaseByteArrayElements(env, bitstream, bytes, JNI_ABORT);
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendAudio(JNIEnv *env,
+                                                                       jclass clazz,
+                                                                       jlong handle,
+                                                                       jbyteArray pcm_bytes,
+                                                                       jint length,
+                                                                       jint seq,
+                                                                       jlong pts_us,
+                                                                       jint sample_rate,
+                                                                       jint channels,
+                                                                       jint format,
+                                                                       jint frame_samples) {
+    (void)clazz;
+    if (pcm_bytes == NULL || length <= 0 || pts_us < 0 ||
+        sample_rate <= 0 || channels <= 0 || channels > 8 ||
+        format <= 0 || format > 255 || frame_samples <= 0 || frame_samples > 65535) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    jsize arr_len = (*env)->GetArrayLength(env, pcm_bytes);
+    if (length > arr_len || (size_t)length > MD_MAX_AUDIO_PAYLOAD) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    jbyte *bytes = (*env)->GetByteArrayElements(env, pcm_bytes, NULL);
+    if (bytes == NULL || (*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "GetByteArrayElements(host_audio)");
+        if (bytes != NULL) {
+            (*env)->ReleaseByteArrayElements(env, pcm_bytes, bytes, JNI_ABORT);
+        }
+        md_jni_release_host_ctx(slot_idx);
+        return (jint)MD_ERR_NOMEM;
+    }
+    MdStatus st = md_transport_host_send_audio(
+        ctx->transport,
+        (const uint8_t *)bytes,
+        (size_t)length,
+        (uint32_t)seq,
+        (uint64_t)pts_us,
+        (uint32_t)sample_rate,
+        (uint8_t)channels,
+        (uint8_t)format,
+        (uint16_t)frame_samples);
+    (*env)->ReleaseByteArrayElements(env, pcm_bytes, bytes, JNI_ABORT);
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendClipboardText(JNIEnv *env,
+                                                                               jclass clazz,
+                                                                               jlong handle,
+                                                                               jbyteArray utf8_bytes) {
+    (void)clazz;
+    if (utf8_bytes == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    jsize len = (*env)->GetArrayLength(env, utf8_bytes);
+    if (len <= 0 || (size_t)len > 262144u) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    jbyte *bytes = (*env)->GetByteArrayElements(env, utf8_bytes, NULL);
+    if (bytes == NULL || (*env)->ExceptionCheck(env)) {
+        md_jni_clear_exception(env, "GetByteArrayElements(host_clip)");
+        if (bytes != NULL) {
+            (*env)->ReleaseByteArrayElements(env, utf8_bytes, bytes, JNI_ABORT);
+        }
+        md_jni_release_host_ctx(slot_idx);
+        return (jint)MD_ERR_NOMEM;
+    }
+    MdStatus st = md_transport_host_send_ctrl(
+        ctx->transport, MD_CTRL_CLIPBOARD_TEXT, (const uint8_t *)bytes, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, utf8_bytes, bytes, JNI_ABORT);
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendAndroidState(JNIEnv *env,
+                                                                              jclass clazz,
+                                                                              jlong handle,
+                                                                              jboolean screen_off,
+                                                                              jint capture_mode,
+                                                                              jboolean locked) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    MdAndroidStateMsg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.screen_off = screen_off != JNI_FALSE ? 1u : 0u;
+    msg.capture_mode = (capture_mode >= 0 && capture_mode <= 255) ? (uint8_t)capture_mode : 0u;
+    msg.locked = locked != JNI_FALSE ? 1u : 0u;
+    msg.reserved = 0u;
+
+    uint8_t wire[MD_ANDROID_STATE_WIRE_LEN];
+    size_t wire_len = 0u;
+    MdStatus st = md_input_encode_android_state(&msg, wire, sizeof(wire), &wire_len);
+    if (st == MD_OK) {
+        st = md_transport_host_send_ctrl(ctx->transport, MD_CTRL_ANDROID_STATE, wire, wire_len);
+    }
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostDisconnectPeer(JNIEnv *env,
+                                                                            jclass clazz,
+                                                                            jlong handle) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return;
+    }
+    md_transport_host_disconnect_peer(ctx->transport);
+    md_jni_release_host_ctx(slot_idx);
+}
+
+JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSetVideoActive(JNIEnv *env,
+                                                                            jclass clazz,
+                                                                            jlong handle,
+                                                                            jboolean active) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return;
+    }
+    md_transport_host_set_video_active(ctx->transport, active != JNI_FALSE);
+    md_jni_release_host_ctx(slot_idx);
+}
+
+JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSetActiveCodec(JNIEnv *env,
+                                                                            jclass clazz,
+                                                                            jlong handle,
+                                                                            jint codec) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return;
+    }
+    md_transport_host_set_active_codec(ctx->transport, (MdVideoCodec)codec);
+    md_jni_release_host_ctx(slot_idx);
+}
+
+JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostUpdatePerf(JNIEnv *env,
+                                                                        jclass clazz,
+                                                                        jlong handle,
+                                                                        jint capture_encode_us,
+                                                                        jint fps_x10,
+                                                                        jint bitrate_kbps,
+                                                                        jint width,
+                                                                        jint height) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return;
+    }
+    md_transport_update_host_perf(
+        ctx->transport,
+        capture_encode_us > 0 ? (uint32_t)capture_encode_us : 0u,
+        fps_x10 > 0 ? (uint32_t)fps_x10 : 0u,
+        bitrate_kbps > 0 ? (uint32_t)bitrate_kbps : 0u,
+        (width > 0 && width <= 65535) ? (uint16_t)width : 0u,
+        (height > 0 && height <= 65535) ? (uint16_t)height : 0u,
+        0u,
+        0u);
+    md_jni_release_host_ctx(slot_idx);
+}
+
+JNIEXPORT jobject JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostGetTelemetry(JNIEnv *env,
+                                                                          jclass clazz,
+                                                                          jlong handle) {
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return NULL;
+    }
+    MdTelemetrySnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    md_transport_get_telemetry(ctx->transport, &snap);
+    md_jni_release_host_ctx(slot_idx);
+    return md_jni_build_telemetry(env, &snap);
+}
+
+JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostStop(JNIEnv *env,
+                                                                  jclass clazz,
+                                                                  jlong handle) {
+    (void)env;
+    (void)clazz;
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return;
+    }
+    md_transport_stop(ctx->transport);
+    md_jni_release_host_ctx(slot_idx);
+}
+
+JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostDestroy(JNIEnv *env,
+                                                                     jclass clazz,
+                                                                     jlong handle) {
+    (void)clazz;
+    if (md_jni_in_callback()) {
+        MD_LOGE("Refusing re-entrant nativeHostDestroy from native callback thread");
+        return;
+    }
+    uint32_t idx = 0u;
+    uint64_t gen = 0u;
+    if (!md_jni_decode_host_handle(handle, &idx, &gen)) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_host_table_lock);
+    MdJniHostSlot *slot = &g_host_slots[idx];
+    if (slot->ctx == NULL || slot->closing || slot->generation != gen) {
+        pthread_mutex_unlock(&g_host_table_lock);
+        return;
+    }
+    slot->closing = true;
+    MdJniHostCtx *ctx = slot->ctx;
+    MdTransport *tr = ctx->transport;
+    slot->active_calls++;
+    pthread_mutex_unlock(&g_host_table_lock);
+
+    if (tr != NULL) {
+        md_transport_stop(tr);
+    }
+
+    pthread_mutex_lock(&g_host_table_lock);
+    if (slot->active_calls > 0u) {
+        slot->active_calls--;
+    }
+    while (slot->active_calls > 0u) {
+        pthread_cond_wait(&g_host_table_cv, &g_host_table_lock);
+    }
+    slot->ctx = NULL;
+    slot->closing = false;
+    pthread_mutex_unlock(&g_host_table_lock);
+
+    if (ctx->transport != NULL) {
+        md_transport_stop(ctx->transport);
+        md_transport_destroy(ctx->transport);
+        ctx->transport = NULL;
+    }
+    md_secure_wipe(&ctx->device_store, sizeof(ctx->device_store));
     if (ctx->listener_ref != NULL) {
         (*env)->DeleteGlobalRef(env, ctx->listener_ref);
         ctx->listener_ref = NULL;

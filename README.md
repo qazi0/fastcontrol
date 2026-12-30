@@ -87,8 +87,8 @@ Install and configure fastcontrol on this computer, then verify everything works
    - Check `GET http://127.0.0.1:8787/api/control-panel` with `Authorization: Bearer <token>` and report `screen.available`, `screen.permissions`, `speech.available`, `speech.engine`, and `capabilities`.
 4. Platform setup:
    - macOS:
-     a. Confirm `~/.fastcontrol/fastcontrol`, `~/.fastcontrol/parakeet-ane`, `~/.fastcontrol/freefall_bridge.py`, and `~/.fastcontrol/speech/whisper-cli` exist.
-     b. If `screen.permissions.screenRecording` or `screen.permissions.accessibility` is false, give me the exact path (`~/.fastcontrol/fastcontrol`) to enable in System Settings > Privacy & Security > Screen Recording and Accessibility, wait for me to toggle both on, restart with `launchctl kickstart -k gui/$(id -u)/com.fastcontrol`, and re-verify both are true.
+     a. Confirm `/Applications/FastControl.app` (or `~/Applications/FastControl.app`), `~/.fastcontrol/fastcontrol`, `~/.fastcontrol/parakeet-ane`, `~/.fastcontrol/freefall_bridge.py`, and `~/.fastcontrol/speech/whisper-cli` exist.
+     b. If `screen.permissions.screenRecording` or `screen.permissions.accessibility` is false, tell me to open System Settings > Privacy & Security > Screen & System Audio Recording and Accessibility, click `+`, and select FastControl (`/Applications/FastControl.app`), wait for me to toggle both on, restart with `launchctl kickstart -k gui/$(id -u)/com.fastcontrol`, and re-verify both are true.
      c. Ask if I also want Parakeet Ultra ANE (fast Apple Neural Engine dictation) and/or Freefall (voice-driven Mac desktop actions).
         - For Parakeet Ultra ANE: download `Encoder.mlmodelc/**`, `Preprocessor.mlmodelc/**`, `Decoder.mlmodelc/**`, `JointDecisionv3.mlmodelc/**`, `parakeet_v3_vocab.json`, and `config.json` from `FluidInference/parakeet-tdt-0.6b-v3-coreml` into `~/.fastcontrol/models/parakeet-ultra` using `uvx --from huggingface_hub hf download`, then confirm `~/.fastcontrol/fastcontrol -speech-status` reports `parakeet-ane`.
         - For Freefall: clone `https://github.com/walidboulanouar/freefall` into `~/.fastcontrol/freefall`, run `make brain-only` so `~/.fastcontrol/freefall/.venv/bin/python` exists, help me configure `~/.config/freefall/config.toml` with my provider, restart fastcontrol, and confirm `/api/control-panel` reports `capabilities.freefall: true`.
@@ -102,13 +102,21 @@ Install and configure fastcontrol on this computer, then verify everything works
 
 ## Install On macOS
 
-Requires Apple Silicon and macOS 14.0 (Sonoma) or newer. Install and sign in to Codex, Claude Code, Antigravity, or Grok, then run:
+Requires Apple Silicon and macOS 14.0 (Sonoma) or newer. Install and sign in to Codex, Claude Code, Antigravity, or Grok, then choose either installer:
+
+### Desktop App Installer (DMG)
+
+Download `FastControl_macOS_arm64.dmg` from the [latest GitHub release](https://github.com/qazi0/fastcontrol/releases/latest), drag **FastControl.app** to **Applications**, and open **FastControl** for guided background service setup, macOS permission prompts, and QR phone pairing.
+
+If macOS Gatekeeper blocks the first launch before Apple Developer ID notarization is enabled, open **System Settings > Privacy & Security** and click **Open Anyway** next to FastControl.
+
+### One-Line CLI And Agent Installer
 
 ```sh
 curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash
 ```
 
-The installer downloads the native C17 relay (statically linked against OpenSSL 3 with no Homebrew runtime dependency), `parakeet-ane`, `freefall_bridge.py`, and Metal `whisper-cli`, verifies the SHA-256 checksum, installs the Whisper Base Q5 model (**59,707,625 bytes / 56.94 MiB**), and registers the `com.fastcontrol` LaunchAgent.
+The CLI installer downloads and installs `FastControl.app` into `/Applications/FastControl.app` (falling back to `~/Applications/FastControl.app` if `/Applications` is not writable) with zero browser quarantine, symlinks `~/.fastcontrol/fastcontrol`, `parakeet-ane`, and `freefall_bridge.py` into the app bundle, installs Metal `whisper-cli`, verifies the SHA-256 checksum, installs the Whisper Base Q5 model (**59,707,625 bytes / 56.94 MiB**), and registers the `com.fastcontrol` LaunchAgent.
 
 To defer the Whisper download:
 
@@ -116,7 +124,7 @@ To defer the Whisper download:
 curl -fsSL https://github.com/qazi0/fastcontrol/releases/latest/download/install.sh | bash -s -- --skip-speech
 ```
 
-For Live Screen streaming and mouse/keyboard control on macOS, grant **Screen Recording** and **Accessibility** in **System Settings > Privacy & Security** to `~/.fastcontrol/fastcontrol` (or `/Applications/FastControl.app` if running as an app bundle), then restart the LaunchAgent:
+For Live Screen streaming and mouse/keyboard control on macOS, grant **Screen & System Audio Recording** and **Accessibility** in **System Settings > Privacy & Security** to **FastControl** (`/Applications/FastControl.app`), then restart the LaunchAgent:
 
 ```sh
 launchctl kickstart -k "gui/$(id -u)/com.fastcontrol"

@@ -330,7 +330,7 @@ function cleanBoardPreviewLine(rawText) {
     s = s.replace(/^\[(?:done|blocked|wip|status|update|note)\]\s*/i, "");
     s = s.replace(/^#+\s+/, "");
     s = s.replace(/^[-*]\s+/, "");
-    s = s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
+    s = typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(s) : s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
     s = s.replace(/\s+/g, " ").trim();
     if (s) return s;
   }
@@ -843,7 +843,8 @@ function renderSwarmHeader() {
   const fallbackTitle = (typeof cleanThreadText === "function"
     ? (cleanThreadText(threadInfo?.displayTitle) || cleanThreadText(S.meta?.title) || cleanThreadText(threadInfo?.title))
     : (threadInfo?.title || S.meta?.title)) || "Swarm";
-  titleEl.textContent = data?.title || fallbackTitle || "Swarm";
+  const rawSwarmTitle = data?.title || fallbackTitle || "Swarm";
+  titleEl.textContent = (typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(rawSwarmTitle) : rawSwarmTitle) || "Swarm";
 
   if (!data) {
     subEl.innerHTML = "";
@@ -973,10 +974,11 @@ function overviewTaskRowHTML(task, colorMap) {
   const slot = memberColorSlot(task.name, colorMap);
   const canOpen = Boolean(task.member?.conversationId);
   const badge = `<span class="swarm-worker-pill" data-sw-c="${slot}">${swarmAvatarSVG(task.name, slot, 18)}<span class="swarm-worker-pill-name">${esc(task.name)}</span></span>`;
+  const pInline = (v) => (typeof renderPreviewInline === "function" ? renderPreviewInline(v) : esc(v));
   const inner = `${taskStatusMarkHTML(task.status)}
     <div class="swarm-task-copy">
-      <div class="swarm-task-title">${esc(task.title)}</div>
-      ${task.summary ? `<div class="swarm-task-sub">${esc(task.summary)}</div>` : ""}
+      <div class="swarm-task-title">${pInline(task.title)}</div>
+      ${task.summary ? `<div class="swarm-task-sub">${pInline(task.summary)}</div>` : ""}
     </div>
     ${badge}`;
   if (canOpen) {
@@ -1005,15 +1007,16 @@ function overviewThreadCardHTML(th, derived) {
       }).join("")}</div>`
     : "";
 
+  const pInline = (v) => (typeof renderPreviewInline === "function" ? renderPreviewInline(v) : esc(v));
   return `<div class="swarm-thread-card${expanded ? " open" : ""}">
     <button type="button" class="swarm-thread-head" data-swarm-toggle-thread="${esc(th.id)}" aria-expanded="${expanded ? "true" : "false"}">
       <div class="swarm-thread-copy">
         <div class="swarm-thread-top">
           <span class="swarm-thread-dot ${dotCls}" aria-hidden="true"></span>
-          <span class="swarm-thread-title">${esc(th.title || th.id)}</span>
+          <span class="swarm-thread-title">${pInline(th.title || th.id)}</span>
           <span class="swarm-thread-state ${dotCls}">${stateLabel}</span>
         </div>
-        ${th.goal ? `<div class="swarm-thread-goal">${esc(th.goal)}</div>` : ""}
+        ${th.goal ? `<div class="swarm-thread-goal">${pInline(th.goal)}</div>` : ""}
       </div>
       <div class="swarm-thread-prog">
         ${th.total > 0 ? `<span class="swarm-prog-bar" aria-hidden="true"><span class="swarm-prog-fill ${dotCls}" style="width:${pct}%"></span></span><span class="swarm-prog-n">${th.done}/${th.total}</span>` : ""}
@@ -1030,9 +1033,10 @@ function renderOverviewHTML(data, derived) {
 
   // 1. Compact Goal Card (zero eyebrow label, single crisp surface)
   if (plan?.goal && (plan.goal.title || plan.goal.line)) {
+    const pInline = (v) => (typeof renderPreviewInline === "function" ? renderPreviewInline(v) : esc(v));
     html += `<section class="swarm-goal-card">
-      ${plan.goal.title ? `<h2 class="swarm-goal-title">${esc(plan.goal.title)}</h2>` : ""}
-      ${plan.goal.line ? `<p class="swarm-goal-line">${esc(plan.goal.line)}</p>` : ""}
+      ${plan.goal.title ? `<h2 class="swarm-goal-title">${pInline(plan.goal.title)}</h2>` : ""}
+      ${plan.goal.line ? `<p class="swarm-goal-line">${pInline(plan.goal.line)}</p>` : ""}
     </section>`;
   }
 
@@ -1231,7 +1235,7 @@ function memberRowHTML(member, derived) {
   const metaHTML = (modelLabel || unreadHTML)
     ? `<div class="swarm-member-meta">${modelLabel ? `<span class="swarm-model">${esc(modelLabel)}</span>` : ""}${unreadHTML}</div>`
     : "";
-  const activityHTML = summary ? `<div class="swarm-row-activity">${esc(summary)}</div>` : "";
+  const activityHTML = summary ? `<div class="swarm-row-activity">${typeof renderPreviewInline === "function" ? renderPreviewInline(summary) : esc(summary)}</div>` : "";
   const steerHTML = !member.killed && member.name
     ? `<button type="button" class="swarm-steer-btn" data-swarm-steer="${esc(member.name)}" aria-label="Steer ${esc(member.name)}">Steer</button>`
     : "";
@@ -1488,8 +1492,8 @@ function renderGraphHTML(data, derived) {
         <div class="swarm-insp-meta">${selModel ? `<span>${esc(selModel)}</span>` : ""}<span>Sent ${sentN}</span><span>Tagged ${recvN}</span></div>
       </div>
     </div>
-    ${selTask?.title ? `<div class="swarm-insp-task">${esc(selTask.title)}</div>` : ""}
-    ${selPreview ? `<div class="swarm-insp-sub">${esc(selPreview)}</div>` : ""}
+    ${selTask?.title ? `<div class="swarm-insp-task">${typeof renderPreviewInline === "function" ? renderPreviewInline(selTask.title) : esc(selTask.title)}</div>` : ""}
+    ${selPreview ? `<div class="swarm-insp-sub">${typeof renderPreviewInline === "function" ? renderPreviewInline(selPreview) : esc(selPreview)}</div>` : ""}
     <div class="swarm-insp-actions">
       ${selMember.conversationId ? `<button type="button" class="swarm-insp-btn primary" data-swarm-open="${esc(selMember.conversationId)}" data-swarm-member="${esc(selMember.name)}">Open Chat</button>` : ""}
       ${!selMember.killed ? `<button type="button" class="swarm-insp-btn" data-swarm-steer="${esc(selMember.name)}">Steer</button>` : ""}
@@ -1512,7 +1516,7 @@ function renderGraphHTML(data, derived) {
               ${recips.length ? `<span class="swarm-post-arrow" aria-hidden="true">→</span>${recips.map((r) => `<span class="swarm-at static" data-sw-c="${memberColorSlot(r, derived.colorMap)}">@${esc(r)}</span>`).join("")}` : ""}
               <span class="swarm-handoff-seq">#${p.seq}</span>
             </div>
-            ${line ? `<div class="swarm-handoff-line">${esc(line)}</div>` : ""}
+            ${line ? `<div class="swarm-handoff-line">${typeof renderPreviewInline === "function" ? renderPreviewInline(line) : esc(line)}</div>` : ""}
           </button>`;
         }).join("")}</div>
       </section>`

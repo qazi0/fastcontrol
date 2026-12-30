@@ -31,7 +31,8 @@ window.nativeGroupRow = group => {
   if (typeof group.count === "number" && group.count > 0) bits.push(`<span>${group.count} ${group.count === 1 ? "Chat" : "Chats"}</span>`);
   if (multi || !bits.length) bits.push(`<span>${esc(serverName(group.server))}</span>`);
   const when = group.recency ? `<span class="when">${ago(group.recency)}</span>` : "";
-  return `<button class="row proj" data-native-group="${esc(group.id)}" data-server="${esc(group.server)}" data-group-provider="${esc(group.provider || S.provider)}">${I.folder}<span class="main"><span class="t">${esc(group.name)}</span><span class="s">${bits.join("")}</span></span>${when}<span class="row-chev">${I.chev}</span></button>`;
+  const nameHTML = typeof renderPreviewInline === "function" ? renderPreviewInline(group.name) : esc(group.name);
+  return `<button class="row proj" data-native-group="${esc(group.id)}" data-server="${esc(group.server)}" data-group-provider="${esc(group.provider || S.provider)}">${I.folder}<span class="main"><span class="t">${nameHTML}</span><span class="s">${bits.join("")}</span></span>${when}<span class="row-chev">${I.chev}</span></button>`;
 };
 
 function renderSubsessionRow(parent, agent, provider) {
@@ -49,10 +50,11 @@ function renderSubsessionRow(parent, agent, provider) {
     : (agent.running
       ? `<span class="badge run"><span class="dot" aria-hidden="true"></span>${esc(status)}</span>`
       : "");
-  const detailHTML = detail ? `<span class="msg">${esc(detail)}</span>` : "";
+  const labelHTML = typeof renderPreviewInline === "function" ? renderPreviewInline(label) : esc(label);
+  const detailHTML = detail ? `<span class="msg">${typeof renderPreviewInline === "function" ? renderPreviewInline(detail) : esc(detail)}</span>` : "";
   const subHTML = (statusHTML || detailHTML) ? `<div class="s">${statusHTML}${detailHTML}</div>` : "";
   const whenHTML = agent.recency ? `<span class="when">${ago(agent.recency)}</span>` : "";
-  return `<button type="button" class="row subsession-row" data-tree-agent="${esc(agent.id)}" data-tree-parent="${esc(parent.id)}" data-tree-server="${esc(parent.sid)}" data-tree-provider="${esc(provider)}">${agent.kind === "command" ? I.term : I.agent}<div class="main"><div class="t">${esc(label)}</div>${subHTML}</div><span class="subsession-meta">${whenHTML}${I.chev}</span></button>`;
+  return `<button type="button" class="row subsession-row" data-tree-agent="${esc(agent.id)}" data-tree-parent="${esc(parent.id)}" data-tree-server="${esc(parent.sid)}" data-tree-provider="${esc(provider)}">${agent.kind === "command" ? I.term : I.agent}<div class="main"><div class="t">${labelHTML}</div>${subHTML}</div><span class="subsession-meta">${whenHTML}${I.chev}</span></button>`;
 }
 window.renderSubsessionRow = renderSubsessionRow;
 

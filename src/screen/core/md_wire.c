@@ -729,6 +729,94 @@ MdStatus md_input_decode_focus_window(const uint8_t *in, size_t len, MdFocusWind
     return MD_OK;
 }
 
+MdStatus md_input_encode_android_action(const MdAndroidActionCmd *cmd,
+                                        uint8_t *out,
+                                        size_t cap,
+                                        size_t *out_len) {
+    if (!cmd || !out || !out_len) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (cmd->action_id < (uint8_t)MD_ANDROID_ACTION_BACK ||
+        cmd->action_id > (uint8_t)MD_ANDROID_ACTION_NOTIFICATIONS) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (cmd->action_id == (uint8_t)MD_ANDROID_ACTION_SCREEN_OFF &&
+        cmd->arg > MD_ANDROID_SCREEN_TOGGLE) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (cap < MD_ANDROID_ACTION_WIRE_LEN) {
+        return MD_ERR_BUFFER_TOO_SMALL;
+    }
+    out[0u] = cmd->action_id;
+    out[1u] = cmd->arg;
+    *out_len = MD_ANDROID_ACTION_WIRE_LEN;
+    return MD_OK;
+}
+
+MdStatus md_input_decode_android_action(const uint8_t *in,
+                                        size_t len,
+                                        MdAndroidActionCmd *cmd) {
+    if (!in || !cmd) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (len != MD_ANDROID_ACTION_WIRE_LEN) {
+        return MD_ERR_PROTOCOL;
+    }
+    uint8_t action_id = in[0u];
+    uint8_t arg = in[1u];
+    if (action_id < (uint8_t)MD_ANDROID_ACTION_BACK ||
+        action_id > (uint8_t)MD_ANDROID_ACTION_NOTIFICATIONS) {
+        return MD_ERR_PROTOCOL;
+    }
+    if (action_id == (uint8_t)MD_ANDROID_ACTION_SCREEN_OFF &&
+        arg > MD_ANDROID_SCREEN_TOGGLE) {
+        return MD_ERR_PROTOCOL;
+    }
+    cmd->action_id = action_id;
+    cmd->arg = arg;
+    return MD_OK;
+}
+
+MdStatus md_input_encode_android_state(const MdAndroidStateMsg *state,
+                                       uint8_t *out,
+                                       size_t cap,
+                                       size_t *out_len) {
+    if (!state || !out || !out_len) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (state->capture_mode > MD_ANDROID_CAPTURE_TIER2) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (cap < MD_ANDROID_STATE_WIRE_LEN) {
+        return MD_ERR_BUFFER_TOO_SMALL;
+    }
+    out[0u] = state->screen_off ? 1u : 0u;
+    out[1u] = state->capture_mode;
+    out[2u] = state->locked ? 1u : 0u;
+    out[3u] = 0u;
+    *out_len = MD_ANDROID_STATE_WIRE_LEN;
+    return MD_OK;
+}
+
+MdStatus md_input_decode_android_state(const uint8_t *in,
+                                       size_t len,
+                                       MdAndroidStateMsg *state) {
+    if (!in || !state) {
+        return MD_ERR_INVALID_ARG;
+    }
+    if (len != MD_ANDROID_STATE_WIRE_LEN) {
+        return MD_ERR_PROTOCOL;
+    }
+    if (in[1u] > MD_ANDROID_CAPTURE_TIER2) {
+        return MD_ERR_PROTOCOL;
+    }
+    state->screen_off = in[0u] ? 1u : 0u;
+    state->capture_mode = in[1u];
+    state->locked = in[2u] ? 1u : 0u;
+    state->reserved = in[3u];
+    return MD_OK;
+}
+
 /* ---- Agent & Window list codecs (md_agent.h) ---- */
 
 MdStatus md_agent_encode_window_list(const MdWindowList *list,

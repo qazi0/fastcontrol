@@ -35,7 +35,7 @@
 extern "C" {
 #endif
 
-#define RELAY_VERSION_STR "1.0.0-c17"
+#define RELAY_VERSION_STR "0.8.0"
 #define DEFAULT_PORT 8787
 #define DEFAULT_SCREEN_PORT 47910
 #define MAX_WS_MSG_BYTES (1024u * 1024u)

@@ -6,6 +6,7 @@
  */
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
@@ -16,12 +17,16 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <climits>
 #include <dns_sd.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <netinet/in.h>
 #include <openssl/evp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <sys/socket.h>
 #include <sys/spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -115,6 +120,520 @@ static void ensure_fc_dir(const char *home_dir) {
 }
 
 /* =========================================================================
+ * macOS First-Launch Self-Setup & Onboarding Helpers
+ * ========================================================================= */
+
+static const char *kFcLaunchAgentLabel = "com.fastcontrol";
+
+static NSString *fc_resolve_realpath_ns(NSString *path) {
+    if (path.length == 0) return @"";
+    char resolved[PATH_MAX];
+    if (realpath(path.UTF8String, resolved) != NULL) {
+        return [NSString stringWithUTF8String:resolved];
+    }
+    return [path stringByStandardizingPath];
+}
+
+static bool fc_paths_match_ns(NSString *a, NSString *b) {
+    if (a.length == 0 || b.length == 0) return false;
+    NSString *sa = [a stringByStandardizingPath];
+    NSString *sb = [b stringByStandardizingPath];
+    if ([sa isEqualToString:sb]) return true;
+    NSString *ra = fc_resolve_realpath_ns(sa);
+    NSString *rb = fc_resolve_realpath_ns(sb);
+    return ra.length > 0 && [ra isEqualToString:rb];
+}
+
+static void fc_detect_mac_app_paths(const char *home_dir,
+                                    const char *bundle_path_override,
+                                    const char *exec_path_override,
+                                    NSString * __autoreleasing *out_bundle,
+                                    NSString * __autoreleasing *out_exec,
+                                    NSString * __autoreleasing *out_app_path,
+                                    bool *out_in_apps,
+                                    bool *out_in_ro_vol) {
+    NSString *bundlePath = nil;
+    if (bundle_path_override && bundle_path_override[0]) {
+        bundlePath = [[NSString stringWithUTF8String:bundle_path_override] stringByStandardizingPath];
+    } else {
+        bundlePath = [[[NSBundle mainBundle] bundlePath] stringByStandardizingPath];
+    }
+    if (!bundlePath) bundlePath = @"";
+
+    BOOL isAppBundle = [bundlePath hasSuffix:@".app"];
+    NSString *execPath = nil;
+    if (exec_path_override && exec_path_override[0]) {
+        execPath = [[NSString stringWithUTF8String:exec_path_override] stringByStandardizingPath];
+    } else if (isAppBundle) {
+        execPath = [bundlePath stringByAppendingPathComponent:@"Contents/MacOS/fastcontrol"];
+    } else {
+        char exe_buf[PATH_MAX];
+        uint32_t exe_sz = (uint32_t)sizeof(exe_buf);
+        if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0) {
+            execPath = fc_resolve_realpath_ns([NSString stringWithUTF8String:exe_buf]);
+        }
+    }
+    if (!execPath) execPath = @"";
+
+    NSString *appPath = isAppBundle ? bundlePath : execPath;
+    bool inRoVol = ([bundlePath hasPrefix:@"/Volumes/"] ||
+                    [execPath hasPrefix:@"/Volumes/"] ||
+                    [bundlePath containsString:@"/AppTranslocation/"] ||
+                    [execPath containsString:@"/AppTranslocation/"]);
+
+    bool inApps = false;
+    if (isAppBundle && !inRoVol) {
+        if (fc_paths_match_ns(bundlePath, @"/Applications/FastControl.app")) {
+            inApps = true;
+        } else if (home_dir && home_dir[0]) {
+            NSString *homeNs = [[NSString stringWithUTF8String:home_dir] stringByStandardizingPath];
+            NSString *userApp = [homeNs stringByAppendingPathComponent:@"Applications/FastControl.app"];
+            if (fc_paths_match_ns(bundlePath, userApp)) {
+                inApps = true;
+            }
+        }
+    }
+
+    if (out_bundle) *out_bundle = bundlePath;
+    if (out_exec) *out_exec = execPath;
+    if (out_app_path) *out_app_path = appPath;
+    if (out_in_apps) *out_in_apps = inApps;
+    if (out_in_ro_vol) *out_in_ro_vol = inRoVol;
+}
+
+static bool fc_atomic_symlink_if_needed(const char *target,
+                                        const char *link_path,
+                                        bool replace_existing) {
+    if (!target || !target[0] || !link_path || !link_path[0]) return false;
+    if (access(target, F_OK) != 0) return false;
+
+    struct stat st;
+    if (lstat(link_path, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            return false;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            char cur[PATH_MAX];
+            ssize_t n = readlink(link_path, cur, sizeof(cur) - 1u);
+            if (n > 0) {
+                cur[(size_t)n] = '\0';
+                if (std::strcmp(cur, target) == 0) {
+                    return true;
+                }
+            }
+            if (!replace_existing && access(link_path, F_OK) == 0) {
+                return true;
+            }
+        } else if (!replace_existing) {
+            return true;
+        }
+    }
+
+    char tmp_path[PATH_MAX];
+    std::snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", link_path, (int)getpid());
+    (void)unlink(tmp_path);
+    if (symlink(target, tmp_path) != 0) {
+        return false;
+    }
+    if (rename(tmp_path, link_path) != 0) {
+        (void)unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+static bool fc_local_port_listening(int port) {
+    if (port <= 0 || port > 65535) return false;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    bool listening = false;
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (rc == 0) {
+        listening = true;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 50) > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+            int so_err = 0;
+            socklen_t len = (socklen_t)sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                listening = true;
+            }
+        }
+    }
+    close(fd);
+    return listening;
+}
+
+static bool fc_launchctl_is_loaded(void) {
+    char target[128];
+    std::snprintf(target, sizeof(target), "gui/%u/%s", (unsigned int)getuid(), kFcLaunchAgentLabel);
+    char *argv[] = {
+        (char *)"/bin/launchctl",
+        (char *)"print",
+        target,
+        NULL
+    };
+    char out[256];
+    size_t len = 0u;
+    int exit_code = -1;
+    MdStatus st = md_macos_run_tool_bounded_merged("/bin/launchctl",
+                                                   argv,
+                                                   1500u,
+                                                   out,
+                                                   sizeof(out),
+                                                   &len,
+                                                   &exit_code);
+    return (st == MD_OK && exit_code == 0);
+}
+
+static bool fc_launchctl_bootstrap_plist(const char *plist_path, bool force_reload) {
+    if (!plist_path || !plist_path[0] || access(plist_path, R_OK) != 0) return false;
+    char domain[64];
+    char target[128];
+    std::snprintf(domain, sizeof(domain), "gui/%u", (unsigned int)getuid());
+    std::snprintf(target, sizeof(target), "%s/%s", domain, kFcLaunchAgentLabel);
+
+    if (force_reload && fc_launchctl_is_loaded()) {
+        char *bout_argv[] = {
+            (char *)"/bin/launchctl",
+            (char *)"bootout",
+            target,
+            NULL
+        };
+        char out[256];
+        size_t len = 0u;
+        int exit_code = -1;
+        (void)md_macos_run_tool_bounded_merged("/bin/launchctl",
+                                               bout_argv,
+                                               2000u,
+                                               out,
+                                               sizeof(out),
+                                               &len,
+                                               &exit_code);
+        for (int i = 0; i < 15; ++i) {
+            if (!fc_launchctl_is_loaded()) break;
+            usleep(100000);
+        }
+    }
+
+    char *boot_argv[] = {
+        (char *)"/bin/launchctl",
+        (char *)"bootstrap",
+        domain,
+        (char *)plist_path,
+        NULL
+    };
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        char out[256];
+        size_t len = 0u;
+        int exit_code = -1;
+        MdStatus st = md_macos_run_tool_bounded_merged("/bin/launchctl",
+                                                       boot_argv,
+                                                       2500u,
+                                                       out,
+                                                       sizeof(out),
+                                                       &len,
+                                                       &exit_code);
+        if (st == MD_OK && exit_code == 0) {
+            return true;
+        }
+        if (fc_launchctl_is_loaded()) {
+            return true;
+        }
+        usleep(200000);
+    }
+    return fc_launchctl_is_loaded();
+}
+
+static bool fc_launchctl_kickstart_daemon(const char *plist_path) {
+    char target[128];
+    std::snprintf(target, sizeof(target), "gui/%u/%s", (unsigned int)getuid(), kFcLaunchAgentLabel);
+    if (!fc_launchctl_is_loaded()) {
+        return fc_launchctl_bootstrap_plist(plist_path, false);
+    }
+    char *ks_argv[] = {
+        (char *)"/bin/launchctl",
+        (char *)"kickstart",
+        (char *)"-k",
+        target,
+        NULL
+    };
+    char out[256];
+    size_t len = 0u;
+    int exit_code = -1;
+    MdStatus st = md_macos_run_tool_bounded_merged("/bin/launchctl",
+                                                   ks_argv,
+                                                   2500u,
+                                                   out,
+                                                   sizeof(out),
+                                                   &len,
+                                                   &exit_code);
+    return (st == MD_OK && exit_code == 0);
+}
+
+extern "C" bool fc_macos_ensure_self_setup_fs(const char *home_dir,
+                                              const char *bundle_path_override,
+                                              const char *exec_path_override,
+                                              FcMacSelfSetupResult *out_res) {
+    @autoreleasepool {
+        FcMacSelfSetupResult res;
+        std::memset(&res, 0, sizeof(res));
+        if (!home_dir || !home_dir[0]) {
+            if (out_res) *out_res = res;
+            return false;
+        }
+
+        ensure_fc_dir(home_dir);
+
+        NSString *bundlePath = nil;
+        NSString *execPath = nil;
+        NSString *appPath = nil;
+        bool inApps = false;
+        bool inRoVol = false;
+        fc_detect_mac_app_paths(home_dir,
+                                bundle_path_override,
+                                exec_path_override,
+                                &bundlePath,
+                                &execPath,
+                                &appPath,
+                                &inApps,
+                                &inRoVol);
+
+        res.in_applications = inApps;
+        res.in_read_only_volume = inRoVol;
+        std::snprintf(res.app_path, sizeof(res.app_path), "%s", appPath.UTF8String);
+
+        char cli_link[PATH_MAX];
+        std::snprintf(cli_link, sizeof(cli_link), "%s/.fastcontrol/fastcontrol", home_dir);
+
+        char plist_path[PATH_MAX];
+        std::snprintf(plist_path, sizeof(plist_path),
+                      "%s/Library/LaunchAgents/%s.plist", home_dir, kFcLaunchAgentLabel);
+        std::snprintf(res.plist_path, sizeof(res.plist_path), "%s", plist_path);
+
+        if (inRoVol) {
+            res.cli_symlink_ready = (access(cli_link, X_OK) == 0);
+            res.plist_ready = false;
+            if (out_res) *out_res = res;
+            return true;
+        }
+
+        const char *exec_c = execPath.UTF8String;
+        if (exec_c && exec_c[0] && access(exec_c, X_OK) == 0) {
+            (void)fc_atomic_symlink_if_needed(exec_c, cli_link, inApps);
+
+            if ([bundlePath hasSuffix:@".app"]) {
+                NSString *parakeetSrc =
+                    [bundlePath stringByAppendingPathComponent:@"Contents/MacOS/parakeet-ane"];
+                char parakeet_link[PATH_MAX];
+                std::snprintf(parakeet_link, sizeof(parakeet_link),
+                              "%s/.fastcontrol/parakeet-ane", home_dir);
+                if (access(parakeetSrc.UTF8String, X_OK) == 0) {
+                    (void)fc_atomic_symlink_if_needed(parakeetSrc.UTF8String, parakeet_link, inApps);
+                }
+
+                NSString *freefallSrc =
+                    [bundlePath stringByAppendingPathComponent:@"Contents/Resources/freefall_bridge.py"];
+                char freefall_link[PATH_MAX];
+                std::snprintf(freefall_link, sizeof(freefall_link),
+                              "%s/.fastcontrol/freefall_bridge.py", home_dir);
+                if (access(freefallSrc.UTF8String, F_OK) == 0) {
+                    (void)fc_atomic_symlink_if_needed(freefallSrc.UTF8String, freefall_link, inApps);
+                }
+            }
+
+            char lib_dir[PATH_MAX];
+            char la_dir[PATH_MAX];
+            std::snprintf(lib_dir, sizeof(lib_dir), "%s/Library", home_dir);
+            std::snprintf(la_dir, sizeof(la_dir), "%s/Library/LaunchAgents", home_dir);
+            struct stat dst;
+            if (stat(lib_dir, &dst) != 0) (void)mkdir(lib_dir, 0755);
+            if (stat(la_dir, &dst) != 0) (void)mkdir(la_dir, 0755);
+
+            bool validExistingPlist = false;
+            struct stat pst;
+            if (lstat(plist_path, &pst) == 0 && S_ISREG(pst.st_mode)) {
+                uint8_t *raw = NULL;
+                size_t raw_len = 0u;
+                if (read_file_bounded(plist_path, 65536u, &raw, &raw_len) && raw) {
+                    NSData *pdata = [NSData dataWithBytes:raw length:raw_len];
+                    std::free(raw);
+                    id plistObj = [NSPropertyListSerialization propertyListWithData:pdata
+                                                                            options:NSPropertyListImmutable
+                                                                             format:NULL
+                                                                              error:nil];
+                    if ([plistObj isKindOfClass:[NSDictionary class]]) {
+                        NSDictionary *dict = (NSDictionary *)plistObj;
+                        id pa = dict[@"ProgramArguments"];
+                        if ([pa isKindOfClass:[NSArray class]] && [(NSArray *)pa count] > 0) {
+                            id p0 = [(NSArray *)pa objectAtIndex:0];
+                            if ([p0 isKindOfClass:[NSString class]] && [(NSString *)p0 length] > 0) {
+                                if (access([(NSString *)p0 UTF8String], X_OK) == 0) {
+                                    validExistingPlist = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (lstat(plist_path, &pst) == 0 && S_ISLNK(pst.st_mode)) {
+                /* Never overwrite a symlinked LaunchAgent plist. */
+                validExistingPlist = true;
+            }
+
+            if (validExistingPlist) {
+                res.plist_ready = true;
+            } else {
+                NSString *logPath = [NSString stringWithFormat:@"%s/.fastcontrol/relay.log", home_dir];
+                NSDictionary *plistDict = @{
+                    @"Label" : [NSString stringWithUTF8String:kFcLaunchAgentLabel],
+                    @"ProcessType" : @"Interactive",
+                    @"ProgramArguments" : @[
+                        execPath,
+                        @"-no-qr",
+                        @"-bind",
+                        @"auto",
+                        @"-tls"
+                    ],
+                    @"RunAtLoad" : @YES,
+                    @"KeepAlive" : @YES,
+                    @"StandardOutPath" : logPath,
+                    @"StandardErrorPath" : logPath
+                };
+                NSData *xmlData =
+                    [NSPropertyListSerialization dataWithPropertyList:plistDict
+                                                               format:NSPropertyListXMLFormat_v1_0
+                                                              options:0
+                                                                error:nil];
+                if (xmlData.length > 0 &&
+                    write_file_atomic(plist_path, xmlData.bytes, xmlData.length, 0644u)) {
+                    res.plist_written = true;
+                    res.plist_ready = true;
+                }
+            }
+        }
+
+        res.cli_symlink_ready = (access(cli_link, X_OK) == 0);
+        if (out_res) *out_res = res;
+        return true;
+    }
+}
+
+static NSDictionary *fc_build_onboarding_state_dict(const char *home_dir,
+                                                    bool daemon_running,
+                                                    bool daemon_has_perms,
+                                                    bool daemon_screen_recording,
+                                                    bool daemon_accessibility,
+                                                    bool screen_rec_requested,
+                                                    NSString *pair_link,
+                                                    NSString *pair_code,
+                                                    NSString *pair_code_formatted,
+                                                    int pair_code_expires_in,
+                                                    const char *bundle_path_override,
+                                                    const char *exec_path_override) {
+    NSString *bundlePath = nil;
+    NSString *execPath = nil;
+    NSString *appPath = nil;
+    bool inApps = false;
+    bool inRoVol = false;
+    fc_detect_mac_app_paths(home_dir,
+                            bundle_path_override,
+                            exec_path_override,
+                            &bundlePath,
+                            &execPath,
+                            &appPath,
+                            &inApps,
+                            &inRoVol);
+
+    bool cliReady = false;
+    if (home_dir && home_dir[0]) {
+        char cli_link[PATH_MAX];
+        std::snprintf(cli_link, sizeof(cli_link), "%s/.fastcontrol/fastcontrol", home_dir);
+        cliReady = (access(cli_link, X_OK) == 0);
+    }
+
+    bool appScreenRec = CGPreflightScreenCaptureAccess() ? true : false;
+    bool appAx = AXIsProcessTrusted() ? true : false;
+    bool effScreenRec = daemon_has_perms ? (appScreenRec || daemon_screen_recording) : appScreenRec;
+    bool effAx = daemon_has_perms ? (appAx || daemon_accessibility) : appAx;
+    bool needsRestartForScreen =
+        (daemon_running && daemon_has_perms && !daemon_screen_recording &&
+         (appScreenRec || screen_rec_requested));
+
+    int clampedExpires = pair_code_expires_in > 0 ? pair_code_expires_in : 0;
+    NSString *effectiveCode = (clampedExpires > 0 && pair_code.length > 0) ? pair_code : @"";
+    NSString *effectiveFmt =
+        (clampedExpires > 0 && pair_code_formatted.length > 0) ? pair_code_formatted : @"";
+
+    return @{
+        @"inApplications" : @(inApps),
+        @"inReadOnlyVolume" : @(inRoVol),
+        @"appPath" : appPath ?: @"",
+        @"daemonRunning" : @(daemon_running),
+        @"screenRecording" : @(effScreenRec),
+        @"accessibility" : @(effAx),
+        @"needsRestartForScreen" : @(needsRestartForScreen),
+        @"cliSymlinkReady" : @(cliReady),
+        @"pairLink" : pair_link ?: @"",
+        @"pairCode" : effectiveCode,
+        @"pairCodeFormatted" : effectiveFmt,
+        @"pairCodeExpiresIn" : @(clampedExpires)
+    };
+}
+
+extern "C" bool fc_macos_build_onboarding_state_json(const char *home_dir,
+                                                     bool daemon_running,
+                                                     bool daemon_has_perms,
+                                                     bool daemon_screen_recording,
+                                                     bool daemon_accessibility,
+                                                     bool screen_rec_requested,
+                                                     const char *pair_link,
+                                                     const char *pair_code,
+                                                     const char *pair_code_formatted,
+                                                     int pair_code_expires_in,
+                                                     const char *bundle_path_override,
+                                                     const char *exec_path_override,
+                                                     char *out_json,
+                                                     size_t out_cap) {
+    @autoreleasepool {
+        if (!out_json || out_cap < 3u) return false;
+        NSDictionary *dict = fc_build_onboarding_state_dict(
+            home_dir,
+            daemon_running,
+            daemon_has_perms,
+            daemon_screen_recording,
+            daemon_accessibility,
+            screen_rec_requested,
+            pair_link ? [NSString stringWithUTF8String:pair_link] : @"",
+            pair_code ? [NSString stringWithUTF8String:pair_code] : @"",
+            pair_code_formatted ? [NSString stringWithUTF8String:pair_code_formatted] : @"",
+            pair_code_expires_in,
+            bundle_path_override,
+            exec_path_override);
+        NSString *json = json_encode_ns(dict, nil);
+        if (!json) return false;
+        const char *utf8 = json.UTF8String;
+        if (!utf8) return false;
+        size_t len = std::strlen(utf8);
+        if (len + 1u > out_cap) return false;
+        std::memcpy(out_json, utf8, len + 1u);
+        return true;
+    }
+}
+
+/* =========================================================================
  * WKURLSchemeHandler Serving Embedded web/ Assets From webfs_lookup
  * ========================================================================= */
 
@@ -181,6 +700,7 @@ struct FcDiscoveredRelay {
     std::string ip_v4;
     std::string fp12;
     std::string txt_host;
+    std::string platform;
     bool use_tls;
     bool has_screen;
     bool has_voice;
@@ -236,6 +756,7 @@ struct FcDiscoveredRelay {
                                           NSWindowDelegate,
                                           WKScriptMessageHandler,
                                           WKNavigationDelegate,
+                                          WKUIDelegate,
                                           NSURLSessionDelegate,
                                           NSURLSessionWebSocketDelegate> {
     Hub *_hub;
@@ -264,7 +785,22 @@ struct FcDiscoveredRelay {
 
     NSURLSession *_netSession;
     NSURLSession *_wsSession;
+    NSURLSession *_onboardingSession;
     NSMutableDictionary<NSString *, FcNativeWsEntry *> *_wsTasks;
+
+    /* First-launch self-setup & onboarding state (main-thread cached, probed on serial queue). */
+    dispatch_queue_t _onboardingQueue;
+    std::atomic<bool> _onboardingRefreshInFlight;
+    BOOL _onboardingDismissed;
+    BOOL _screenRecordingRequested;
+    BOOL _cachedDaemonRunning;
+    BOOL _cachedHasDaemonPerms;
+    BOOL _cachedDaemonScreenRec;
+    BOOL _cachedDaemonAccessibility;
+    NSString *_cachedLivePairLink;
+    NSString *_cachedPairCode;
+    NSString *_cachedPairCodeFormatted;
+    uint64_t _cachedPairCodeExpiresAtMs;
 
     /* Bonjour discovery on serial GCD queue (0.0% idle CPU). */
     dispatch_queue_t _bonjourQueue;
@@ -299,13 +835,17 @@ static void parse_txt_record(const unsigned char *txt,
     };
     item->fp12 = readKey("fp");
     item->txt_host = readKey("host");
+    std::string plat = readKey("platform");
+    if (plat.empty()) plat = readKey("plat");
+    item->platform = plat;
     std::string tls = readKey("tls");
     item->use_tls = (tls == "1" || tls == "true");
     std::string scr = readKey("screen");
     item->has_screen = (scr == "1" || scr == "true");
     std::string vc = readKey("voice");
     item->has_voice = (vc == "1" || vc == "true");
-    std::string up = readKey("udp");
+    std::string up = readKey("udp_port");
+    if (up.empty()) up = readKey("udp");
     if (!up.empty()) {
         long p = std::strtol(up.c_str(), NULL, 10);
         if (p > 0 && p <= 65535) item->udp_port = (uint16_t)p;
@@ -415,11 +955,14 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "  let discoveredJson = JSON.stringify(init.discovered || []);\n"
 "  let pendingIntentJson = init.pendingIntent ? JSON.stringify(init.pendingIntent) : '';\n"
 "  let screenStateJson = JSON.stringify(init.screenState || { covered: false, phase: 'idle' });\n"
+"  let localServerIdVal = init.localServerId || 'this-mac';\n"
+"  let macOnboardingJson = JSON.stringify(init.macOnboardingState || {});\n"
+"  let macOnboardingDismissed = !!init.macOnboardingDismissed;\n"
 "  let notifEnabled = true;\n"
 "  function post(msg) { try { window.webkit.messageHandlers.fcNative.postMessage(msg); } catch {} }\n"
 "  window.CodexAndroid = {\n"
 "    clientPlatform: () => 'macos',\n"
-"    localServerId: () => init.localServerId || 'this-mac',\n"
+"    localServerId: () => localServerIdVal,\n"
 "    screenVersion: () => 2,\n"
 "    appVersion: () => init.appVersion || '1.0.0',\n"
 "    getServers: () => serversJson,\n"
@@ -432,6 +975,14 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "    setNotificationPrefs: (j) => { notifyPrefsJson = String(j || '{}'); post({ op: 'setNotificationPrefs', json: notifyPrefsJson }); },\n"
 "    notificationsEnabled: () => notifEnabled,\n"
 "    setNotifications: (on) => { notifEnabled = !!on; post({ op: 'setNotifications', on: !!on }); },\n"
+"    getMacOnboardingState: () => macOnboardingJson,\n"
+"    refreshMacOnboardingState: (forceNewCode) => { post({ op: 'refreshMacOnboardingState', forceNewCode: !!forceNewCode }); },\n"
+"    requestScreenRecording: () => { post({ op: 'requestScreenRecording' }); },\n"
+"    requestAccessibility: () => { post({ op: 'requestAccessibility' }); },\n"
+"    ensureMacDaemon: () => { post({ op: 'ensureMacDaemon' }); },\n"
+"    restartMacDaemon: () => { post({ op: 'restartMacDaemon' }); },\n"
+"    dismissMacOnboarding: () => { macOnboardingDismissed = true; post({ op: 'dismissMacOnboarding' }); },\n"
+"    isMacOnboardingDismissed: () => macOnboardingDismissed,\n"
 "    consumeLaunchIntent: () => { const cur = pendingIntentJson; pendingIntentJson = ''; return cur; },\n"
 "    prepareRelayPairing: (url, token, pin) => { post({ op: 'prepareRelayPairing', url: String(url||''), token: String(token||''), pin: String(pin||'') }); return true; },\n"
 "    clearRelayPairing: () => { post({ op: 'clearRelayPairing' }); },\n"
@@ -444,6 +995,27 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "    setActiveThread: () => {},\n"
 "    setRunningServers: () => {}\n"
 "  };\n"
+"  window.__fcSetLocalServerId = (b64) => {\n"
+"    try {\n"
+"      const obj = JSON.parse(b64ToStr(b64));\n"
+"      if (obj && typeof obj.id === 'string' && obj.id) localServerIdVal = obj.id;\n"
+"    } catch {}\n"
+"  };\n"
+"  let userMacOnboardingCb = null;\n"
+"  function applyMacOnboardingB64(b64) {\n"
+"    macOnboardingJson = b64ToStr(b64);\n"
+"    try {\n"
+"      const st = JSON.parse(macOnboardingJson);\n"
+"      if (typeof window.onMacOnboardingState === 'function') window.onMacOnboardingState(st);\n"
+"      if (typeof userMacOnboardingCb === 'function') userMacOnboardingCb(b64, st);\n"
+"    } catch {}\n"
+"  }\n"
+"  Object.defineProperty(window, '__fcMacOnboardingState', {\n"
+"    configurable: true,\n"
+"    enumerable: true,\n"
+"    get: () => applyMacOnboardingB64,\n"
+"    set: (fn) => { userMacOnboardingCb = (typeof fn === 'function') ? fn : null; }\n"
+"  });\n"
 "  window.__fcUpdateDiscovered = (b64) => {\n"
 "    discoveredJson = b64ToStr(b64);\n"
 "    try {\n"
@@ -601,11 +1173,23 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         _pinsByOrigin = [NSMutableDictionary dictionary];
         _wsTasks = [NSMutableDictionary dictionary];
         _screenState = @{ @"covered" : @NO, @"phase" : @"idle" };
+        _onboardingQueue = dispatch_queue_create("com.fastcontrol.onboarding", DISPATCH_QUEUE_SERIAL);
+        _onboardingRefreshInFlight.store(false, std::memory_order_relaxed);
         _bonjourQueue = dispatch_queue_create("com.fastcontrol.bonjour", DISPATCH_QUEUE_SERIAL);
         _browseRef = NULL;
 
         [self loadPersistedState];
         [self rebuildPinIndex];
+
+        int localPort = _cfg.port > 0 ? _cfg.port : DEFAULT_PORT;
+        _cachedDaemonRunning = (_hub != NULL) ? YES : (fc_local_port_listening(localPort) ? YES : NO);
+        _cachedHasDaemonPerms = (_hub != NULL) ? YES : NO;
+        _cachedDaemonScreenRec = CGPreflightScreenCaptureAccess() ? YES : NO;
+        _cachedDaemonAccessibility = AXIsProcessTrusted() ? YES : NO;
+        _cachedLivePairLink = @"";
+        _cachedPairCode = @"";
+        _cachedPairCodeFormatted = @"";
+        _cachedPairCodeExpiresAtMs = 0u;
 
         NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         scfg.timeoutIntervalForRequest = 15.0;
@@ -620,6 +1204,12 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         wscfg.timeoutIntervalForResource = 86400.0 * 30.0;
         wscfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         _wsSession = [NSURLSession sessionWithConfiguration:wscfg delegate:self delegateQueue:nil];
+
+        NSURLSessionConfiguration *ocfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        ocfg.timeoutIntervalForRequest = 2.0;
+        ocfg.timeoutIntervalForResource = 3.0;
+        ocfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _onboardingSession = [NSURLSession sessionWithConfiguration:ocfg];
     }
     return self;
 }
@@ -627,6 +1217,8 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 - (void)dealloc {
     [self stopBonjour];
     [self closeAllWebSockets];
+    [_onboardingSession invalidateAndCancel];
+    _onboardingSession = nil;
     [_wsSession invalidateAndCancel];
     _wsSession = nil;
     [_netSession invalidateAndCancel];
@@ -654,6 +1246,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     if (_screenPrefs[@"openFullScreen"] == nil) {
         _screenPrefs[@"openFullScreen"] = @YES;
     }
+    _onboardingDismissed = [_screenPrefs[@"onboardingDismissed"] boolValue];
 
     NSString *nraw = read_file_string_bounded(_notifyPrefsPath, 16384u);
     id np = json_decode_ns(nraw);
@@ -666,52 +1259,116 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         }];
 
     /* Auto-seed "This Mac" on first launch if local token exists and no entry already matches. */
-    NSString *localToken = nil;
+    (void)[self ensureThisMacServerSeededAndNotify:NO];
+}
+
+- (NSString *)readLocalTokenString {
     if (_cfg.token[0] != '\0') {
-        localToken = [NSString stringWithUTF8String:_cfg.token];
-    } else {
-        NSString *tokFile = read_file_string_bounded(_cfg.token_file, 4096u);
-        if (tokFile.length > 0) {
-            localToken = [tokFile stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        return [NSString stringWithUTF8String:_cfg.token];
+    }
+    NSString *tokFile = read_file_string_bounded(_cfg.token_file, 4096u);
+    if (tokFile.length > 0) {
+        return [tokFile stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    return nil;
+}
+
+- (BOOL)ensureThisMacServerSeededAndNotify:(BOOL)notifyWebView {
+    NSString *localToken = [self readLocalTokenString];
+    if (localToken.length < 32) {
+        return NO;
+    }
+    int localPort = _cfg.port > 0 ? _cfg.port : DEFAULT_PORT;
+    NSString *localUrl = [NSString stringWithFormat:@"http://127.0.0.1:%d", localPort];
+    NSString *hostName = (_cfg.host_name[0] != '\0')
+        ? [NSString stringWithUTF8String:_cfg.host_name]
+        : ([[NSHost currentHost] localizedName] ?: @"This Mac");
+
+    NSInteger existingIdx = NSNotFound;
+    for (NSUInteger i = 0; i < _servers.count; ++i) {
+        NSDictionary *entry = _servers[i];
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSString *eplat = [entry[@"platform"] isKindOfClass:[NSString class]] ? entry[@"platform"] : @"";
+        if (eplat.length > 0 && [eplat.lowercaseString isEqualToString:@"android"]) continue;
+        NSString *eid = [entry[@"id"] isKindOfClass:[NSString class]] ? entry[@"id"] : @"";
+        NSString *eu = [entry[@"url"] isKindOfClass:[NSString class]] ? entry[@"url"] : @"";
+        NSString *et = [entry[@"token"] isKindOfClass:[NSString class]] ? entry[@"token"] : @"";
+        if ([eu isEqualToString:localUrl] || [et isEqualToString:localToken] || [eid isEqualToString:@"this-mac"]) {
+            existingIdx = (NSInteger)i;
+            break;
         }
     }
-    if (localToken.length >= 32) {
-        NSString *localUrl = [NSString stringWithFormat:@"http://127.0.0.1:%d",
-                              _cfg.port > 0 ? _cfg.port : DEFAULT_PORT];
-        BOOL already = NO;
-        for (NSDictionary *entry in _servers) {
-            NSString *eu = [entry[@"url"] isKindOfClass:[NSString class]] ? entry[@"url"] : @"";
-            NSString *et = [entry[@"token"] isKindOfClass:[NSString class]] ? entry[@"token"] : @"";
-            if ([eu isEqualToString:localUrl] || [et isEqualToString:localToken]) {
-                already = YES;
-                break;
-            }
-        }
-        if (!already) {
-            NSString *hostName = (_cfg.host_name[0] != '\0')
-                ? [NSString stringWithUTF8String:_cfg.host_name]
-                : ([[NSHost currentHost] localizedName] ?: @"This Mac");
-            NSDictionary *selfEntry = @{
-                @"id" : @"this-mac",
-                @"url" : localUrl,
-                @"token" : localToken,
-                @"name" : hostName,
-                @"custom" : @NO,
-                @"pin" : @"",
-                @"alts" : @[]
-            };
-            [_servers insertObject:selfEntry atIndex:0];
+
+    if (existingIdx != NSNotFound) {
+        NSDictionary *cur = _servers[(NSUInteger)existingIdx];
+        NSString *curTok = [cur[@"token"] isKindOfClass:[NSString class]] ? cur[@"token"] : @"";
+        if (![curTok isEqualToString:localToken]) {
+            NSMutableDictionary *updated = [NSMutableDictionary dictionaryWithDictionary:cur];
+            updated[@"token"] = localToken;
+            updated[@"url"] = localUrl;
+            _servers[(NSUInteger)existingIdx] = updated;
             write_file_string_0600(_serversPath, json_encode_ns(_servers, @"[]"));
+            [self rebuildPinIndex];
+            if (notifyWebView) {
+                NSDictionary *pairIntent = @{
+                    @"type" : @"pair",
+                    @"url" : localUrl,
+                    @"token" : localToken,
+                    @"name" : hostName,
+                    @"pin" : @"",
+                    @"alts" : @[],
+                    @"platform" : @"darwin"
+                };
+                if (_webLoaded) {
+                    [self evalJsWithB64Fn:@"__fcDeliverIntent" jsonObject:pairIntent];
+                } else {
+                    _pendingIntent = pairIntent;
+                }
+            }
+            return YES;
+        }
+        return NO;
+    }
+
+    NSDictionary *selfEntry = @{
+        @"id" : @"this-mac",
+        @"url" : localUrl,
+        @"token" : localToken,
+        @"name" : hostName,
+        @"custom" : @NO,
+        @"pin" : @"",
+        @"alts" : @[],
+        @"platform" : @"darwin"
+    };
+    [_servers insertObject:selfEntry atIndex:0];
+    write_file_string_0600(_serversPath, json_encode_ns(_servers, @"[]"));
+    [self rebuildPinIndex];
+    if (notifyWebView) {
+        NSDictionary *pairIntent = @{
+            @"type" : @"pair",
+            @"url" : localUrl,
+            @"token" : localToken,
+            @"name" : hostName,
+            @"pin" : @"",
+            @"alts" : @[],
+            @"platform" : @"darwin"
+        };
+        if (_webLoaded) {
+            [self evalJsWithB64Fn:@"__fcDeliverIntent" jsonObject:pairIntent];
+        } else {
+            _pendingIntent = pairIntent;
         }
     }
+    return YES;
 }
 
 - (void)rebuildPinIndex {
     pthread_mutex_lock(&_pinMu);
     [_pinsByOrigin removeAllObjects];
     for (NSDictionary *s in _servers) {
-        NSString *pin = [s[@"pin"] isKindOfClass:[NSString class]] ? s[@"pin"] : @"";
-        if (pin.length != 64) continue;
+        NSString *pinRaw = [s[@"pin"] isKindOfClass:[NSString class]] ? s[@"pin"] : @"";
+        if (pinRaw.length != 64) continue;
+        NSString *pin = pinRaw.lowercaseString;
         NSString *u = [s[@"url"] isKindOfClass:[NSString class]] ? s[@"url"] : @"";
         NSString *orig = normalize_origin_ns(u);
         if (orig.length > 0) _pinsByOrigin[orig] = pin;
@@ -836,14 +1493,38 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             localToken = [tokFile stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         }
     }
+    int localPort = _cfg.port > 0 ? _cfg.port : DEFAULT_PORT;
     for (NSDictionary *entry in _servers) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSString *eplat = [entry[@"platform"] isKindOfClass:[NSString class]] ? entry[@"platform"] : @"";
+        if (eplat.length > 0 && [[eplat lowercaseString] isEqualToString:@"android"]) {
+            continue;
+        }
         NSString *eid = [entry[@"id"] isKindOfClass:[NSString class]] ? entry[@"id"] : @"";
         NSString *eu = [entry[@"url"] isKindOfClass:[NSString class]] ? entry[@"url"] : @"";
         NSString *et = [entry[@"token"] isKindOfClass:[NSString class]] ? entry[@"token"] : @"";
+        BOOL isLocalLoopback = NO;
+        if (eu.length > 0) {
+            NSURLComponents *comps = [NSURLComponents componentsWithString:eu];
+            NSString *host = comps.host.lowercaseString;
+            NSInteger port = -1;
+            if (comps.port != nil) {
+                port = comps.port.integerValue;
+            } else if ([comps.scheme.lowercaseString isEqualToString:@"http"]) {
+                port = 80;
+            } else if ([comps.scheme.lowercaseString isEqualToString:@"https"]) {
+                port = 443;
+            }
+            if (([host isEqualToString:@"127.0.0.1"] ||
+                 [host isEqualToString:@"localhost"] ||
+                 [host isEqualToString:@"::1"]) &&
+                port == (NSInteger)localPort) {
+                isLocalLoopback = YES;
+            }
+        }
         if ([eid isEqualToString:@"this-mac"] ||
             (localToken.length >= 32 && [et isEqualToString:localToken]) ||
-            [eu hasPrefix:@"http://127.0.0.1:"] ||
-            [eu hasPrefix:@"http://localhost:"]) {
+            isLocalLoopback) {
             return eid.length > 0 ? eid : @"this-mac";
         }
     }
@@ -859,7 +1540,9 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         @"notifyPrefs" : _notifyPrefs ?: @{},
         @"discovered" : [self buildDiscoveredArraySnapshot],
         @"pendingIntent" : _pendingIntent ?: [NSNull null],
-        @"screenState" : _screenState ?: @{ @"covered" : @NO, @"phase" : @"idle" }
+        @"screenState" : _screenState ?: @{ @"covered" : @NO, @"phase" : @"idle" },
+        @"macOnboardingState" : [self buildOnboardingStateDictionary],
+        @"macOnboardingDismissed" : @(_onboardingDismissed)
     };
     _pendingIntent = nil;
     NSString *bridgeJs = build_bridge_user_script(json_encode_ns(initPayload, @"{}"));
@@ -909,6 +1592,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 
     _webView = [[WKWebView alloc] initWithFrame:_mainWindow.contentView.bounds configuration:wcfg];
     _webView.navigationDelegate = self;
+    _webView.UIDelegate = self;
     _webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [_mainWindow.contentView addSubview:_webView];
 
@@ -943,9 +1627,24 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    FcMacSelfSetupResult setupRes;
+    std::memset(&setupRes, 0, sizeof(setupRes));
+    (void)fc_macos_ensure_self_setup_fs(_cfg.home_dir, NULL, NULL, &setupRes);
+
     [self setupMainMenu];
     [self buildMainWindow];
     [self startBonjour];
+
+    if (!setupRes.in_read_only_volume && (_hub == NULL) &&
+        (!_cachedDaemonRunning || setupRes.plist_written)) {
+        [self ensureMacDaemonAsyncForceReload:setupRes.plist_written fetchPairCode:YES];
+    } else {
+        BOOL needCode = (!_onboardingDismissed &&
+                         (!_cachedDaemonRunning ||
+                          !CGPreflightScreenCaptureAccess() ||
+                          !AXIsProcessTrusted()));
+        [self refreshMacOnboardingStateAsyncFetchPairCode:needCode forceNewCode:NO];
+    }
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
@@ -969,11 +1668,14 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     fc_mac_viewer_close_window();
     [self stopBonjour];
     [self closeAllWebSockets];
+    [_onboardingSession invalidateAndCancel];
     [_wsSession invalidateAndCancel];
     _wsSession = nil;
     [_netSession invalidateAndCancel];
     _netSession = nil;
     if (_webView) {
+        _webView.navigationDelegate = nil;
+        _webView.UIDelegate = nil;
         [_webView.configuration.userContentController removeScriptMessageHandlerForName:@"fcNative"];
         [_webView.configuration.userContentController removeScriptMessageHandlerForName:@"fcFetch"];
     }
@@ -985,7 +1687,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         if (![url.scheme.lowercaseString isEqualToString:@"fastcontrol"]) continue;
         if (![url.host.lowercaseString isEqualToString:@"pair"]) continue;
         NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
-        NSString *pUrl = nil, *pTok = nil, *pName = nil, *pPin = nil, *pAlts = nil;
+        NSString *pUrl = nil, *pTok = nil, *pName = nil, *pPin = nil, *pAlts = nil, *pPlat = nil;
         for (NSURLQueryItem *q in comps.queryItems) {
             NSString *val = [q.value stringByReplacingOccurrencesOfString:@"+" withString:@" "];
             if ([q.name isEqualToString:@"url"]) pUrl = q.value;
@@ -993,6 +1695,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             else if ([q.name isEqualToString:@"name"]) pName = val;
             else if ([q.name isEqualToString:@"pin"]) pPin = q.value;
             else if ([q.name isEqualToString:@"alts"]) pAlts = q.value;
+            else if ([q.name isEqualToString:@"platform"]) pPlat = q.value;
         }
         if (pUrl.length == 0 || pTok.length == 0) continue;
         NSArray *altsArr = @[];
@@ -1000,14 +1703,17 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             id parsed = json_decode_ns(pAlts);
             if ([parsed isKindOfClass:[NSArray class]]) altsArr = (NSArray *)parsed;
         }
-        NSDictionary *intent = @{
+        NSMutableDictionary *intent = [NSMutableDictionary dictionaryWithDictionary:@{
             @"type" : @"pair",
             @"url" : pUrl,
             @"token" : pTok,
             @"name" : pName ?: @"",
             @"pin" : pPin ?: @"",
             @"alts" : altsArr
-        };
+        }];
+        if (pPlat.length > 0) {
+            intent[@"platform"] = pPlat.lowercaseString;
+        }
         if (_webLoaded) {
             [self evalJsWithB64Fn:@"__fcDeliverIntent" jsonObject:intent];
         } else {
@@ -1062,13 +1768,13 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     }
 }
 
-- (void)onMenuCopyLocalPairLink:(id)sender {
-    (void)sender;
+- (NSString *)buildLocalPairLinkFallback {
     char link[4096];
     link[0] = '\0';
     if (_hub) {
         char urls[16][256];
         char pin[65];
+        pin[0] = '\0';
         size_t n = hub_get_addresses(_hub, urls, 16, pin, sizeof(pin));
         const char *ptrs[16];
         for (size_t i = 0u; i < n; ++i) ptrs[i] = urls[i];
@@ -1078,8 +1784,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         }
     } else {
         /* Build pairing link from local ~/.fastcontrol/token + discovered LAN/Tailscale IPs. */
-        NSString *tok = read_file_string_bounded(_cfg.token_file, 4096u);
-        tok = [tok stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *tok = [self readLocalTokenString];
         if (tok.length >= 32) {
             char ips[16][64];
             char pref[64];
@@ -1105,10 +1810,320 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             }
         }
     }
-    if (link[0] != '\0') {
+    return link[0] != '\0' ? [NSString stringWithUTF8String:link] : @"";
+}
+
+- (NSDictionary *)buildOnboardingStateDictionary {
+    int expiresIn = 0;
+    if (_cachedPairCode.length == 6 && _cachedPairCodeExpiresAtMs > 0u) {
+        uint64_t nowMs = monotonic_ms();
+        if (_cachedPairCodeExpiresAtMs > nowMs) {
+            expiresIn = (int)((_cachedPairCodeExpiresAtMs - nowMs + 500u) / 1000u);
+        }
+    }
+    NSString *link = (_cachedLivePairLink.length > 0)
+        ? _cachedLivePairLink
+        : [self buildLocalPairLinkFallback];
+    return fc_build_onboarding_state_dict(_cfg.home_dir,
+                                          _cachedDaemonRunning ? true : false,
+                                          _cachedHasDaemonPerms ? true : false,
+                                          _cachedDaemonScreenRec ? true : false,
+                                          _cachedDaemonAccessibility ? true : false,
+                                          _screenRecordingRequested ? true : false,
+                                          link,
+                                          _cachedPairCode,
+                                          _cachedPairCodeFormatted,
+                                          expiresIn,
+                                          NULL,
+                                          NULL);
+}
+
+- (void)pushMacOnboardingStateToWebView {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self pushMacOnboardingStateToWebView];
+        });
+        return;
+    }
+    NSDictionary *st = [self buildOnboardingStateDictionary];
+    if (_webLoaded) {
+        [self evalJsWithB64Fn:@"__fcMacOnboardingState" jsonObject:st];
+    }
+}
+
+- (NSDictionary *)syncLocalHttpJsonPath:(NSString *)path
+                                 method:(NSString *)method
+                                  token:(NSString *)token
+                             statusCode:(NSInteger *)outStatus {
+    if (outStatus) *outStatus = 0;
+    NSURLSession *sess = _onboardingSession;
+    if (!sess || path.length == 0) return nil;
+    int port = _cfg.port > 0 ? _cfg.port : DEFAULT_PORT;
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d%@", port, path]];
+    if (!url) return nil;
+    NSMutableURLRequest *req =
+        [NSMutableURLRequest requestWithURL:url
+                                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                            timeoutInterval:2.0];
+    req.HTTPMethod = method ?: @"GET";
+    if (token.length > 0) {
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
+    }
+    __block NSData *respData = nil;
+    __block NSInteger status = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task =
+        [sess dataTaskWithRequest:req
+                completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                    if (!error && [response isKindOfClass:[NSHTTPURLResponse class]]) {
+                        status = ((NSHTTPURLResponse *)response).statusCode;
+                        respData = data;
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+    [task resume];
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2500 * NSEC_PER_MSEC))) != 0) {
+        [task cancel];
+        return nil;
+    }
+    if (outStatus) *outStatus = status;
+    if (status != 200 || respData.length == 0) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+    return [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
+}
+
+- (void)probeDaemonAndPublishOnOnboardingQueueFetchPairCode:(BOOL)fetchPairCode
+                                          cachedCodeValid:(BOOL)cachedCodeValid {
+    BOOL daemonRunning = NO;
+    BOOL hasDaemonPerms = NO;
+    BOOL daemonScreenRec = NO;
+    BOOL daemonAx = NO;
+    NSString *livePairLink = nil;
+    NSString *newCode = nil;
+    NSString *newFormatted = nil;
+    uint64_t newExpiresAtMs = 0u;
+    BOOL clearPairCode = NO;
+
+    if (_hub != NULL) {
+        daemonRunning = YES;
+        hasDaemonPerms = YES;
+        daemonScreenRec = CGPreflightScreenCaptureAccess() ? YES : NO;
+        daemonAx = AXIsProcessTrusted() ? YES : NO;
+        livePairLink = [self buildLocalPairLinkFallback];
+        if (fetchPairCode && !cachedCodeValid) {
+            char code[7];
+            uint32_t ttlSec = 0u;
+            if (hub_generate_pair_code(_hub, code, &ttlSec)) {
+                char fmt[16];
+                std::snprintf(fmt, sizeof(fmt), "%.3s %.3s", code, code + 3);
+                newCode = [NSString stringWithUTF8String:code];
+                newFormatted = [NSString stringWithUTF8String:fmt];
+                newExpiresAtMs = monotonic_ms() + (uint64_t)ttlSec * 1000u;
+            }
+        }
+    } else {
+        NSString *token = [self readLocalTokenString];
+        NSInteger cpStatus = 0;
+        NSDictionary *cp = nil;
+        if (token.length >= 32) {
+            cp = [self syncLocalHttpJsonPath:@"/api/control-panel"
+                                      method:@"GET"
+                                       token:token
+                                  statusCode:&cpStatus];
+        }
+        if (cpStatus == 200 && cp != nil) {
+            daemonRunning = YES;
+            NSDictionary *scr = [cp[@"screen"] isKindOfClass:[NSDictionary class]] ? cp[@"screen"] : nil;
+            NSDictionary *perms = [scr[@"permissions"] isKindOfClass:[NSDictionary class]] ? scr[@"permissions"] : nil;
+            if (perms != nil) {
+                hasDaemonPerms = YES;
+                daemonScreenRec = [perms[@"screenRecording"] boolValue];
+                daemonAx = [perms[@"accessibility"] boolValue];
+            }
+
+            NSInteger pairStatus = 0;
+            NSDictionary *pairing = [self syncLocalHttpJsonPath:@"/pairing"
+                                                         method:@"GET"
+                                                          token:token
+                                                     statusCode:&pairStatus];
+            if (pairStatus == 200 && pairing != nil) {
+                NSArray *urls = [pairing[@"urls"] isKindOfClass:[NSArray class]] ? pairing[@"urls"] : nil;
+                NSString *host = [pairing[@"host"] isKindOfClass:[NSString class]] ? pairing[@"host"] : @"";
+                NSString *pin = [pairing[@"pin"] isKindOfClass:[NSString class]] ? pairing[@"pin"] : @"";
+                if (urls.count > 0) {
+                    const char *ptrs[32];
+                    size_t ucnt = 0u;
+                    for (id item in urls) {
+                        if ([item isKindOfClass:[NSString class]] && [(NSString *)item length] > 0 && ucnt < 32u) {
+                            ptrs[ucnt++] = [(NSString *)item UTF8String];
+                        }
+                    }
+                    if (ucnt > 0u) {
+                        char linkBuf[4096];
+                        linkBuf[0] = '\0';
+                        const char *hostC = host.length > 0 ? host.UTF8String : _cfg.host_name;
+                        const char *pinC = (pin.length == 64) ? pin.UTF8String : "";
+                        if (pairing_build_link(hostC, ptrs, ucnt, token.UTF8String, pinC, linkBuf, sizeof(linkBuf))) {
+                            livePairLink = [NSString stringWithUTF8String:linkBuf];
+                        }
+                    }
+                }
+            }
+
+            if (fetchPairCode && !cachedCodeValid) {
+                NSInteger codeStatus = 0;
+                NSDictionary *codeResp = [self syncLocalHttpJsonPath:@"/api/pair/code"
+                                                              method:@"POST"
+                                                               token:token
+                                                          statusCode:&codeStatus];
+                if (codeStatus == 200 && codeResp != nil) {
+                    NSString *c = [codeResp[@"code"] isKindOfClass:[NSString class]] ? codeResp[@"code"] : @"";
+                    NSString *f = [codeResp[@"formatted"] isKindOfClass:[NSString class]] ? codeResp[@"formatted"] : @"";
+                    NSNumber *ttl = [codeResp[@"expiresInSec"] isKindOfClass:[NSNumber class]] ? codeResp[@"expiresInSec"] : @0;
+                    if (c.length == 6 && ttl.intValue > 0) {
+                        newCode = c;
+                        newFormatted = f.length > 0 ? f : [NSString stringWithFormat:@"%@ %@",
+                                                           [c substringToIndex:3], [c substringFromIndex:3]];
+                        newExpiresAtMs = monotonic_ms() + (uint64_t)ttl.intValue * 1000u;
+                    }
+                }
+            }
+        } else {
+            int localPort = _cfg.port > 0 ? _cfg.port : DEFAULT_PORT;
+            daemonRunning = (cpStatus == 401 || cpStatus == 403 || fc_local_port_listening(localPort)) ? YES : NO;
+            if (!daemonRunning) {
+                clearPairCode = YES;
+            }
+        }
+    }
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_cachedDaemonRunning = daemonRunning;
+        self->_cachedHasDaemonPerms = hasDaemonPerms;
+        self->_cachedDaemonScreenRec = daemonScreenRec;
+        self->_cachedDaemonAccessibility = daemonAx;
+        if (livePairLink.length > 0) {
+            self->_cachedLivePairLink = livePairLink;
+        }
+        if (clearPairCode) {
+            self->_cachedPairCode = @"";
+            self->_cachedPairCodeFormatted = @"";
+            self->_cachedPairCodeExpiresAtMs = 0u;
+        } else if (newCode.length == 6) {
+            self->_cachedPairCode = newCode;
+            self->_cachedPairCodeFormatted = newFormatted ?: @"";
+            self->_cachedPairCodeExpiresAtMs = newExpiresAtMs;
+        }
+        if (daemonRunning) {
+            (void)[self ensureThisMacServerSeededAndNotify:YES];
+        }
+        [self pushMacOnboardingStateToWebView];
+    });
+}
+
+- (void)refreshMacOnboardingStateAsyncFetchPairCode:(BOOL)fetchPairCode forceNewCode:(BOOL)forceNewCode {
+    if (!forceNewCode && _onboardingRefreshInFlight.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (forceNewCode) {
+        _onboardingRefreshInFlight.store(true, std::memory_order_release);
+    }
+    uint64_t nowMs = monotonic_ms();
+    BOOL cachedCodeValid = (!forceNewCode &&
+                            _cachedPairCode.length == 6 &&
+                            _cachedPairCodeExpiresAtMs > nowMs + 30000u);
+    __weak FcMacAppController *weakSelf = self;
+    dispatch_async(_onboardingQueue, ^{
+        FcMacAppController *strong = weakSelf;
+        if (!strong) return;
+        [strong probeDaemonAndPublishOnOnboardingQueueFetchPairCode:fetchPairCode
+                                                    cachedCodeValid:cachedCodeValid];
+        strong->_onboardingRefreshInFlight.store(false, std::memory_order_release);
+    });
+}
+
+- (void)ensureMacDaemonAsyncForceReload:(BOOL)forceReload fetchPairCode:(BOOL)fetchPairCode {
+    __weak FcMacAppController *weakSelf = self;
+    dispatch_async(_onboardingQueue, ^{
+        FcMacAppController *strong = weakSelf;
+        if (!strong) return;
+        FcMacSelfSetupResult setupRes;
+        std::memset(&setupRes, 0, sizeof(setupRes));
+        (void)fc_macos_ensure_self_setup_fs(strong->_cfg.home_dir, NULL, NULL, &setupRes);
+
+        if (!setupRes.in_read_only_volume && strong->_hub == NULL && setupRes.plist_ready) {
+            int localPort = strong->_cfg.port > 0 ? strong->_cfg.port : DEFAULT_PORT;
+            BOOL loaded = fc_launchctl_is_loaded() ? YES : NO;
+            BOOL listening = fc_local_port_listening(localPort) ? YES : NO;
+            BOOL doBootstrap = (!loaded || forceReload || setupRes.plist_written || !listening);
+            if (doBootstrap) {
+                if (!loaded || forceReload || setupRes.plist_written) {
+                    (void)fc_launchctl_bootstrap_plist(setupRes.plist_path,
+                                                       (forceReload || setupRes.plist_written) ? true : false);
+                } else {
+                    (void)fc_launchctl_kickstart_daemon(setupRes.plist_path);
+                }
+                for (int i = 0; i < 14; ++i) {
+                    usleep(250000);
+                    NSString *tok = [strong readLocalTokenString];
+                    if (tok.length >= 32 && fc_local_port_listening(localPort)) {
+                        NSInteger st = 0;
+                        (void)[strong syncLocalHttpJsonPath:@"/api/control-panel"
+                                                     method:@"GET"
+                                                      token:tok
+                                                 statusCode:&st];
+                        if (st == 200) break;
+                    }
+                }
+            }
+        }
+        [strong probeDaemonAndPublishOnOnboardingQueueFetchPairCode:fetchPairCode
+                                                    cachedCodeValid:NO];
+    });
+}
+
+- (void)restartMacDaemonAsync {
+    _screenRecordingRequested = NO;
+    _cachedPairCode = @"";
+    _cachedPairCodeFormatted = @"";
+    _cachedPairCodeExpiresAtMs = 0u;
+    __weak FcMacAppController *weakSelf = self;
+    dispatch_async(_onboardingQueue, ^{
+        FcMacAppController *strong = weakSelf;
+        if (!strong) return;
+        FcMacSelfSetupResult setupRes;
+        std::memset(&setupRes, 0, sizeof(setupRes));
+        (void)fc_macos_ensure_self_setup_fs(strong->_cfg.home_dir, NULL, NULL, &setupRes);
+        if (!setupRes.in_read_only_volume && strong->_hub == NULL) {
+            (void)fc_launchctl_kickstart_daemon(setupRes.plist_path);
+            int localPort = strong->_cfg.port > 0 ? strong->_cfg.port : DEFAULT_PORT;
+            for (int i = 0; i < 14; ++i) {
+                usleep(250000);
+                NSString *tok = [strong readLocalTokenString];
+                if (tok.length >= 32 && fc_local_port_listening(localPort)) {
+                    NSInteger st = 0;
+                    (void)[strong syncLocalHttpJsonPath:@"/api/control-panel"
+                                                 method:@"GET"
+                                                  token:tok
+                                             statusCode:&st];
+                    if (st == 200) break;
+                }
+            }
+        }
+        [strong probeDaemonAndPublishOnOnboardingQueueFetchPairCode:YES
+                                                    cachedCodeValid:NO];
+    });
+}
+
+- (void)onMenuCopyLocalPairLink:(id)sender {
+    (void)sender;
+    NSString *link = (_cachedLivePairLink.length > 0)
+        ? _cachedLivePairLink
+        : [self buildLocalPairLinkFallback];
+    if (link.length > 0) {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
-        [pb setString:[NSString stringWithUTF8String:link] forType:NSPasteboardTypeString];
+        [pb setString:link forType:NSPasteboardTypeString];
         if (_webView) {
             [_webView evaluateJavaScript:@"if (typeof toast === 'function') toast('Copied Pairing Link');"
                        completionHandler:nil];
@@ -1117,8 +2132,48 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 }
 
 /* =========================================================================
- * WKNavigationDelegate
+ * WKNavigationDelegate & WKUIDelegate
  * ========================================================================= */
+
+static bool fc_is_external_http_url(NSURL *url) {
+    if (!url || url.host.length == 0) return false;
+    NSString *scheme = url.scheme.lowercaseString;
+    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+}
+
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    NSURL *url = navigationAction.request.URL;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    NSString *appScheme = [NSString stringWithUTF8String:kFcAppScheme];
+
+    if ([scheme isEqualToString:appScheme]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    if (fc_is_external_http_url(url) &&
+        (navigationAction.navigationType == WKNavigationTypeLinkActivated ||
+         navigationAction.targetFrame == nil)) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyCancel);
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+   forNavigationAction:(WKNavigationAction *)navigationAction
+        windowFeatures:(WKWindowFeatures *)windowFeatures {
+    (void)webView; (void)configuration; (void)windowFeatures;
+    NSURL *url = navigationAction.request.URL;
+    if (fc_is_external_http_url(url)) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+    return nil;
+}
 
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
     (void)webView; (void)navigation;
@@ -1130,6 +2185,12 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     (void)webView; (void)navigation;
     _webLoaded = YES;
     [self bonjourNotifyUpdated];
+    [self pushMacOnboardingStateToWebView];
+    if (_pendingIntent != nil) {
+        NSDictionary *pending = _pendingIntent;
+        _pendingIntent = nil;
+        [self evalJsWithB64Fn:@"__fcDeliverIntent" jsonObject:pending];
+    }
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
@@ -1176,13 +2237,18 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             write_file_string_0600(_serversPath, j);
             [self rebuildPinIndex];
             [self bonjourNotifyUpdated];
+            [self evalJsWithB64Fn:@"__fcSetLocalServerId"
+                       jsonObject:@{ @"id" : [self detectLocalServerId] }];
         }
     } else if ([op isEqualToString:@"setScreenPrefs"]) {
         NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
         id parsed = json_decode_ns(j);
         if ([parsed isKindOfClass:[NSDictionary class]]) {
             _screenPrefs = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)parsed];
-            write_file_string_0600(_prefsPath, j);
+            if (_onboardingDismissed) {
+                _screenPrefs[@"onboardingDismissed"] = @YES;
+            }
+            write_file_string_0600(_prefsPath, json_encode_ns(_screenPrefs, j));
             if (_screenPrefs[@"cursorHighlight"] != nil) {
                 fc_mac_viewer_set_cursor_highlight([_screenPrefs[@"cursorHighlight"] boolValue]);
             }
@@ -1193,6 +2259,35 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
                 fc_mac_viewer_set_stream_audio([_screenPrefs[@"streamAudio"] boolValue]);
             }
         }
+    } else if ([op isEqualToString:@"refreshMacOnboardingState"]) {
+        BOOL forceNew = [body[@"forceNewCode"] boolValue];
+        [self refreshMacOnboardingStateAsyncFetchPairCode:YES forceNewCode:forceNew];
+    } else if ([op isEqualToString:@"requestScreenRecording"]) {
+        _screenRecordingRequested = YES;
+        (void)CGRequestScreenCaptureAccess();
+        NSURL *paneUrl = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"];
+        if (paneUrl) {
+            [[NSWorkspace sharedWorkspace] openURL:paneUrl];
+        }
+        [self pushMacOnboardingStateToWebView];
+        [self refreshMacOnboardingStateAsyncFetchPairCode:YES forceNewCode:NO];
+    } else if ([op isEqualToString:@"requestAccessibility"]) {
+        NSDictionary *axOpts = @{ (__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES };
+        (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)axOpts);
+        NSURL *paneUrl = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+        if (paneUrl) {
+            [[NSWorkspace sharedWorkspace] openURL:paneUrl];
+        }
+        [self pushMacOnboardingStateToWebView];
+        [self refreshMacOnboardingStateAsyncFetchPairCode:YES forceNewCode:NO];
+    } else if ([op isEqualToString:@"ensureMacDaemon"]) {
+        [self ensureMacDaemonAsyncForceReload:NO fetchPairCode:YES];
+    } else if ([op isEqualToString:@"restartMacDaemon"]) {
+        [self restartMacDaemonAsync];
+    } else if ([op isEqualToString:@"dismissMacOnboarding"]) {
+        _onboardingDismissed = YES;
+        _screenPrefs[@"onboardingDismissed"] = @YES;
+        write_file_string_0600(_prefsPath, json_encode_ns(_screenPrefs, @"{}"));
     } else if ([op isEqualToString:@"setNotificationPrefs"]) {
         NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
         id parsed = json_decode_ns(j);
@@ -1721,7 +2816,13 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     NSString *token = [srv[@"token"] isKindOfClass:[NSString class]] ? srv[@"token"] : @"";
     NSString *pin = [srv[@"pin"] isKindOfClass:[NSString class]] ? srv[@"pin"] : @"";
     NSString *name = [srv[@"name"] isKindOfClass:[NSString class]] ? srv[@"name"] : @"Computer";
+    NSString *platform = [srv[@"platform"] isKindOfClass:[NSString class]] ? srv[@"platform"] : @"";
+    if (platform.length == 0 && [req[@"platform"] isKindOfClass:[NSString class]]) {
+        platform = req[@"platform"];
+    }
     if (effectiveBase.length == 0 || token.length == 0) return;
+
+    BOOL isAndroid = [platform.lowercaseString isEqualToString:@"android"];
 
     FcMacViewerConfig vcfg;
     std::memset(&vcfg, 0, sizeof(vcfg));
@@ -1729,17 +2830,20 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     std::snprintf(vcfg.base_url, sizeof(vcfg.base_url), "%s", effectiveBase.UTF8String);
     std::snprintf(vcfg.token, sizeof(vcfg.token), "%s", token.UTF8String);
     if (pin.length == 64) {
-        std::snprintf(vcfg.tls_pin, sizeof(vcfg.tls_pin), "%s", pin.UTF8String);
+        std::snprintf(vcfg.tls_pin, sizeof(vcfg.tls_pin), "%s", pin.lowercaseString.UTF8String);
     }
     std::snprintf(vcfg.host_name, sizeof(vcfg.host_name), "%s", name.UTF8String);
+    if (platform.length > 0) {
+        std::snprintf(vcfg.host_platform, sizeof(vcfg.host_platform), "%s", platform.lowercaseString.UTF8String);
+    }
     std::snprintf(vcfg.data_dir, sizeof(vcfg.data_dir), "%s", _dataDir);
-    vcfg.target_width = 2560u;
-    vcfg.target_height = 1440u;
+    vcfg.target_width = isAndroid ? 2400u : 2560u;
+    vcfg.target_height = isAndroid ? 2400u : 1440u;
     vcfg.target_fps = 120u;
-    vcfg.max_bitrate_kbps = 50000u;
+    vcfg.max_bitrate_kbps = isAndroid ? 40000u : 50000u;
     vcfg.codec = MD_CODEC_HEVC;
     vcfg.preset = MD_QUALITY_CRISP_TEXT;
-    vcfg.open_fullscreen = (_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue];
+    vcfg.open_fullscreen = isAndroid ? false : ((_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue]);
     vcfg.cursor_highlight = [_screenPrefs[@"cursorHighlight"] boolValue];
     vcfg.sync_clipboard = (_screenPrefs[@"autoSyncClipboard"] == nil) ? true : [_screenPrefs[@"autoSyncClipboard"] boolValue];
     vcfg.stream_audio = [_screenPrefs[@"streamAudio"] boolValue];
@@ -1979,7 +3083,8 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
             @"tls" : @(it.use_tls),
             @"screen" : @(it.has_screen),
             @"udpPort" : @(it.udp_port),
-            @"fp" : fpNs
+            @"fp" : fpNs,
+            @"platform" : [NSString stringWithUTF8String:it.platform.c_str()]
         }];
     }
     return out;
