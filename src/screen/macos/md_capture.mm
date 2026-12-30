@@ -1,4 +1,5 @@
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/AudioHardware.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -11,7 +12,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 @class MdCaptureCallbackContext;
@@ -183,11 +190,17 @@ struct MdCapturePipeline {
     dispatch_queue_t sample_queue;
     dispatch_queue_t audio_queue;
 
-    /* Owned strictly by serial audio_queue (zero lock contention). */
+    /* Owned strictly by serial audio_queue (zero lock contention with video). */
     int16_t audio_accum[240 * 2];
     uint32_t audio_accum_frames;
     uint32_t audio_silent_chunks;
     uint32_t audio_last_sr;
+
+    /* Dedicated audio callback config lock (never held by VideoToolbox or sample_queue). */
+    pthread_mutex_t audio_lock;
+    bool audio_enabled_rt;
+    MdCapturedAudioCallback audio_cb_rt;
+    void *audio_cb_ctx_rt;
 
     pthread_mutex_t lock;
     MdHardwareEncoder *encoder;
@@ -204,7 +217,264 @@ struct MdCapturePipeline {
     SCStream *stream;
     MdCaptureStreamDelegate *delegate;
     MdCaptureCallbackContext *cb_context;
+
+    /* Host physical speaker mute state (silences Mac speakers while SCStream captures unmuted audio). */
+    bool host_muted_by_us;
+    bool host_muted_per_channel;
+    AudioDeviceID host_muted_dev;
 };
+
+/* =========================================================================
+ * Crash-Safe Dynamic CoreAudio Host Speaker Mute-And-Restore
+ * (Verified: ScreenCaptureKit captures full unmuted audio while speaker mute=1)
+ * ========================================================================= */
+
+typedef Boolean (*FcAudioObjectHasPropertyFn)(AudioObjectID, const AudioObjectPropertyAddress *);
+typedef OSStatus (*FcAudioObjectIsSettableFn)(AudioObjectID, const AudioObjectPropertyAddress *, Boolean *);
+typedef OSStatus (*FcAudioObjectGetDataFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *);
+typedef OSStatus (*FcAudioObjectSetDataFn)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32, const void *);
+
+struct FcCoreAudioApi {
+    FcAudioObjectHasPropertyFn has_prop;
+    FcAudioObjectIsSettableFn is_settable;
+    FcAudioObjectGetDataFn get_data;
+    FcAudioObjectSetDataFn set_data;
+    bool loaded;
+};
+
+static pthread_mutex_t g_mac_mute_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_mac_mute_active = false;
+static bool g_mac_mute_per_channel = false;
+static AudioDeviceID g_mac_muted_dev = kAudioObjectUnknown;
+static bool g_mac_mute_atexit_reg = false;
+
+static const FcCoreAudioApi *mac_coreaudio_api(void) {
+    static FcCoreAudioApi api = {NULL, NULL, NULL, NULL, false};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/CoreAudio.framework/CoreAudio",
+                         RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            api.has_prop = (FcAudioObjectHasPropertyFn)dlsym(h, "AudioObjectHasProperty");
+            api.is_settable = (FcAudioObjectIsSettableFn)dlsym(h, "AudioObjectIsPropertySettable");
+            api.get_data = (FcAudioObjectGetDataFn)dlsym(h, "AudioObjectGetPropertyData");
+            api.set_data = (FcAudioObjectSetDataFn)dlsym(h, "AudioObjectSetPropertyData");
+            api.loaded = (api.has_prop && api.is_settable && api.get_data && api.set_data);
+        }
+    });
+    return api.loaded ? &api : NULL;
+}
+
+static bool mac_audio_restore_path(char *out, size_t cap) {
+    const char *fc_home = std::getenv("FASTCONTROL_HOME");
+    if (fc_home && fc_home[0] != '\0') {
+        int n = std::snprintf(out, cap, "%s/mac_audio_restore.txt", fc_home);
+        return (n > 0 && (size_t)n < cap);
+    }
+    const char *home = std::getenv("HOME");
+    if (!home || home[0] == '\0') return false;
+    int n = std::snprintf(out, cap, "%s/.fastcontrol/mac_audio_restore.txt", home);
+    return (n > 0 && (size_t)n < cap);
+}
+
+static void mac_audio_persist_restore_marker(AudioDeviceID dev, bool per_channel) {
+    char path[512];
+    if (!mac_audio_restore_path(path, sizeof(path))) return;
+    char dir[512];
+    std::snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = std::strrchr(dir, '/');
+    if (slash && slash > dir) {
+        *slash = '\0';
+        (void)mkdir(dir, 0700);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    char buf[64];
+    int len = std::snprintf(buf, sizeof(buf), "%u %d\n", (unsigned)dev, per_channel ? 1 : 0);
+    if (len > 0) {
+        (void)write(fd, buf, (size_t)len);
+    }
+    close(fd);
+}
+
+static void mac_audio_remove_restore_marker(void) {
+    char path[512];
+    if (mac_audio_restore_path(path, sizeof(path))) {
+        (void)unlink(path);
+    }
+}
+
+static bool mac_audio_set_device_mute(const FcCoreAudioApi *ca,
+                                      AudioDeviceID dev,
+                                      bool per_channel,
+                                      UInt32 val) {
+    if (!ca || dev == kAudioObjectUnknown) return false;
+    if (!per_channel) {
+        AudioObjectPropertyAddress maddr = {
+            kAudioDevicePropertyMute,
+            kAudioObjectPropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        return ca->set_data(dev, &maddr, 0u, NULL, sizeof(val), &val) == noErr;
+    }
+    bool any_ok = false;
+    for (UInt32 ch = 1u; ch <= 2u; ++ch) {
+        AudioObjectPropertyAddress caddr = {
+            kAudioDevicePropertyMute,
+            kAudioObjectPropertyScopeOutput,
+            ch
+        };
+        if (ca->has_prop(dev, &caddr)) {
+            Boolean settable = false;
+            if (ca->is_settable(dev, &caddr, &settable) == noErr && settable) {
+                if (ca->set_data(dev, &caddr, 0u, NULL, sizeof(val), &val) == noErr) {
+                    any_ok = true;
+                }
+            }
+        }
+    }
+    return any_ok;
+}
+
+static void mac_audio_atexit_restore(void) {
+    const FcCoreAudioApi *ca = mac_coreaudio_api();
+    pthread_mutex_lock(&g_mac_mute_mu);
+    bool active = g_mac_mute_active;
+    bool per_ch = g_mac_mute_per_channel;
+    AudioDeviceID dev = g_mac_muted_dev;
+    g_mac_mute_active = false;
+    g_mac_muted_dev = kAudioObjectUnknown;
+    pthread_mutex_unlock(&g_mac_mute_mu);
+    if (active && dev != kAudioObjectUnknown) {
+        (void)mac_audio_set_device_mute(ca, dev, per_ch, 0u);
+        mac_audio_remove_restore_marker();
+    }
+}
+
+static void mac_audio_recover_stale_mute_file(void) {
+    char path[512];
+    if (!mac_audio_restore_path(path, sizeof(path))) return;
+    FILE *fp = std::fopen(path, "r");
+    if (!fp) return;
+    unsigned dev_u = 0u;
+    int per_ch_i = 0;
+    bool parsed = (std::fscanf(fp, "%u %d", &dev_u, &per_ch_i) >= 1);
+    std::fclose(fp);
+    (void)unlink(path);
+    if (parsed && dev_u != 0u) {
+        const FcCoreAudioApi *ca = mac_coreaudio_api();
+        (void)mac_audio_set_device_mute(ca, (AudioDeviceID)dev_u, per_ch_i != 0, 0u);
+    }
+}
+
+extern "C" void md_mac_audio_restore_if_pending(void) {
+    mac_audio_atexit_restore();
+    mac_audio_recover_stale_mute_file();
+}
+
+static void mac_audio_mute_host_speaker(MdCapturePipeline *pipe) {
+    if (!pipe) return;
+    pthread_mutex_lock(&g_mac_mute_mu);
+    bool already = pipe->host_muted_by_us;
+    pthread_mutex_unlock(&g_mac_mute_mu);
+    if (already) return;
+    const FcCoreAudioApi *ca = mac_coreaudio_api();
+    if (!ca) return;
+
+    AudioObjectPropertyAddress def_addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 sz = sizeof(dev);
+    if (ca->get_data(kAudioObjectSystemObject, &def_addr, 0u, NULL, &sz, &dev) != noErr ||
+        dev == kAudioObjectUnknown) {
+        return;
+    }
+
+    bool per_channel = false;
+    UInt32 orig_muted = 0u;
+    AudioObjectPropertyAddress maddr = {
+        kAudioDevicePropertyMute,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain
+    };
+    Boolean has_master = ca->has_prop(dev, &maddr);
+    Boolean settable_master = false;
+    if (has_master) {
+        (void)ca->is_settable(dev, &maddr, &settable_master);
+    }
+
+    if (has_master && settable_master) {
+        sz = sizeof(orig_muted);
+        if (ca->get_data(dev, &maddr, 0u, NULL, &sz, &orig_muted) != noErr) {
+            return;
+        }
+        if (orig_muted != 0u) {
+            /* Respect user-muted output; do not take ownership or unmute later. */
+            return;
+        }
+    } else {
+        AudioObjectPropertyAddress c1addr = {
+            kAudioDevicePropertyMute,
+            kAudioObjectPropertyScopeOutput,
+            1u
+        };
+        Boolean settable_c1 = false;
+        if (!ca->has_prop(dev, &c1addr) ||
+            ca->is_settable(dev, &c1addr, &settable_c1) != noErr ||
+            !settable_c1) {
+            return;
+        }
+        sz = sizeof(orig_muted);
+        if (ca->get_data(dev, &c1addr, 0u, NULL, &sz, &orig_muted) != noErr || orig_muted != 0u) {
+            return;
+        }
+        per_channel = true;
+    }
+
+    if (!mac_audio_set_device_mute(ca, dev, per_channel, 1u)) {
+        return;
+    }
+
+    pthread_mutex_lock(&g_mac_mute_mu);
+    pipe->host_muted_by_us = true;
+    pipe->host_muted_per_channel = per_channel;
+    pipe->host_muted_dev = dev;
+    g_mac_mute_active = true;
+    g_mac_mute_per_channel = per_channel;
+    g_mac_muted_dev = dev;
+    if (!g_mac_mute_atexit_reg) {
+        g_mac_mute_atexit_reg = true;
+        std::atexit(mac_audio_atexit_restore);
+    }
+    pthread_mutex_unlock(&g_mac_mute_mu);
+    mac_audio_persist_restore_marker(dev, per_channel);
+}
+
+static void mac_audio_restore_host_speaker(MdCapturePipeline *pipe) {
+    if (!pipe) return;
+    pthread_mutex_lock(&g_mac_mute_mu);
+    if (!pipe->host_muted_by_us) {
+        pthread_mutex_unlock(&g_mac_mute_mu);
+        return;
+    }
+    AudioDeviceID dev = pipe->host_muted_dev;
+    bool per_channel = pipe->host_muted_per_channel;
+    pipe->host_muted_by_us = false;
+    pipe->host_muted_per_channel = false;
+    pipe->host_muted_dev = kAudioObjectUnknown;
+    if (g_mac_muted_dev == dev) {
+        g_mac_mute_active = false;
+        g_mac_muted_dev = kAudioObjectUnknown;
+    }
+    pthread_mutex_unlock(&g_mac_mute_mu);
+
+    const FcCoreAudioApi *ca = mac_coreaudio_api();
+    (void)mac_audio_set_device_mute(ca, dev, per_channel, 0u);
+    mac_audio_remove_restore_marker();
+}
 
 static uint32_t alloc_next_frame_id(MdCapturePipeline *pipe) {
     uint32_t id = pipe->next_frame_id.fetch_add(1u, std::memory_order_acq_rel);
@@ -396,8 +666,11 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
 @interface MdCaptureCallbackContext : NSObject {
 @public
     pthread_mutex_t _mu;
+    pthread_mutex_t _audio_mu;
     bool _retired;
     MdCapturePipeline *_pipe;
+    bool _audio_retired;
+    MdCapturePipeline *_audio_pipe;
 }
 - (instancetype)initWithPipeline:(MdCapturePipeline *)pipe;
 - (void)retire;
@@ -409,20 +682,28 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
     self = [super init];
     if (self) {
         pthread_mutex_init(&_mu, NULL);
+        pthread_mutex_init(&_audio_mu, NULL);
         _retired = false;
         _pipe = pipe;
+        _audio_retired = false;
+        _audio_pipe = pipe;
     }
     return self;
 }
 
 - (void)retire {
     pthread_mutex_lock(&_mu);
+    pthread_mutex_lock(&_audio_mu);
     _retired = true;
     _pipe = NULL;
+    _audio_retired = true;
+    _audio_pipe = NULL;
+    pthread_mutex_unlock(&_audio_mu);
     pthread_mutex_unlock(&_mu);
 }
 
 - (void)dealloc {
+    pthread_mutex_destroy(&_audio_mu);
     pthread_mutex_destroy(&_mu);
 }
 
@@ -445,6 +726,7 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
 }
 
 static inline int16_t clamp_f32_to_i16(float v) {
+    if (!std::isfinite(v)) return 0;
     if (v >= 1.0f) return 32767;
     if (v <= -1.0f) return -32768;
     return (int16_t)(v * 32767.0f);
@@ -499,18 +781,19 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
     void *actx = NULL;
     MdCapturePipeline *pipe = NULL;
 
-    pthread_mutex_lock(&ctx->_mu);
-    if (!ctx->_retired && ctx->_pipe) {
-        pipe = ctx->_pipe;
-        pthread_mutex_lock(&pipe->lock);
-        if (pipe->running.load(std::memory_order_acquire) && pipe->capture_audio && pipe->audio_cb) {
-            acb = pipe->audio_cb;
-            actx = pipe->audio_cb_ctx;
+    /* Acquire ONLY ctx->_audio_mu and pipe->audio_lock (zero contention with VideoToolbox / sample_queue). */
+    pthread_mutex_lock(&ctx->_audio_mu);
+    if (!ctx->_audio_retired && ctx->_audio_pipe) {
+        pipe = ctx->_audio_pipe;
+        pthread_mutex_lock(&pipe->audio_lock);
+        if (pipe->running.load(std::memory_order_acquire) && pipe->audio_enabled_rt && pipe->audio_cb_rt) {
+            acb = pipe->audio_cb_rt;
+            actx = pipe->audio_cb_ctx_rt;
         }
-        pthread_mutex_unlock(&pipe->lock);
+        pthread_mutex_unlock(&pipe->audio_lock);
     }
     if (!pipe || !acb) {
-        pthread_mutex_unlock(&ctx->_mu);
+        pthread_mutex_unlock(&ctx->_audio_mu);
         CFRelease(block_buf);
         return;
     }
@@ -520,7 +803,9 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
         pipe->audio_last_sr = sr;
     }
 
-    uint64_t now_us = md_now_us();
+    uint64_t base_pts_us = md_now_us();
+    uint64_t chunk_dur_us = (sr > 0u) ? ((240ULL * 1000000ULL) / (uint64_t)sr) : 5000ULL;
+    uint64_t emitted_chunks = 0u;
     for (uint32_t i = 0u; i < num_frames; ++i) {
         int16_t l = 0, r = 0;
         if (is_float && asbd->mBitsPerChannel == 32u) {
@@ -582,17 +867,18 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
                     (const uint8_t *)pipe->audio_accum,
                     sizeof(pipe->audio_accum),
                     seq,
-                    now_us,
+                    base_pts_us + emitted_chunks * chunk_dur_us,
                     sr,
                     2u,
                     MD_AUDIO_FMT_PCM16,
                     240u);
+                emitted_chunks++;
             }
             pipe->audio_accum_frames = 0u;
         }
     }
 
-    pthread_mutex_unlock(&ctx->_mu);
+    pthread_mutex_unlock(&ctx->_audio_mu);
     CFRelease(block_buf);
 }
 
@@ -758,9 +1044,15 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
          */
         MdHardwareEncoder *enc_to_destroy = NULL;
         CVPixelBufferRef pb_to_release = NULL;
+        MdCapturePipeline *stopped_pipe = NULL;
         pthread_mutex_lock(&ctx->_mu);
+        pthread_mutex_lock(&ctx->_audio_mu);
+        ctx->_audio_retired = true;
+        ctx->_audio_pipe = NULL;
+        pthread_mutex_unlock(&ctx->_audio_mu);
         if (!ctx->_retired && ctx->_pipe) {
             MdCapturePipeline *pipe = ctx->_pipe;
+            stopped_pipe = pipe;
             pthread_mutex_lock(&pipe->lock);
             pipe->running.store(false, std::memory_order_release);
             enc_to_destroy = pipe->encoder;
@@ -780,6 +1072,9 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
             pthread_mutex_unlock(&pipe->lock);
             ctx->_retired = true;
             ctx->_pipe = NULL;
+        }
+        if (stopped_pipe != NULL) {
+            mac_audio_restore_host_speaker(stopped_pipe);
         }
         if (enc_to_destroy != NULL) {
             md_hw_encoder_destroy(enc_to_destroy);
@@ -853,6 +1148,7 @@ static void stop_on_op_queue(MdCapturePipeline *pipe) {
         dispatch_sync(pipe->sample_queue, ^{});
         dispatch_sync(pipe->audio_queue, ^{});
         release_encoder_and_buffer_after_drain(pipe);
+        mac_audio_restore_host_speaker(pipe);
     }
 }
 
@@ -862,6 +1158,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
             return MD_OK;
         }
         if (!CGPreflightScreenCaptureAccess()) {
+            mac_audio_restore_host_speaker(pipe);
             return MD_ERR_PERMISSION;
         }
 
@@ -904,9 +1201,15 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
                 }
             }
             if (f_st != MD_OK) {
+                mac_audio_restore_host_speaker(pipe);
                 return f_st;
             }
         }
+
+        /* Reset audio accumulator before attaching a fresh stream (audio_queue is idle here). */
+        pipe->audio_accum_frames = 0u;
+        pipe->audio_silent_chunks = 0u;
+        pipe->audio_last_sr = 48000u;
 
         MdCaptureCallbackContext *ctx = [[MdCaptureCallbackContext alloc] initWithPipeline:pipe];
         MdCaptureStreamDelegate *delegate = [[MdCaptureStreamDelegate alloc] initWithContext:ctx];
@@ -917,6 +1220,7 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
                   sampleHandlerQueue:pipe->sample_queue
                                error:&add_err]) {
             [ctx retire];
+            mac_audio_restore_host_speaker(pipe);
             return MD_ERR_IO;
         }
         if (@available(macOS 13.0, *)) {
@@ -969,14 +1273,24 @@ static MdStatus start_on_op_queue(MdCapturePipeline *pipe) {
             dispatch_sync(pipe->sample_queue, ^{});
             dispatch_sync(pipe->audio_queue, ^{});
             release_encoder_and_buffer_after_drain(pipe);
+            mac_audio_restore_host_speaker(pipe);
             if (completed && start_err != nil && snap.capture_audio) {
                 /* Retry once without system audio so an audio-capture error never blocks video. */
                 pthread_mutex_lock(&pipe->lock);
                 pipe->capture_audio = false;
+                pthread_mutex_lock(&pipe->audio_lock);
+                pipe->audio_enabled_rt = false;
+                pthread_mutex_unlock(&pipe->audio_lock);
                 pthread_mutex_unlock(&pipe->lock);
                 return start_on_op_queue(pipe);
             }
             return !completed ? MD_ERR_TIMEOUT : MD_ERR_PERMISSION;
+        }
+
+        if (snap.capture_audio) {
+            mac_audio_mute_host_speaker(pipe);
+        } else {
+            mac_audio_restore_host_speaker(pipe);
         }
 
         return MD_OK;
@@ -1068,10 +1382,16 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->eff_codec.store((int)codec, std::memory_order_relaxed);
         pipe->op_queue = dispatch_queue_create("com.fastcontrol.capture.ops", DISPATCH_QUEUE_SERIAL);
         pipe->sample_queue = dispatch_queue_create("com.fastcontrol.capture.samples", DISPATCH_QUEUE_SERIAL);
-        pipe->audio_queue = dispatch_queue_create("com.fastcontrol.capture.audio", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t audio_q_attr =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        pipe->audio_queue = dispatch_queue_create("com.fastcontrol.capture.audio", audio_q_attr);
         pipe->audio_accum_frames = 0u;
         pipe->audio_silent_chunks = 0u;
         pipe->audio_last_sr = 48000u;
+        pthread_mutex_init(&pipe->audio_lock, NULL);
+        pipe->audio_enabled_rt = false;
+        pipe->audio_cb_rt = NULL;
+        pipe->audio_cb_ctx_rt = NULL;
         pipe->encoder = NULL;
         pipe->enc_codec = codec;
         pipe->enc_width = 0u;
@@ -1085,7 +1405,12 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->stream = nil;
         pipe->delegate = nil;
         pipe->cb_context = nil;
+        pipe->host_muted_by_us = false;
+        pipe->host_muted_per_channel = false;
+        pipe->host_muted_dev = kAudioObjectUnknown;
         pthread_mutex_init(&pipe->lock, NULL);
+
+        mac_audio_recover_stale_mute_file();
 
         *out_pipe = pipe;
         return MD_OK;
@@ -1115,6 +1440,11 @@ void md_capture_set_audio(MdCapturePipeline *pipe,
     pipe->capture_audio = enabled;
     pipe->audio_cb = cb;
     pipe->audio_cb_ctx = cb_ctx;
+    pthread_mutex_lock(&pipe->audio_lock);
+    pipe->audio_enabled_rt = enabled;
+    pipe->audio_cb_rt = cb;
+    pipe->audio_cb_ctx_rt = cb_ctx;
+    pthread_mutex_unlock(&pipe->audio_lock);
     pthread_mutex_unlock(&pipe->lock);
 }
 
@@ -1504,6 +1834,13 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 if (trigger_post_switch_idr) {
                     (void)md_capture_force_keyframe(pipe);
                 }
+                if (is_running) {
+                    if (candidate.capture_audio) {
+                        mac_audio_mute_host_speaker(pipe);
+                    } else {
+                        mac_audio_restore_host_speaker(pipe);
+                    }
+                }
                 st = MD_OK;
             }
         });
@@ -1771,6 +2108,7 @@ void md_capture_destroy(MdCapturePipeline *pipe) {
     }
     @autoreleasepool {
         md_capture_stop(pipe);
+        pthread_mutex_destroy(&pipe->audio_lock);
         pthread_mutex_destroy(&pipe->lock);
         delete pipe;
     }

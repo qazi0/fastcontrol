@@ -16,7 +16,6 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <objbase.h>
-#include <initguid.h>
 #include <wincodec.h>
 
 #include <algorithm>
@@ -764,8 +763,8 @@ MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
         }
     }
 
-    INPUT in{};
-    in.type = INPUT_MOUSE;
+    INPUT ins[2]{};
+    UINT count = 0u;
     double committed_x = g_cursor_x;
     double committed_y = g_cursor_y;
 
@@ -780,9 +779,10 @@ MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
             double cur_y = g_cursor_y;
             double dx_drift = got_actual ? ((double)actual.x - (double)std::llround(cur_x)) : 0.0;
             double dy_drift = got_actual ? ((double)actual.y - (double)std::llround(cur_y)) : 0.0;
-            /* Because SetCursorPos updates win32k synchronously on every move, actual.x/y matches
-             * our last committed integer pixel immediately; > 4 px drift means physical mouse input. */
-            bool phys_moved = got_actual && ((dx_drift * dx_drift + dy_drift * dy_drift) > 16.0);
+            /* SendInput updates GetCursorPos asynchronously via win32k RIT; only treat > 4 px
+             * drift as physical mouse movement once >= 50 ms have elapsed since our last move. */
+            bool settled = (now_us > g_last_cursor_move_us + 50000ULL);
+            bool phys_moved = got_actual && settled && ((dx_drift * dx_drift + dy_drift * dy_drift) > 16.0);
             if (!g_cursor_valid || now_us > g_last_cursor_move_us + 250000ULL || phys_moved) {
                 if (got_actual) {
                     cur_x = (double)actual.x;
@@ -815,14 +815,16 @@ MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
         committed_x = (double)ix;
         committed_y = (double)iy;
 
-        /* Move kernel cursor synchronously FIRST so GetCursorPos and ack_mouse_seq never lag. */
-        (void)SetCursorPos(ix, iy);
-
+        /* Do NOT call SetCursorPos before SendInput: moving gptCursorAsync directly causes win32k
+         * to see zero delta on the following SendInput and suppress WM_POINTERUPDATE / XAML drags. */
         LONG ax = 0, ay = 0;
         pixel_to_vdesk_abs((double)ix, (double)iy, &ax, &ay);
-        in.mi.dx = ax;
-        in.mi.dy = ay;
-        in.mi.dwFlags |= (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+        ins[count].type = INPUT_MOUSE;
+        ins[count].mi.dx = ax;
+        ins[count].mi.dy = ay;
+        ins[count].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE |
+                                MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE;
+        count++;
     } else {
         if (!g_cursor_valid || now_us > g_last_cursor_move_us + 250000ULL) {
             POINT actual{};
@@ -839,9 +841,11 @@ MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
     if (is_down) {
         uint8_t btn = (ev->button != MD_BTN_NONE) ? ev->button : MD_BTN_LEFT;
         g_held_buttons_mask |= button_to_mask(btn);
-        if (btn == MD_BTN_RIGHT) in.mi.dwFlags |= MOUSEEVENTF_RIGHTDOWN;
-        else if (btn == MD_BTN_MIDDLE) in.mi.dwFlags |= MOUSEEVENTF_MIDDLEDOWN;
-        else in.mi.dwFlags |= MOUSEEVENTF_LEFTDOWN;
+        ins[count].type = INPUT_MOUSE;
+        if (btn == MD_BTN_RIGHT) ins[count].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+        else if (btn == MD_BTN_MIDDLE) ins[count].mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN;
+        else ins[count].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        count++;
     } else if (is_up) {
         uint8_t btn = ev->button;
         if (btn == MD_BTN_NONE) {
@@ -851,14 +855,16 @@ MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
             else btn = MD_BTN_LEFT;
         }
         g_held_buttons_mask &= ~button_to_mask(btn);
-        if (btn == MD_BTN_RIGHT) in.mi.dwFlags |= MOUSEEVENTF_RIGHTUP;
-        else if (btn == MD_BTN_MIDDLE) in.mi.dwFlags |= MOUSEEVENTF_MIDDLEUP;
-        else in.mi.dwFlags |= MOUSEEVENTF_LEFTUP;
+        ins[count].type = INPUT_MOUSE;
+        if (btn == MD_BTN_RIGHT) ins[count].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+        else if (btn == MD_BTN_MIDDLE) ins[count].mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+        else ins[count].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        count++;
     }
 
     UINT sent = 0u;
-    if (in.mi.dwFlags != 0u) {
-        sent = SendInput(1u, &in, sizeof(INPUT));
+    if (count > 0u) {
+        sent = SendInput(count, ins, sizeof(INPUT));
     }
 
     if (out_nx || out_ny || out_disp_w || out_disp_h) {
@@ -867,7 +873,7 @@ MdStatus md_win_inject_mouse_ex(const MdMouseEvent *ev,
     }
 
     LeaveCriticalSection(&g_input_lock);
-    return (in.mi.dwFlags == 0u || sent == 1u) ? MD_OK : MD_ERR_IO;
+    return (count == 0u || sent == count) ? MD_OK : MD_ERR_IO;
 }
 
 MdStatus md_win_inject_mouse(const MdMouseEvent *ev, uint32_t focus_window_id, bool cropped) {

@@ -1097,17 +1097,22 @@ MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
     for (size_t i = 0u; i < path_count; ++i) {
         tcfg.paths[i] = paths[i];
     }
-    tcfg.initial_stream.target_width = sess->cfg.target_width;
-    tcfg.initial_stream.target_height = sess->cfg.target_height;
-    tcfg.initial_stream.target_fps = std::min(sess->cfg.target_fps, max_fps);
-    tcfg.initial_stream.max_bitrate_kbps = sess->cfg.max_bitrate_kbps;
-    tcfg.initial_stream.codec = sess->cfg.codec;
-    tcfg.initial_stream.preset = sess->cfg.preset;
+    FcMacViewerConfig cfg_snap;
+    pthread_mutex_lock(&sess->mu);
+    cfg_snap = sess->cfg;
+    pthread_mutex_unlock(&sess->mu);
+
+    tcfg.initial_stream.target_width = cfg_snap.target_width;
+    tcfg.initial_stream.target_height = cfg_snap.target_height;
+    tcfg.initial_stream.target_fps = std::min(cfg_snap.target_fps, max_fps);
+    tcfg.initial_stream.max_bitrate_kbps = cfg_snap.max_bitrate_kbps;
+    tcfg.initial_stream.codec = cfg_snap.codec;
+    tcfg.initial_stream.preset = cfg_snap.preset;
     uint8_t sflags = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR;
-    if (sess->cfg.codec == MD_CODEC_HEVC && sess->cfg.preset == MD_QUALITY_CRISP_TEXT) {
+    if (cfg_snap.codec == MD_CODEC_HEVC && cfg_snap.preset == MD_QUALITY_CRISP_TEXT) {
         sflags |= MD_STREAM_FLAG_CHROMA_444;
     }
-    if (sess->cfg.stream_audio) {
+    if (cfg_snap.stream_audio) {
         sflags |= MD_STREAM_FLAG_AUDIO;
     }
     tcfg.initial_stream.hi_dpi = sflags;
@@ -1225,9 +1230,16 @@ MdStatus fc_mac_viewer_session_set_stream_config(FcMacViewerSession *sess,
                                                  const MdStreamConfig *cfg) {
     if (!sess || !cfg) return MD_ERR_INVALID_ARG;
     pthread_mutex_lock(&sess->mu);
+    sess->cfg.target_width = cfg->target_width;
+    sess->cfg.target_height = cfg->target_height;
+    sess->cfg.target_fps = cfg->target_fps;
+    sess->cfg.max_bitrate_kbps = cfg->max_bitrate_kbps;
+    sess->cfg.codec = cfg->codec;
+    sess->cfg.preset = cfg->preset;
+    sess->cfg.stream_audio = ((cfg->hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u);
     MdTransport *tr = sess->transport;
     pthread_mutex_unlock(&sess->mu);
-    if (!tr) return MD_ERR_INVALID_ARG;
+    if (!tr) return MD_ERR_BUSY;
     return md_transport_client_set_stream_config(tr, cfg);
 }
 
@@ -1310,27 +1322,560 @@ void fc_mac_viewer_session_destroy(FcMacViewerSession *sess) {
 }
 
 /* =========================================================================
+ * Seq-Ordered Adaptive Audio Jitter Buffer + Smooth 3 ms PLC / Crossfade
+ * ========================================================================= */
+
+struct FcMacAudioJitterBuf {
+    static constexpr size_t kMaxSlots = 64u;
+    static constexpr size_t kSlotMask = kMaxSlots - 1u;
+    static constexpr size_t kMaxPktFrames = 576u;
+    static constexpr size_t kMaxFadeFrames = 288u; /* 3 ms up to 96 kHz */
+    static constexpr size_t kHistFrames = 320u;    /* ~6.7 ms tail for WSOLA expand & PLC */
+    static constexpr float kPi = 3.14159265358979323846f;
+
+    struct PktSlot {
+        bool valid = false;
+        uint32_t seq = 0u;
+        uint32_t frames = 0u;
+        int16_t pcm[kMaxPktFrames * 2u] = {};
+    };
+
+    explicit FcMacAudioJitterBuf(uint32_t sample_rate = 48000u) {
+        slots_.resize(kMaxSlots);
+        reset(sample_rate);
+    }
+
+    static inline int32_t seqDiff(uint32_t a, uint32_t b) {
+        return (int32_t)(a - b);
+    }
+
+    static inline int16_t clampI16(float v) {
+        if (v >= 32767.0f) return 32767;
+        if (v <= -32768.0f) return -32768;
+        return (int16_t)std::lrintf(v);
+    }
+
+    size_t fadeFrames() const {
+        size_t n = ((size_t)sample_rate_ * 3u) / 1000u; /* 3.0 ms */
+        if (n < 32u) n = 32u;
+        if (n > kMaxFadeFrames) n = kMaxFadeFrames;
+        return n;
+    }
+
+    void reset(uint32_t sample_rate) {
+        if (sample_rate < 8000u || sample_rate > 96000u) sample_rate = 48000u;
+        sample_rate_ = sample_rate;
+        pkt_frames_ = std::max<uint32_t>(40u, std::min<uint32_t>((uint32_t)kMaxPktFrames, sample_rate / 200u));
+        clearSlots();
+        has_seq_ = false;
+        play_seq_ = 0u;
+        highest_rx_seq_ = 0u;
+        priming_ = true;
+        faded_out_ = true;
+        need_fade_in_ = true;
+        fade_in_pos_ = 0u;
+        trim_cooldown_ = 0u;
+        expand_cooldown_ = 0u;
+        tail_len_ = 0u;
+        std::memset(tail_hist_, 0, sizeof(tail_hist_));
+        last_rx_us_ = 0u;
+        win_start_us_ = 0u;
+        win_max_gap_ms_ = 0.0;
+        prev_win_max_gap_ms_ = 0.0;
+        target_ms_ = 45.0; /* absorbs 20 ms SCStream bursts + Wi-Fi jitter from frame 0, relaxes to 25 ms on LAN */
+        packets_rx_ = 0u;
+        packets_played_ = 0u;
+        reordered_ = 0u;
+        duplicates_ = 0u;
+        late_dropped_ = 0u;
+        plc_concealed_ = 0u;
+        underruns_ = 0u;
+        crossfade_trims_ = 0u;
+    }
+
+    bool hasQueuedAudio() const {
+        return (queued_frames_ + (cur_frames_ - cur_off_)) > 0u;
+    }
+
+    void push(const uint8_t *pcm, size_t len, uint32_t seq, uint8_t channels, uint64_t now_us) {
+        if (!pcm || len == 0u) return;
+
+        int16_t tmp[kMaxPktFrames * 2u];
+        uint32_t nf = 0u;
+        if (channels == 1u) {
+            size_t samples = std::min<size_t>(len / 2u, kMaxPktFrames);
+            if (samples == 0u) return;
+            for (size_t i = 0u; i < samples; ++i) {
+                int16_t s_val = 0;
+                std::memcpy(&s_val, pcm + i * 2u, sizeof(int16_t));
+                tmp[i * 2u + 0u] = s_val;
+                tmp[i * 2u + 1u] = s_val;
+            }
+            nf = (uint32_t)samples;
+        } else {
+            size_t frames = std::min<size_t>(len / 4u, kMaxPktFrames);
+            if (frames == 0u) return;
+            std::memcpy(tmp, pcm, frames * 4u);
+            nf = (uint32_t)frames;
+        }
+
+        packets_rx_++;
+        pkt_frames_ = nf;
+
+        /* Track inter-burst gap envelope (ignoring <1.5 ms intra-burst packets and >150 ms silence pauses). */
+        if (last_rx_us_ > 0u && now_us > last_rx_us_) {
+            double dt_ms = (double)(now_us - last_rx_us_) / 1000.0;
+            if (dt_ms >= 1.5 && dt_ms <= 150.0) {
+                if (win_start_us_ == 0u) {
+                    win_start_us_ = now_us;
+                } else if (now_us >= win_start_us_ + 2000000ULL) {
+                    prev_win_max_gap_ms_ = win_max_gap_ms_;
+                    win_max_gap_ms_ = 0.0;
+                    win_start_us_ = now_us;
+                }
+                if (dt_ms > win_max_gap_ms_) {
+                    win_max_gap_ms_ = dt_ms;
+                }
+                double peak_gap = std::max(win_max_gap_ms_, prev_win_max_gap_ms_);
+                double desired = std::max(25.0, std::min(110.0, peak_gap + 14.0));
+                if (desired > target_ms_) {
+                    target_ms_ = desired; /* fast attack on burst/jitter increase */
+                } else {
+                    target_ms_ = target_ms_ * 0.992 + desired * 0.008; /* gentle decay */
+                }
+            }
+        }
+        bool idle_resync = (has_seq_ && queued_frames_ == 0u && cur_off_ == cur_frames_ &&
+                            last_rx_us_ > 0u && now_us > last_rx_us_ + 250000ULL);
+        last_rx_us_ = now_us;
+
+        if (!has_seq_) {
+            clearSlots();
+            has_seq_ = true;
+            play_seq_ = seq;
+            highest_rx_seq_ = seq;
+            priming_ = true;
+            faded_out_ = true;
+            need_fade_in_ = true;
+            fade_in_pos_ = 0u;
+        } else {
+            int32_t d = seqDiff(seq, play_seq_);
+            if (d < -64 || d > 256 || (idle_resync && d != 0)) {
+                /* Stream restarted or huge seq jump: resync cleanly without hanging. */
+                clearSlots();
+                play_seq_ = seq;
+                highest_rx_seq_ = seq;
+                priming_ = true;
+                faded_out_ = true;
+                need_fade_in_ = true;
+                fade_in_pos_ = 0u;
+            } else if (d < 0) {
+                late_dropped_++;
+                return;
+            } else if ((size_t)d >= kMaxSlots) {
+                /* Evict oldest slots so seq fits within our 64-slot ring. */
+                uint32_t new_play = seq - (uint32_t)(kMaxSlots - 1u);
+                while (seqDiff(new_play, play_seq_) > 0) {
+                    PktSlot &ev = slots_[play_seq_ & kSlotMask];
+                    if (ev.valid && ev.seq == play_seq_) {
+                        queued_frames_ = (queued_frames_ >= ev.frames) ? (queued_frames_ - ev.frames) : 0u;
+                        ev.valid = false;
+                    }
+                    play_seq_++;
+                }
+                need_fade_in_ = true;
+                fade_in_pos_ = 0u;
+            }
+        }
+
+        PktSlot &sl = slots_[seq & kSlotMask];
+        if (sl.valid && sl.seq == seq) {
+            duplicates_++;
+            return;
+        }
+        if (seqDiff(seq, highest_rx_seq_) < 0) {
+            reordered_++;
+        } else {
+            highest_rx_seq_ = seq;
+        }
+        if (sl.valid) {
+            queued_frames_ = (queued_frames_ >= sl.frames) ? (queued_frames_ - sl.frames) : 0u;
+        }
+        std::memcpy(sl.pcm, tmp, (size_t)nf * 4u);
+        sl.frames = nf;
+        sl.seq = seq;
+        sl.valid = true;
+        queued_frames_ += nf;
+    }
+
+    size_t pull(int16_t *out, size_t need_frames, uint64_t now_us) {
+        if (!out || need_frames == 0u) return 0u;
+        const size_t fade_n = fadeFrames();
+        const size_t total_avail = queued_frames_ + (size_t)(cur_frames_ - cur_off_);
+        const double avail_ms = (sample_rate_ > 0u)
+            ? ((double)total_avail * 1000.0 / (double)sample_rate_)
+            : 0.0;
+
+        if (priming_) {
+            bool flushed_short_burst = (total_avail > 0u && last_rx_us_ > 0u &&
+                                        now_us > last_rx_us_ + 40000ULL);
+            if (avail_ms >= target_ms_ || flushed_short_burst) {
+                priming_ = false;
+            } else {
+                std::memset(out, 0, need_frames * 4u);
+                faded_out_ = true;
+                need_fade_in_ = true;
+                fade_in_pos_ = 0u;
+                return need_frames;
+            }
+        }
+
+        if (trim_cooldown_ > 0u) {
+            trim_cooldown_--;
+        }
+        if (expand_cooldown_ > 0u) {
+            expand_cooldown_--;
+        }
+
+        size_t written = 0u;
+        while (written < need_frames) {
+            if (cur_off_ < cur_frames_) {
+                size_t n = std::min<size_t>(need_frames - written, (size_t)(cur_frames_ - cur_off_));
+                int16_t *dst = out + written * 2u;
+                const int16_t *src = cur_pcm_ + cur_off_ * 2u;
+                if (cur_is_plc_) {
+                    std::memcpy(dst, src, n * 4u);
+                } else {
+                    for (size_t i = 0u; i < n; ++i) {
+                        int16_t l = src[i * 2u + 0u];
+                        int16_t r = src[i * 2u + 1u];
+                        if (need_fade_in_) {
+                            float w = 0.5f * (1.0f - std::cos(kPi * (float)(fade_in_pos_ + 1u) /
+                                                              (float)(fade_n + 1u)));
+                            l = clampI16((float)l * w);
+                            r = clampI16((float)r * w);
+                            fade_in_pos_++;
+                            if (fade_in_pos_ >= fade_n) {
+                                need_fade_in_ = false;
+                            }
+                        }
+                        dst[i * 2u + 0u] = l;
+                        dst[i * 2u + 1u] = r;
+                    }
+                    appendTailHistory(dst, n);
+                    faded_out_ = false;
+                }
+                cur_off_ += (uint32_t)n;
+                written += n;
+                continue;
+            }
+
+            /* Need next packet into cur_pcm_. First check smooth backlog catch-up trim. */
+            const double max_backlog_ms = std::min(220.0, std::max(target_ms_ + 45.0, 95.0));
+            const double cur_q_ms = (double)queued_frames_ * 1000.0 / (double)sample_rate_;
+            if (cur_q_ms > max_backlog_ms && trim_cooldown_ == 0u) {
+                PktSlot &p0 = slots_[play_seq_ & kSlotMask];
+                PktSlot &p1 = slots_[(play_seq_ + 1u) & kSlotMask];
+                if (p0.valid && p0.seq == play_seq_ && p1.valid && p1.seq == play_seq_ + 1u) {
+                    /* Smooth 3 ms cosine crossfade from p0 into p1, dropping 1 packet cleanly. */
+                    std::memcpy(cur_pcm_, p1.pcm, (size_t)p1.frames * 4u);
+                    size_t cf_len = std::min<size_t>(fade_n, std::min<size_t>(p0.frames, p1.frames));
+                    for (size_t i = 0u; i < cf_len; ++i) {
+                        float w = 0.5f * (1.0f + std::cos(kPi * (float)(i + 1u) / (float)(cf_len + 1u)));
+                        float l = (float)p0.pcm[i * 2u + 0u] * w + (float)p1.pcm[i * 2u + 0u] * (1.0f - w);
+                        float r = (float)p0.pcm[i * 2u + 1u] * w + (float)p1.pcm[i * 2u + 1u] * (1.0f - w);
+                        cur_pcm_[i * 2u + 0u] = clampI16(l);
+                        cur_pcm_[i * 2u + 1u] = clampI16(r);
+                    }
+                    cur_frames_ = p1.frames;
+                    cur_off_ = 0u;
+                    cur_is_plc_ = false;
+                    size_t dropped_f = (size_t)p0.frames + (size_t)p1.frames;
+                    queued_frames_ = (queued_frames_ >= dropped_f) ? (queued_frames_ - dropped_f) : 0u;
+                    p0.valid = false;
+                    p1.valid = false;
+                    play_seq_ += 2u;
+                    packets_played_ += 2u;
+                    crossfade_trims_++;
+                    trim_cooldown_ = 4u;
+                    continue;
+                }
+            }
+
+            /* Proactive smooth WSOLA micro-expand when jitter target rises above current queue depth. */
+            if (cur_q_ms >= 10.0 && cur_q_ms + 10.0 < target_ms_ &&
+                expand_cooldown_ == 0u && !faded_out_ && tail_len_ >= 240u) {
+                PktSlot &p_next = slots_[play_seq_ & kSlotMask];
+                if (p_next.valid && p_next.seq == play_seq_ && p_next.frames >= 192u) {
+                    size_t lag = findBestPitchLag(36u, 192u, 48u);
+                    if (lag > p_next.frames) lag = p_next.frames;
+                    if (lag > (size_t)tail_len_) lag = (size_t)tail_len_;
+                    size_t base_hist = (size_t)tail_len_ - lag;
+                    for (size_t i = 0u; i < lag; ++i) {
+                        float w = 0.5f * (1.0f + std::cos(kPi * (float)(i + 1u) / (float)(lag + 1u)));
+                        float l = (float)p_next.pcm[i * 2u + 0u] * w +
+                                  (float)tail_hist_[(base_hist + i) * 2u + 0u] * (1.0f - w);
+                        float r = (float)p_next.pcm[i * 2u + 1u] * w +
+                                  (float)tail_hist_[(base_hist + i) * 2u + 1u] * (1.0f - w);
+                        cur_pcm_[i * 2u + 0u] = clampI16(l);
+                        cur_pcm_[i * 2u + 1u] = clampI16(r);
+                    }
+                    cur_frames_ = (uint32_t)lag;
+                    cur_off_ = 0u;
+                    cur_is_plc_ = false;
+                    expand_cooldown_ = 4u;
+                    continue;
+                }
+            }
+
+            /* Normal ordered pop of play_seq_. */
+            PktSlot &sl = slots_[play_seq_ & kSlotMask];
+            if (sl.valid && sl.seq == play_seq_) {
+                std::memcpy(cur_pcm_, sl.pcm, (size_t)sl.frames * 4u);
+                cur_frames_ = sl.frames;
+                cur_off_ = 0u;
+                cur_is_plc_ = false;
+                queued_frames_ = (queued_frames_ >= sl.frames) ? (queued_frames_ - sl.frames) : 0u;
+                sl.valid = false;
+                play_seq_++;
+                packets_played_++;
+                continue;
+            }
+
+            /* Missing play_seq_ while newer packets are already queued: smooth 3 ms mirrored PLC. */
+            if (has_seq_ && queued_frames_ > 0u && seqDiff(highest_rx_seq_, play_seq_) > 0) {
+                play_seq_++;
+                plc_concealed_++;
+                uint32_t plc_f = std::max<uint32_t>(32u, std::min<uint32_t>((uint32_t)kMaxPktFrames, pkt_frames_));
+                synthesizeFadeOut(cur_pcm_, plc_f, fade_n);
+                cur_frames_ = plc_f;
+                cur_off_ = 0u;
+                cur_is_plc_ = true;
+                faded_out_ = true;
+                need_fade_in_ = true;
+                fade_in_pos_ = 0u;
+                continue;
+            }
+
+            /* Buffer empty: genuine silence tail or real network underrun. */
+            size_t rem = need_frames - written;
+            int16_t *dst = out + written * 2u;
+            if (!faded_out_) {
+                bool tail_active = tailHasActiveAudio();
+                synthesizeFadeOut(dst, rem, fade_n);
+                faded_out_ = true;
+                need_fade_in_ = true;
+                fade_in_pos_ = 0u;
+                if (tail_active && last_rx_us_ > 0u && now_us < last_rx_us_ + 150000ULL) {
+                    underruns_++;
+                    target_ms_ = std::min(110.0, target_ms_ + 15.0);
+                    double est_gap = std::max(0.0, target_ms_ - 14.0);
+                    if (est_gap > win_max_gap_ms_) win_max_gap_ms_ = est_gap;
+                }
+            } else {
+                std::memset(dst, 0, rem * 4u);
+            }
+            priming_ = true;
+            written = need_frames;
+            break;
+        }
+        return need_frames;
+    }
+
+    void getStats(FcMacAudioJitterStats *out_stats) const {
+        if (!out_stats) return;
+        std::memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->packets_rx = packets_rx_;
+        out_stats->packets_played = packets_played_;
+        out_stats->reordered = reordered_;
+        out_stats->duplicates = duplicates_;
+        out_stats->late_dropped = late_dropped_;
+        out_stats->plc_concealed = plc_concealed_;
+        out_stats->underruns = underruns_;
+        out_stats->crossfade_trims = crossfade_trims_;
+        out_stats->target_ms = (uint32_t)std::llround(target_ms_);
+        size_t total_f = queued_frames_ + (size_t)(cur_frames_ - cur_off_);
+        out_stats->buffered_ms = (sample_rate_ > 0u)
+            ? (uint32_t)std::llround((double)total_f * 1000.0 / (double)sample_rate_)
+            : 0u;
+    }
+
+private:
+    void clearSlots() {
+        for (size_t i = 0u; i < kMaxSlots; ++i) {
+            slots_[i].valid = false;
+            slots_[i].frames = 0u;
+        }
+        queued_frames_ = 0u;
+        cur_frames_ = 0u;
+        cur_off_ = 0u;
+        cur_is_plc_ = false;
+    }
+
+    bool tailHasActiveAudio() const {
+        for (size_t i = 0u; i < (size_t)tail_len_ * 2u; ++i) {
+            if (std::abs((int)tail_hist_[i]) > 8) return true;
+        }
+        return false;
+    }
+
+    void appendTailHistory(const int16_t *stereo, size_t n) {
+        if (n == 0u) return;
+        if (n >= kHistFrames) {
+            std::memcpy(tail_hist_, stereo + (n - kHistFrames) * 2u, kHistFrames * 4u);
+            tail_len_ = (uint32_t)kHistFrames;
+            return;
+        }
+        size_t keep = std::min<size_t>((size_t)tail_len_, kHistFrames - n);
+        if (keep > 0u) {
+            std::memmove(tail_hist_, tail_hist_ + ((size_t)tail_len_ - keep) * 2u, keep * 4u);
+        }
+        std::memcpy(tail_hist_ + keep * 2u, stereo, n * 4u);
+        tail_len_ = (uint32_t)(keep + n);
+    }
+
+    size_t findBestPitchLag(size_t min_lag, size_t max_lag, size_t cmp_len) const {
+        if ((size_t)tail_len_ < min_lag + cmp_len) return min_lag;
+        size_t hi = std::min<size_t>(max_lag, (size_t)tail_len_ - cmp_len);
+        size_t best_lag = min_lag;
+        uint64_t best_sad = UINT64_MAX;
+        size_t ref_start = (size_t)tail_len_ - cmp_len;
+        for (size_t lag = min_lag; lag <= hi; ++lag) {
+            size_t cmp_start = ref_start - lag;
+            uint64_t sad = 0u;
+            for (size_t k = 0u; k < cmp_len; ++k) {
+                int a = (int)tail_hist_[(ref_start + k) * 2u];
+                int b = (int)tail_hist_[(cmp_start + k) * 2u];
+                sad += (uint64_t)std::abs(a - b);
+            }
+            if (sad < best_sad) {
+                best_sad = sad;
+                best_lag = lag;
+            }
+        }
+        return best_lag;
+    }
+
+    void synthesizeFadeOut(int16_t *dst, size_t frames, size_t fade_n) {
+        std::memset(dst, 0, frames * 4u);
+        if (faded_out_ || tail_len_ == 0u || frames == 0u) {
+            tail_len_ = 0u;
+            return;
+        }
+        /* Mirrored tail + smooth cosine taper: sample[0] == tail_last (zero step jump). */
+        size_t flen = std::min<size_t>(frames, std::min<size_t>(fade_n, (size_t)tail_len_));
+        for (size_t i = 0u; i < flen; ++i) {
+            size_t src_idx = (size_t)tail_len_ - 1u - i;
+            float w = 0.5f * (1.0f + std::cos(kPi * (float)(i + 1u) / (float)(flen + 1u)));
+            dst[i * 2u + 0u] = clampI16((float)tail_hist_[src_idx * 2u + 0u] * w);
+            dst[i * 2u + 1u] = clampI16((float)tail_hist_[src_idx * 2u + 1u] * w);
+        }
+        tail_len_ = 0u;
+    }
+
+    std::vector<PktSlot> slots_;
+    uint32_t sample_rate_ = 48000u;
+    uint32_t pkt_frames_ = 240u;
+    bool has_seq_ = false;
+    uint32_t play_seq_ = 0u;
+    uint32_t highest_rx_seq_ = 0u;
+    size_t queued_frames_ = 0u;
+    int16_t cur_pcm_[kMaxPktFrames * 2u] = {};
+    uint32_t cur_frames_ = 0u;
+    uint32_t cur_off_ = 0u;
+    bool cur_is_plc_ = false;
+    int16_t tail_hist_[kHistFrames * 2u] = {};
+    uint32_t tail_len_ = 0u;
+    bool priming_ = true;
+    bool faded_out_ = true;
+    bool need_fade_in_ = true;
+    uint32_t fade_in_pos_ = 0u;
+    uint32_t trim_cooldown_ = 0u;
+    uint32_t expand_cooldown_ = 0u;
+    uint64_t last_rx_us_ = 0u;
+    uint64_t win_start_us_ = 0u;
+    double win_max_gap_ms_ = 0.0;
+    double prev_win_max_gap_ms_ = 0.0;
+    double target_ms_ = 35.0;
+    uint64_t packets_rx_ = 0u;
+    uint64_t packets_played_ = 0u;
+    uint64_t reordered_ = 0u;
+    uint64_t duplicates_ = 0u;
+    uint64_t late_dropped_ = 0u;
+    uint64_t plc_concealed_ = 0u;
+    uint64_t underruns_ = 0u;
+    uint64_t crossfade_trims_ = 0u;
+};
+
+FcMacAudioJitterBuf *fc_mac_audio_jb_create(uint32_t sample_rate) {
+    return new FcMacAudioJitterBuf(sample_rate);
+}
+
+void fc_mac_audio_jb_destroy(FcMacAudioJitterBuf *jb) {
+    delete jb;
+}
+
+void fc_mac_audio_jb_reset(FcMacAudioJitterBuf *jb, uint32_t sample_rate) {
+    if (jb) jb->reset(sample_rate);
+}
+
+void fc_mac_audio_jb_push(FcMacAudioJitterBuf *jb,
+                          const uint8_t *pcm,
+                          size_t len,
+                          uint32_t seq,
+                          uint8_t channels,
+                          uint64_t now_us) {
+    if (jb) jb->push(pcm, len, seq, channels, now_us);
+}
+
+size_t fc_mac_audio_jb_pull(FcMacAudioJitterBuf *jb,
+                            int16_t *out_stereo_pcm,
+                            size_t need_frames,
+                            uint64_t now_us) {
+    return jb ? jb->pull(out_stereo_pcm, need_frames, now_us) : 0u;
+}
+
+void fc_mac_audio_jb_get_stats(const FcMacAudioJitterBuf *jb,
+                               FcMacAudioJitterStats *out_stats) {
+    if (jb) jb->getStats(out_stats);
+}
+
+/* =========================================================================
  * Low-Latency CoreAudio AudioQueue Playback (48 kHz Stereo PCM16)
  * ========================================================================= */
 
 class FcMacAudioPlayer {
 public:
-    FcMacAudioPlayer() { pthread_mutex_init(&mu_, NULL); }
+    FcMacAudioPlayer() {
+        pthread_mutex_init(&lifecycle_mu_, NULL);
+        pthread_mutex_init(&mu_, NULL);
+    }
     ~FcMacAudioPlayer() {
         stop();
         pthread_mutex_destroy(&mu_);
+        pthread_mutex_destroy(&lifecycle_mu_);
     }
 
-    void start(uint32_t sample_rate = 48000u) {
-        pthread_mutex_lock(&mu_);
-        if (started_ && sample_rate_ == sample_rate) {
-            pthread_mutex_unlock(&mu_);
-            return;
-        }
-        pthread_mutex_unlock(&mu_);
-        stop();
-
+    bool start(uint32_t sample_rate = 48000u) {
         if (sample_rate < 8000u || sample_rate > 96000u) sample_rate = 48000u;
+
+        pthread_mutex_lock(&lifecycle_mu_);
+        pthread_mutex_lock(&mu_);
+        AudioQueueRef cur_q = queue_;
+        bool already_ok = (started_ && cur_q != NULL && sample_rate_ == sample_rate);
+        pthread_mutex_unlock(&mu_);
+        if (already_ok) {
+            UInt32 is_running = 0u;
+            UInt32 sz = sizeof(is_running);
+            if (AudioQueueGetProperty(cur_q, kAudioQueueProperty_IsRunning, &is_running, &sz) == noErr &&
+                is_running != 0u) {
+                pthread_mutex_unlock(&lifecycle_mu_);
+                return true;
+            }
+        }
+
+        stopLocked();
+
         AudioStreamBasicDescription fmt;
         std::memset(&fmt, 0, sizeof(fmt));
         fmt.mSampleRate = (Float64)sample_rate;
@@ -1345,39 +1890,106 @@ public:
         AudioQueueRef q = NULL;
         OSStatus err = AudioQueueNewOutput(&fmt, audioQueueCallback, this, NULL, NULL, 0, &q);
         if (err != noErr || !q) {
-            return;
+            std::fprintf(stderr, "[viewer-audio] AudioQueueNewOutput failed: %d (sr=%u)\n",
+                         (int)err, (unsigned)sample_rate);
+            pthread_mutex_lock(&mu_);
+            last_start_fail_us_ = md_now_us();
+            pthread_mutex_unlock(&mu_);
+            pthread_mutex_unlock(&lifecycle_mu_);
+            return false;
         }
 
-        const uint32_t buf_bytes = (sample_rate / 100u) * 4u; /* 10 ms stereo PCM16 */
-        const size_t ring_cap = (size_t)sample_rate * 4u / 4u; /* 250 ms ring */
+        (void)AudioQueueSetParameter(q, kAudioQueueParam_Volume, 1.0f);
+
+        /* 5 ms stereo PCM16 buffers match wire 240-sample frames (960 bytes @ 48 kHz). */
+        const uint32_t buf_bytes = std::max<uint32_t>(384u, ((sample_rate / 200u) * 4u) & ~3u);
 
         pthread_mutex_lock(&mu_);
         queue_ = q;
         sample_rate_ = sample_rate;
-        ring_.assign(ring_cap, 0u);
-        rd_ = 0u;
-        wr_ = 0u;
-        used_ = 0u;
+        buf_bytes_ = buf_bytes;
+        jb_.reset(sample_rate);
         started_ = true;
+        last_cb_us_ = md_now_us();
+        last_start_fail_us_ = 0u;
+        uint32_t enqueued = 0u;
         for (int i = 0; i < kBufCount; ++i) {
             buffers_[i] = NULL;
             if (AudioQueueAllocateBuffer(q, buf_bytes, &buffers_[i]) == noErr && buffers_[i]) {
                 buffers_[i]->mAudioDataByteSize = buf_bytes;
                 std::memset(buffers_[i]->mAudioData, 0, buf_bytes);
-                AudioQueueEnqueueBuffer(q, buffers_[i], 0, NULL);
+                if (AudioQueueEnqueueBuffer(q, buffers_[i], 0, NULL) == noErr) {
+                    enqueued++;
+                }
             }
         }
         pthread_mutex_unlock(&mu_);
-        (void)AudioQueueStart(q, NULL);
+
+        OSStatus start_err = (enqueued > 0u) ? AudioQueueStart(q, NULL) : kAudioQueueErr_InvalidBuffer;
+        if (start_err != noErr) {
+            std::fprintf(stderr, "[viewer-audio] AudioQueueStart failed: %d (enqueued=%u sr=%u)\n",
+                         (int)start_err, (unsigned)enqueued, (unsigned)sample_rate);
+            stopLocked();
+            pthread_mutex_lock(&mu_);
+            last_start_fail_us_ = md_now_us();
+            pthread_mutex_unlock(&mu_);
+            pthread_mutex_unlock(&lifecycle_mu_);
+            return false;
+        }
+
+        pthread_mutex_unlock(&lifecycle_mu_);
+        return true;
     }
 
     void stop() {
+        pthread_mutex_lock(&lifecycle_mu_);
+        stopLocked();
+        pthread_mutex_unlock(&lifecycle_mu_);
+    }
+
+    void enqueue(const uint8_t *pcm,
+                 size_t len,
+                 uint32_t seq,
+                 uint32_t sample_rate,
+                 uint8_t channels = 2u) {
+        if (!pcm || len == 0u) return;
+        uint32_t eff_sr = (sample_rate >= 8000u && sample_rate <= 96000u) ? sample_rate : 48000u;
+
+        uint64_t now_us = md_now_us();
+        bool need_restart = false;
+        pthread_mutex_lock(&mu_);
+        bool stalled = (started_ && jb_.hasQueuedAudio() && last_cb_us_ > 0u &&
+                        now_us > last_cb_us_ + 750000u);
+        if (!started_ || sample_rate_ != eff_sr || stalled) {
+            if (last_start_fail_us_ == 0u || now_us > last_start_fail_us_ + 500000u) {
+                need_restart = true;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        if (need_restart) {
+            if (!start(eff_sr)) {
+                return;
+            }
+        }
+
+        pthread_mutex_lock(&mu_);
+        if (started_) {
+            jb_.push(pcm, len, seq, channels, now_us);
+        }
+        pthread_mutex_unlock(&mu_);
+    }
+
+private:
+    static const int kBufCount = 4;
+
+    void stopLocked() {
         AudioQueueRef q = NULL;
         pthread_mutex_lock(&mu_);
         q = queue_;
         queue_ = NULL;
         started_ = false;
-        rd_ = wr_ = used_ = 0u;
+        jb_.reset(sample_rate_);
         pthread_mutex_unlock(&mu_);
         if (q) {
             (void)AudioQueueStop(q, true);
@@ -1385,99 +1997,43 @@ public:
         }
         pthread_mutex_lock(&mu_);
         for (int i = 0; i < kBufCount; ++i) buffers_[i] = NULL;
-        ring_.clear();
         pthread_mutex_unlock(&mu_);
     }
-
-    void enqueue(const uint8_t *pcm, size_t len, uint32_t sample_rate) {
-        if (!pcm || len == 0u) return;
-        if (sample_rate >= 8000u && sample_rate <= 96000u) {
-            bool need_restart = false;
-            pthread_mutex_lock(&mu_);
-            need_restart = (!started_ || sample_rate_ != sample_rate);
-            pthread_mutex_unlock(&mu_);
-            if (need_restart) {
-                start(sample_rate);
-            }
-        }
-        pthread_mutex_lock(&mu_);
-        if (!started_ || ring_.empty()) {
-            pthread_mutex_unlock(&mu_);
-            return;
-        }
-        size_t cap = ring_.size();
-        /* Keep steady-state audio latency tight (~20 ms): if backlog > 75 ms, trim oldest. */
-        size_t max_backlog = ((size_t)sample_rate_ * 4u * 75u) / 1000u;
-        size_t target_backlog = ((size_t)sample_rate_ * 4u * 20u) / 1000u;
-        if (max_backlog > cap) max_backlog = cap;
-        if (used_ + len > max_backlog) {
-            size_t want_drop = (used_ + len > target_backlog) ? (used_ + len - target_backlog) : 0u;
-            if (want_drop > used_) want_drop = used_;
-            want_drop &= ~3u; /* preserve stereo frame alignment */
-            rd_ = (rd_ + want_drop) % cap;
-            used_ -= want_drop;
-        }
-        if (len > cap - used_) {
-            size_t drop = (len - (cap - used_) + 3u) & ~3u;
-            if (drop > used_) drop = used_;
-            rd_ = (rd_ + drop) % cap;
-            used_ -= drop;
-        }
-        size_t to_write = std::min(len, cap - used_);
-        size_t first = std::min(to_write, cap - wr_);
-        std::memcpy(ring_.data() + wr_, pcm, first);
-        if (to_write > first) {
-            std::memcpy(ring_.data(), pcm + first, to_write - first);
-        }
-        wr_ = (wr_ + to_write) % cap;
-        used_ += to_write;
-        pthread_mutex_unlock(&mu_);
-    }
-
-private:
-    static const int kBufCount = 4;
 
     static void audioQueueCallback(void *user_data, AudioQueueRef q, AudioQueueBufferRef buf) {
         FcMacAudioPlayer *self = static_cast<FcMacAudioPlayer *>(user_data);
         if (!self || !buf) return;
-        uint32_t need = buf->mAudioDataBytesCapacity;
-        uint8_t *dst = static_cast<uint8_t *>(buf->mAudioData);
-        size_t copied = 0u;
+        uint32_t need_bytes = buf->mAudioDataBytesCapacity & ~3u;
+        size_t need_frames = (size_t)need_bytes / 4u;
+        int16_t *dst = static_cast<int16_t *>(buf->mAudioData);
+        uint64_t now_us = md_now_us();
 
         pthread_mutex_lock(&self->mu_);
-        bool alive = (self->started_ && self->queue_ == q && !self->ring_.empty());
-        if (alive && self->used_ > 0u) {
-            size_t cap = self->ring_.size();
-            copied = std::min<size_t>(need, self->used_);
-            copied &= ~3u;
-            size_t first = std::min(copied, cap - self->rd_);
-            std::memcpy(dst, self->ring_.data() + self->rd_, first);
-            if (copied > first) {
-                std::memcpy(dst + first, self->ring_.data(), copied - first);
-            }
-            self->rd_ = (self->rd_ + copied) % cap;
-            self->used_ -= copied;
+        bool alive = (self->started_ && self->queue_ == q);
+        if (alive && need_frames > 0u) {
+            self->last_cb_us_ = now_us;
+            (void)self->jb_.pull(dst, need_frames, now_us);
+        } else if (need_bytes > 0u) {
+            std::memset(dst, 0, need_bytes);
         }
         pthread_mutex_unlock(&self->mu_);
 
-        if (copied < need) {
-            std::memset(dst + copied, 0, need - copied);
-        }
-        buf->mAudioDataByteSize = need;
+        buf->mAudioDataByteSize = need_bytes;
         if (alive) {
             (void)AudioQueueEnqueueBuffer(q, buf, 0, NULL);
         }
     }
 
+    pthread_mutex_t lifecycle_mu_;
     pthread_mutex_t mu_;
     AudioQueueRef queue_ = NULL;
-    AudioQueueBufferRef buffers_[kBufCount] = {NULL, NULL, NULL, NULL};
+    AudioQueueBufferRef buffers_[kBufCount] = {};
     uint32_t sample_rate_ = 48000u;
+    uint32_t buf_bytes_ = 960u;
     bool started_ = false;
-    std::vector<uint8_t> ring_;
-    size_t rd_ = 0u;
-    size_t wr_ = 0u;
-    size_t used_ = 0u;
+    uint64_t last_cb_us_ = 0u;
+    uint64_t last_start_fail_us_ = 0u;
+    FcMacAudioJitterBuf jb_;
 };
 
 /* =========================================================================
@@ -1544,6 +2100,7 @@ private:
     BOOL _pendingCloseAfterExitFS;
     NSInteger _lastPasteboardCount;
     std::set<uint16_t> _heldKeys;
+    uint8_t _heldMouseButtons;
 
     CFMachPortRef _eventTap;
     CFRunLoopSourceRef _eventTapSource;
@@ -1561,7 +2118,7 @@ private:
 - (void)setCursorHighlightEnabled:(BOOL)enabled;
 - (void)setSyncClipboardEnabled:(BOOL)enabled;
 - (void)setStreamAudioEnabled:(BOOL)enabled;
-- (void)enqueueAudioBytes:(const uint8_t *)pcm len:(size_t)len sampleRate:(uint32_t)sr;
+- (void)enqueueAudioBytes:(const uint8_t *)pcm len:(size_t)len seq:(uint32_t)seq sampleRate:(uint32_t)sr channels:(uint8_t)ch;
 - (void)handleMouseEvent:(NSEvent *)event kind:(MdMouseAction)action button:(MdMouseButton)btn;
 - (void)handleScrollEvent:(NSEvent *)event;
 - (void)handleKeyEvent:(NSEvent *)event isDown:(BOOL)isDown;
@@ -1918,6 +2475,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _exitingFullScreen = NO;
         _pendingCloseAfterExitFS = NO;
         _lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
+        _heldMouseButtons = 0u;
         _eventTap = NULL;
         _eventTapSource = NULL;
         _connectGroup = dispatch_group_create();
@@ -2065,7 +2623,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     }
     CGFloat totalW = x + 4.0;
     BOOL isFS = (_window.styleMask & NSWindowStyleMaskFullScreen) != 0;
-    CGFloat topMargin = isFS ? 12.0 : 32.0;
+    CGFloat topMargin = isFS ? 42.0 : 32.0;
     CGFloat y = _toolbarVisible ? (bounds.size.height - topMargin - 44.0) : (bounds.size.height + 16.0);
     _toolbarPill.frame = NSMakeRect(std::max((CGFloat)12.0, (bounds.size.width - totalW) * 0.5),
                                     y, totalW, 44.0);
@@ -2294,11 +2852,21 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _statusDot.hidden = YES;
         _centerStatusLabel.stringValue = @"Waiting For Video Frame";
         [self layoutToolbar];
+        if (!_hasAppliedStreamCfg ||
+            ((_appliedStreamCfg.hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u) !=
+                _streamAudio.load(std::memory_order_acquire)) {
+            [self applyStreamConfigNow];
+        }
+        if (_streamAudio.load(std::memory_order_acquire)) {
+            _audioPlayer.start(48000u);
+        }
         if (_uiCb) _uiCb(_uiCtx, true, "connected", NULL);
     } else if ([phase isEqualToString:@"reconnecting"]) {
         _statusDot.hidden = NO;
         _statusDot.layer.backgroundColor = fc_rgb(233, 176, 79, 1.0).CGColor;
         _statsLabel.stringValue = @"Reconnecting";
+        _hasAppliedStreamCfg = NO;
+        _heldMouseButtons = 0u;
         _awaitingKeyframe.store(true, std::memory_order_release);
         [self revealToolbarAutoHide:NO];
     } else if ([phase isEqualToString:@"failed"]) {
@@ -2307,6 +2875,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _statsLabel.stringValue = @"Offline";
         _centerStatusLabel.hidden = NO;
         _centerStatusLabel.stringValue = errorMsg.length ? errorMsg : @"Could Not Connect To Live Screen";
+        _heldMouseButtons = 0u;
         [self revealToolbarAutoHide:NO];
         if (_uiCb) _uiCb(_uiCtx, true, "failed", errorMsg ? errorMsg.UTF8String : "Could Not Connect");
     }
@@ -2342,6 +2911,9 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     MdTelemetrySnapshot snap;
     fc_mac_viewer_session_get_telemetry(_session, &snap);
     if (snap.session_state == MD_STATE_CONNECTED) {
+        if (!_hasAppliedStreamCfg) {
+            [self applyStreamConfigNow];
+        }
         uint16_t vw = _videoW.load(std::memory_order_relaxed);
         uint16_t vh = _videoH.load(std::memory_order_relaxed);
         const char *codecStr = (snap.codec == MD_CODEC_H264) ? "H.264" : "HEVC";
@@ -2551,12 +3123,29 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     [self applyActiveCursor];
 }
 
+static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
+    switch (btn) {
+        case MD_BTN_LEFT:   return 1u << 0;
+        case MD_BTN_RIGHT:  return 1u << 1;
+        case MD_BTN_MIDDLE: return 1u << 2;
+        default:            return 0u;
+    }
+}
+
 - (void)handleMouseEvent:(NSEvent *)event kind:(MdMouseAction)action button:(MdMouseButton)btn {
     if (!_session || _closing.load(std::memory_order_acquire)) return;
     NSPoint pt = [_canvasView convertPoint:event.locationInWindow fromView:nil];
-    if (_toolbarVisible && NSPointInRect(pt, _toolbarPill.frame) &&
-        (action == MD_MOUSE_DOWN || action == MD_MOUSE_UP)) {
-        return;
+    uint8_t btnMask = fc_mouse_btn_mask(btn);
+    if (_toolbarVisible && NSPointInRect(pt, _toolbarPill.frame)) {
+        if (action == MD_MOUSE_DOWN) {
+            return;
+        }
+        if (action == MD_MOUSE_MOVE_ABS && _heldMouseButtons == 0u) {
+            return;
+        }
+        if (action == MD_MOUSE_UP && (_heldMouseButtons & btnMask) == 0u) {
+            return;
+        }
     }
     NSRect bounds = _canvasView.bounds;
     double rx = 0, ry = 0, rw = 0, rh = 0;
@@ -2582,7 +3171,12 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     ev.y = ny;
 
     bool fast = (action == MD_MOUSE_MOVE_ABS);
-    (void)fc_mac_viewer_session_send_mouse(_session, &ev, fast);
+    MdStatus mst = fc_mac_viewer_session_send_mouse(_session, &ev, fast);
+    if (action == MD_MOUSE_DOWN && mst == MD_OK) {
+        _heldMouseButtons |= btnMask;
+    } else if (action == MD_MOUSE_UP) {
+        _heldMouseButtons &= (uint8_t)~btnMask;
+    }
 }
 
 - (void)handleScrollEvent:(NSEvent *)event {
@@ -2668,6 +3262,24 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         (void)fc_mac_viewer_session_send_key(_session, &ev);
     }
     _heldKeys.clear();
+}
+
+- (void)releaseAllHeldMouseButtons {
+    uint8_t mask = _heldMouseButtons;
+    _heldMouseButtons = 0u;
+    if (!_session || mask == 0u) {
+        return;
+    }
+    static const MdMouseButton kBtns[3] = { MD_BTN_LEFT, MD_BTN_RIGHT, MD_BTN_MIDDLE };
+    for (int i = 0; i < 3; ++i) {
+        if ((mask & fc_mouse_btn_mask(kBtns[i])) == 0u) continue;
+        MdMouseEvent ev;
+        std::memset(&ev, 0, sizeof(ev));
+        ev.action = (uint8_t)MD_MOUSE_UP_AT_CURSOR;
+        ev.button = (uint8_t)kBtns[i];
+        ev.click_count = 1u;
+        (void)fc_mac_viewer_session_send_mouse(_session, &ev, false);
+    }
 }
 
 - (void)updateVideoCursorFromHostX:(uint16_t)nx y:(uint16_t)ny {
@@ -2784,14 +3396,16 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     bool codecChanged = (!_hasAppliedStreamCfg ||
                          _appliedStreamCfg.codec != sc.codec ||
                          ((_appliedStreamCfg.hi_dpi ^ sc.hi_dpi) & MD_STREAM_FLAG_CHROMA_444) != 0u);
+    MdStatus send_st = fc_mac_viewer_session_set_stream_config(_session, &sc);
+    if (send_st != MD_OK) {
+        _hasAppliedStreamCfg = NO;
+        return;
+    }
     _appliedStreamCfg = sc;
     _hasAppliedStreamCfg = YES;
     if (codecChanged) {
         _awaitingKeyframe.store(true, std::memory_order_release);
         _lastIdrReqUs.store(md_now_us(), std::memory_order_relaxed);
-    }
-    (void)fc_mac_viewer_session_set_stream_config(_session, &sc);
-    if (codecChanged) {
         (void)fc_mac_viewer_session_request_idr(_session);
     }
 }
@@ -2916,24 +3530,30 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 - (void)setStreamAudioEnabled:(BOOL)enabled {
     bool want = enabled ? true : false;
     _streamAudio.store(want, std::memory_order_release);
-    _cfg.stream_audio = want;
     if (want) {
         _audioPlayer.start(48000u);
     } else {
         _audioPlayer.stop();
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self->_closing.load(std::memory_order_acquire) && self->_audioBtn) {
+    void (^applyOnMain)(void) = ^{
+        if (self->_closing.load(std::memory_order_acquire)) return;
+        self->_cfg.stream_audio = want;
+        if (self->_audioBtn) {
             style_toggle_btn(self->_audioBtn, @"Audio", want ? YES : NO);
             [self layoutToolbar];
         }
-    });
-    [self applyStreamConfigNow];
+        [self applyStreamConfigNow];
+    };
+    if ([NSThread isMainThread]) {
+        applyOnMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyOnMain);
+    }
 }
 
-- (void)enqueueAudioBytes:(const uint8_t *)pcm len:(size_t)len sampleRate:(uint32_t)sr {
+- (void)enqueueAudioBytes:(const uint8_t *)pcm len:(size_t)len seq:(uint32_t)seq sampleRate:(uint32_t)sr channels:(uint8_t)ch {
     if (_closing.load(std::memory_order_acquire) || !_streamAudio.load(std::memory_order_acquire)) return;
-    _audioPlayer.enqueue(pcm, len, sr);
+    _audioPlayer.enqueue(pcm, len, seq, sr, ch);
 }
 
 - (void)focusWindow {
@@ -3022,7 +3642,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     (void)notification;
     [self unhideCursorIfNeeded];
     [self releaseAllHeldKeys];
-    _audioPlayer.stop();
+    [self releaseAllHeldMouseButtons];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -3049,6 +3669,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     }
 
     [self releaseAllHeldKeys];
+    [self releaseAllHeldMouseButtons];
     _audioPlayer.stop();
 
     if (_canvasView.displayLayer) {
@@ -3215,10 +3836,10 @@ static void ui_viewer_on_audio(void *ctx,
                                uint8_t channels,
                                uint8_t format,
                                uint16_t frame_samples) {
-    (void)seq; (void)pts_us; (void)channels; (void)frame_samples;
+    (void)pts_us; (void)frame_samples;
     FcScreenViewerController *ctrl = (__bridge FcScreenViewerController *)ctx;
     if (!ctrl || !audio_data || audio_len == 0u || format != MD_AUDIO_FMT_PCM16) return;
-    [ctrl enqueueAudioBytes:audio_data len:audio_len sampleRate:sample_rate];
+    [ctrl enqueueAudioBytes:audio_data len:audio_len seq:seq sampleRate:sample_rate channels:channels];
 }
 
 /* =========================================================================

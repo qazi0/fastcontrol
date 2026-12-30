@@ -9,6 +9,7 @@
 #endif
 
 #include "types.h"
+#include "screen/fc_gui.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -127,11 +128,13 @@ static const char *http_status_text(int status) {
         case 202: return "Accepted";
         case 204: return "No Content";
         case 206: return "Partial Content";
+        case 304: return "Not Modified";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
         case 413: return "Payload Too Large";
         case 414: return "URI Too Long";
         case 415: return "Unsupported Media Type";
@@ -539,6 +542,7 @@ static void handle_pairing_get(Hub *hub, const HttpRequest *req, HttpResponse *r
     yyjson_mut_val *caps = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_bool(doc, caps, "agents", true);
     yyjson_mut_obj_add_bool(doc, caps, "screen", has_screen);
+    yyjson_mut_obj_add_bool(doc, caps, "gui", fc_gui_platform_available());
     yyjson_mut_obj_add_bool(doc, caps, "voice", speech_available(sp) || host_freefall_available());
 #if defined(__APPLE__) || defined(_WIN32)
     yyjson_mut_obj_add_bool(doc, caps, "clipboard", true);
@@ -752,7 +756,17 @@ static bool is_api_cors_route(const char *path) {
            strcmp(path, "/api/clipboard") == 0 ||
            strcmp(path, "/api/voice/task") == 0 ||
            strcmp(path, "/api/voice/stop") == 0 ||
-           strcmp(path, "/api/voice/dictate") == 0;
+           strcmp(path, "/api/voice/dictate") == 0 ||
+           strcmp(path, "/api/gui/status") == 0 ||
+           strcmp(path, "/api/gui/displays") == 0 ||
+           strcmp(path, "/api/gui/windows") == 0 ||
+           strcmp(path, "/api/gui/screenshot") == 0 ||
+           strcmp(path, "/api/gui/ax") == 0 ||
+           strcmp(path, "/api/gui/ocr") == 0 ||
+           strcmp(path, "/api/gui/inspect") == 0 ||
+           strcmp(path, "/api/gui/observe") == 0 ||
+           strcmp(path, "/api/gui/act") == 0 ||
+           strcmp(path, "/api/gui/wait") == 0;
 }
 
 /* Pre-body HTTP method validation (P1 #1) so wrong methods never buffer 25 MiB. */
@@ -774,7 +788,14 @@ static bool validate_api_method(const char *path, const char *method, const char
     }
     if (strcmp(path, "/usage") == 0 ||
         strcmp(path, "/api/control-panel") == 0 ||
-        strcmp(path, "/api/screen/windows") == 0) {
+        strcmp(path, "/api/screen/windows") == 0 ||
+        strcmp(path, "/api/gui/status") == 0 ||
+        strcmp(path, "/api/gui/displays") == 0 ||
+        strcmp(path, "/api/gui/windows") == 0 ||
+        strcmp(path, "/api/gui/screenshot") == 0 ||
+        strcmp(path, "/api/gui/ax") == 0 ||
+        strcmp(path, "/api/gui/ocr") == 0 ||
+        strcmp(path, "/api/gui/inspect") == 0) {
         if (strcmp(method, "GET") != 0) {
             *out_allow = "GET";
             *out_msg = "Use GET";
@@ -817,7 +838,10 @@ static bool validate_api_method(const char *path, const char *method, const char
         strcmp(path, "/api/clipboard") == 0 ||
         strcmp(path, "/api/voice/task") == 0 ||
         strcmp(path, "/api/voice/stop") == 0 ||
-        strcmp(path, "/api/voice/dictate") == 0) {
+        strcmp(path, "/api/voice/dictate") == 0 ||
+        strcmp(path, "/api/gui/observe") == 0 ||
+        strcmp(path, "/api/gui/act") == 0 ||
+        strcmp(path, "/api/gui/wait") == 0) {
         if (strcmp(method, "POST") != 0) {
             *out_allow = "POST";
             *out_msg = "Use POST";
@@ -1376,6 +1400,8 @@ static void *conn_worker_main(void *arg) {
                         snprintf(req.range_header, sizeof(req.range_header), "%s", vbuf);
                     } else if (nlen == 8 && strncasecmp(hline, "If-Range", 8) == 0) {
                         snprintf(req.if_range_header, sizeof(req.if_range_header), "%s", vbuf);
+                    } else if (nlen == 13 && strncasecmp(hline, "If-None-Match", 13) == 0) {
+                        sanitize_header_value(vbuf, req.if_none_match, sizeof(req.if_none_match));
                     } else if (nlen == 14 && strncasecmp(hline, "Content-Length", 14) == 0) {
                         size_t parsed_cl = 0;
                         if (!parse_strict_content_length(vbuf, &parsed_cl)) {
@@ -1436,11 +1462,15 @@ static void *conn_worker_main(void *arg) {
 
         size_t body_offset = hdr_end_pos + 4;
         bool api_route = is_api_cors_route(req.path);
-        char cors_hdrs[512];
+        char cors_hdrs[1024];
         cors_hdrs[0] = '\0';
         if (api_route && req.origin[0] != '\0') {
             snprintf(cors_hdrs, sizeof(cors_hdrs),
                      "Access-Control-Allow-Origin: %s\r\n"
+                     "Access-Control-Expose-Headers: ETag, X-FC-Snapshot-Id, X-FC-Frame-Hash, "
+                     "X-FC-Perceptual-Hash, X-FC-Changed-Pct, X-FC-Origin-X, X-FC-Origin-Y, "
+                     "X-FC-Source-W, X-FC-Source-H, X-FC-Image-W, X-FC-Image-H, X-FC-Dpi-Scale, "
+                     "X-FC-Window-Id, X-FC-Display-Id, X-FC-Cursor-X, X-FC-Cursor-Y\r\n"
                      "Vary: Origin\r\n",
                      req.origin);
         }
@@ -1498,7 +1528,7 @@ static void *conn_worker_main(void *arg) {
             resp.status = 204;
             snprintf(resp.extra_headers, sizeof(resp.extra_headers),
                      "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
-                     "Access-Control-Allow-Headers: Authorization, Content-Type, X-File-Name, Range, If-Range\r\n"
+                     "Access-Control-Allow-Headers: Authorization, Content-Type, X-File-Name, Range, If-Range, If-None-Match\r\n"
                      "Access-Control-Allow-Private-Network: true\r\n"
                      "Access-Control-Max-Age: 600\r\n");
             bool has_unconsumed = (has_content_length && content_length > 0) || is_chunked;
@@ -1575,15 +1605,18 @@ static void *conn_worker_main(void *arg) {
            temp file (zero 128 MiB heap StrBuf spike). */
         bool is_transcribe = (strcmp(req.path, "/transcribe") == 0 ||
                               strcmp(req.path, "/api/voice/dictate") == 0);
-        size_t max_body_bytes = is_pair_exchange ? 1024u : (is_transcribe ? MAX_TRANSCRIBE_BYTES : MAX_UPLOAD_BYTES);
+        bool is_gui = (strncmp(req.path, "/api/gui/", 9) == 0);
+        size_t max_body_bytes = is_pair_exchange ? 1024u :
+            (is_gui ? FC_GUI_MAX_BODY_BYTES :
+            (is_transcribe ? MAX_TRANSCRIBE_BYTES : MAX_UPLOAD_BYTES));
         const char *too_large_msg = is_transcribe
             ? "Recording Must Be Smaller Than 128 MB"
-            : "File Must Be Smaller Than 25 MB";
+            : (is_gui ? "Request Body Too Large" : "File Must Be Smaller Than 25 MB");
 
         if (has_content_length && content_length > max_body_bytes) {
             HttpResponse resp;
             resp_init(&resp);
-            if (is_transcribe) {
+            if (is_transcribe || is_gui) {
                 resp_set_json_error(&resp, 413, too_large_msg, NULL);
             } else {
                 resp_set_plain(&resp, 413, too_large_msg);
@@ -1795,6 +1828,26 @@ static void *conn_worker_main(void *arg) {
                 } else {
                     resp_set_json_error(&resp, 503, "Speech Unavailable", NULL);
                 }
+            } else if (strcmp(req.path, "/api/gui/status") == 0) {
+                handle_gui_status_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/displays") == 0) {
+                handle_gui_displays_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/windows") == 0) {
+                handle_gui_windows_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/screenshot") == 0) {
+                handle_gui_screenshot_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/ax") == 0) {
+                handle_gui_ax_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/ocr") == 0) {
+                handle_gui_ocr_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/inspect") == 0) {
+                handle_gui_inspect_get(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/observe") == 0) {
+                handle_gui_observe_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/act") == 0) {
+                handle_gui_act_post(srv->hub, &req, &resp);
+            } else if (strcmp(req.path, "/api/gui/wait") == 0) {
+                handle_gui_wait_post(srv->hub, &req, &resp);
             }
         } else {
             /* Embedded WebFS static asset server */

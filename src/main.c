@@ -5,6 +5,7 @@
  */
 
 #include "types.h"
+#include "screen/fc_gui.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -330,7 +331,9 @@ static void print_usage(const char *prog) {
         "  -pair              Show the running relay's pairing QR and exit\n"
         "  -speech-status     Print local speech model availability as JSON and exit\n"
         "  -install-speech    Download and prepare the local speech model\n"
-        "  -usage-json        Print local usage report as JSON and exit\n",
+        "  -usage-json        Print local usage report as JSON and exit\n"
+        "  gui <subcommand>   Native desktop GUI observation and automation CLI\n"
+        "  mcp [--target id]  Native MCP stdio JSON-RPC 2.0 server\n",
         prog ? prog : "fastcontrol",
         DEFAULT_PORT,
         DEFAULT_SCREEN_PORT
@@ -698,6 +701,17 @@ int main(int argc, char **argv) {
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     fc_win32_net_init();
 #endif
+#ifdef SIGPIPE
+    (void)signal(SIGPIPE, SIG_IGN);
+#endif
+    if (argc >= 2 && argv[1] != NULL) {
+        if (strcmp(argv[1], "gui") == 0) {
+            return fc_gui_cli_main(argc - 1, argv + 1);
+        }
+        if (strcmp(argv[1], "mcp") == 0) {
+            return fc_mcp_main(argc - 1, argv + 1);
+        }
+    }
     RelayConfig cfg;
     bool show_help = false;
     if (!parse_cli(argc, argv, &cfg, &show_help)) {
@@ -708,10 +722,6 @@ int main(int argc, char **argv) {
         print_usage(argv[0]);
         return 0;
     }
-
-#ifdef SIGPIPE
-    (void)signal(SIGPIPE, SIG_IGN);
-#endif
 
     /* One-shot CLI modes */
     if (cfg.mode_pair) {
@@ -1032,7 +1042,7 @@ int main(int argc, char **argv) {
         (void)host_run_desktop_app(hub, screen_host, &cfg);
     } else if (cfg.mode_menubar) {
         (void)host_run_menubar_app(hub, screen_host);
-    } else {
+    } else if (!g_stop_requested && host_run_daemon_loop(g_sig_pipe[0], &cfg) < 0) {
         while (!g_stop_requested) {
             if (g_sig_pipe[0] >= 0) {
                 struct pollfd pfd;

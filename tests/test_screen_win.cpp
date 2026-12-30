@@ -408,7 +408,7 @@ static void test_damage_driven_static_and_cursor_sync(void) {
         Sleep(5u);
     }
 
-    /* 2. Verify synchronous pinpoint cursor sync (0 px lag) and cursor-move video wakeup. */
+    /* 2. Verify pinpoint cursor sync (0 px error via SendInput RIT) and cursor-move wakeup. */
     POINT orig_pt{};
     bool had_orig_pt = (GetCursorPos(&orig_pt) != FALSE);
 
@@ -427,10 +427,21 @@ static void test_damage_driven_static_and_cursor_sync(void) {
         uint16_t rnx = 0u, rny = 0u, rdw = 0u, rdh = 0u;
         CHECK(md_win_inject_mouse_ex(&ev, 0u, false, &rnx, &rny, &rdw, &rdh) == MD_OK,
               "md_win_inject_mouse_ex abs failed");
-        POINT live{};
-        CHECK(GetCursorPos(&live) != FALSE, "GetCursorPos after inject failed");
+        CHECK(std::abs((int)rnx - kTestCoords[i][0]) <= 64 &&
+              std::abs((int)rny - kTestCoords[i][1]) <= 64,
+              "md_win_inject_mouse_ex synchronous cursor echo mismatched target");
         int exp_x = (int)((double)kTestCoords[i][0] / 65535.0 * (double)(rdw - 1u) + 0.5);
         int exp_y = (int)((double)kTestCoords[i][1] / 65535.0 * (double)(rdh - 1u) + 0.5);
+        POINT live{};
+        bool got_live = false;
+        for (int wait_i = 0; wait_i < 25; ++wait_i) {
+            got_live = (GetCursorPos(&live) != FALSE);
+            if (got_live && live.x == exp_x && live.y == exp_y) {
+                break;
+            }
+            Sleep(1u);
+        }
+        CHECK(got_live, "GetCursorPos after inject failed");
         int ex = std::abs((int)live.x - exp_x);
         int ey = std::abs((int)live.y - exp_y);
         if (ex > max_err_px) max_err_px = ex;
@@ -449,9 +460,18 @@ static void test_damage_driven_static_and_cursor_sync(void) {
     CHECK(md_win_inject_mouse_ex(&rel, 0u, false, &rnx, &rny, &rdw, &rdh) == MD_OK,
           "md_win_inject_mouse_ex rel failed");
     POINT after_rel{};
-    (void)GetCursorPos(&after_rel);
-    int rel_dx = (int)after_rel.x - (int)before_rel.x;
-    int rel_dy = (int)after_rel.y - (int)before_rel.y;
+    int rel_dx = 0;
+    int rel_dy = 0;
+    for (int wait_i = 0; wait_i < 25; ++wait_i) {
+        if (GetCursorPos(&after_rel) != FALSE) {
+            rel_dx = (int)after_rel.x - (int)before_rel.x;
+            rel_dy = (int)after_rel.y - (int)before_rel.y;
+            if (rel_dx == 10 && rel_dy == -10) {
+                break;
+            }
+        }
+        Sleep(1u);
+    }
 
     if (had_orig_pt) {
         (void)SetCursorPos(orig_pt.x, orig_pt.y);

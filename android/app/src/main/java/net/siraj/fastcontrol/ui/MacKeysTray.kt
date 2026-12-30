@@ -36,10 +36,12 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import net.siraj.fastcontrol.bridge.MdConstants
+import net.siraj.fastcontrol.input.BACKSPACE_REPEAT_INITIAL_DELAY_MS
+import net.siraj.fastcontrol.input.BACKSPACE_REPEAT_INTERVAL_MS
 import net.siraj.fastcontrol.input.MacKeyMap
 
-private const val REPEAT_DELAY_MS = 400L
-private const val REPEAT_INTERVAL_MS = 50L
+private const val REPEAT_DELAY_MS = BACKSPACE_REPEAT_INITIAL_DELAY_MS
+private const val REPEAT_INTERVAL_MS = BACKSPACE_REPEAT_INTERVAL_MS
 
 private class LatchKey(val bit: Int, val name: String, val icon: ImageVector? = null, val label: String? = null)
 private class ChordKey(
@@ -290,9 +292,12 @@ private fun RowScope.KeyCap(
                         } else {
                             null
                         }
-                        val released = tryAwaitRelease()
-                        job?.cancel()
-                        down = false
+                        val released = try {
+                            tryAwaitRelease()
+                        } finally {
+                            job?.cancel()
+                            down = false
+                        }
                         // A held key already fired, so lifting the finger must not send one more.
                         if (released && !repeated) {
                             view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)

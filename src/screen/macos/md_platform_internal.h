@@ -50,6 +50,7 @@ void md_capture_set_audio(MdCapturePipeline *pipe,
                           bool enabled,
                           MdCapturedAudioCallback cb,
                           void *cb_ctx);
+void md_mac_audio_restore_if_pending(void);
 
 #ifdef __OBJC__
 MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
@@ -297,6 +298,38 @@ bool fc_mac_viewer_is_window_open(void);
 void fc_mac_viewer_set_cursor_highlight(bool enabled);
 void fc_mac_viewer_set_sync_clipboard(bool enabled);
 void fc_mac_viewer_set_stream_audio(bool enabled);
+
+/* Pure audio jitter/reorder buffer test interface (backed by FcMacAudioPlayer's DSP core). */
+typedef struct FcMacAudioJitterBuf FcMacAudioJitterBuf;
+
+typedef struct FcMacAudioJitterStats {
+    uint64_t packets_rx;
+    uint64_t packets_played;
+    uint64_t reordered;
+    uint64_t duplicates;
+    uint64_t late_dropped;
+    uint64_t plc_concealed;
+    uint64_t underruns;
+    uint64_t crossfade_trims;
+    uint32_t target_ms;
+    uint32_t buffered_ms;
+} FcMacAudioJitterStats;
+
+FcMacAudioJitterBuf *fc_mac_audio_jb_create(uint32_t sample_rate);
+void fc_mac_audio_jb_destroy(FcMacAudioJitterBuf *jb);
+void fc_mac_audio_jb_reset(FcMacAudioJitterBuf *jb, uint32_t sample_rate);
+void fc_mac_audio_jb_push(FcMacAudioJitterBuf *jb,
+                          const uint8_t *pcm,
+                          size_t len,
+                          uint32_t seq,
+                          uint8_t channels,
+                          uint64_t now_us);
+size_t fc_mac_audio_jb_pull(FcMacAudioJitterBuf *jb,
+                            int16_t *out_stereo_pcm,
+                            size_t need_frames,
+                            uint64_t now_us);
+void fc_mac_audio_jb_get_stats(const FcMacAudioJitterBuf *jb,
+                               FcMacAudioJitterStats *out_stats);
 
 #ifdef __cplusplus
 }

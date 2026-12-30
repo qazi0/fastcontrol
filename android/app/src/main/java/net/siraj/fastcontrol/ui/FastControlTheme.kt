@@ -2,9 +2,11 @@ package net.siraj.fastcontrol.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -22,7 +24,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,8 +43,11 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -50,6 +59,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.ColorFilter
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Neutral gray palette from DESIGN.md. Names match the CSS custom properties in web/style.css. */
 @Immutable
@@ -311,6 +322,73 @@ internal fun FcIconButton(
     ) {
         Box(Modifier.size(40.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
             FcIcon(icon, tint = if (active) activeTint else if (enabled) tint else Fc.colors.faint)
+        }
+    }
+}
+
+/**
+ * One 48dp icon target supporting single tap and smooth press-and-hold key repeat
+ * (for example, Backspace / Delete on the Live Screen bottom dock).
+ */
+@Composable
+internal fun FcRepeatingIconButton(
+    icon: ImageVector,
+    label: String,
+    onTrigger: () -> Unit,
+    initialDelayMs: Long,
+    repeatIntervalMs: Long,
+    modifier: Modifier = Modifier,
+    tint: Color = Fc.colors.ink,
+) {
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val currentTrigger by rememberUpdatedState(onTrigger)
+    var pressed by remember { mutableStateOf(false) }
+    val fill = if (pressed) Fc.colors.high else Color.Transparent
+
+    Box(
+        modifier = modifier
+            .size(FcTouchTarget)
+            .clip(CircleShape)
+            .semantics {
+                role = Role.Button
+                contentDescription = label
+                onClick {
+                    currentTrigger()
+                    true
+                }
+            }
+            .pointerInput(initialDelayMs, repeatIntervalMs) {
+                detectTapGestures(
+                    onPress = {
+                        pressed = true
+                        var repeated = false
+                        val repeatJob = scope.launch {
+                            delay(initialDelayMs)
+                            repeated = true
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            while (true) {
+                                currentTrigger()
+                                delay(repeatIntervalMs)
+                            }
+                        }
+                        val released = try {
+                            tryAwaitRelease()
+                        } finally {
+                            repeatJob.cancel()
+                            pressed = false
+                        }
+                        if (released && !repeated) {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            currentTrigger()
+                        }
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(Modifier.size(40.dp).background(fill, CircleShape), contentAlignment = Alignment.Center) {
+            FcIcon(icon, tint = tint)
         }
     }
 }

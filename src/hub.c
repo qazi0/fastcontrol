@@ -5,6 +5,7 @@
  */
 
 #include "types.h"
+#include "screen/fc_gui.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -106,8 +107,10 @@ struct Hub {
     AntigravityManager *antigravity;
     GrokManager *grok;
     ScreenHost *screen_host;
+    FcGuiEngine *gui;
 
     pthread_mutex_t mu;
+    pthread_mutex_t gui_mu;
     pthread_mutex_t settings_mu;
     HostSettings host_settings;
     atomic_uint_fast64_t cp_rev;
@@ -1119,6 +1122,7 @@ Hub *hub_create(const RelayConfig *cfg) {
     hub->last_running_count = -1;
     atomic_init(&hub->stopping, false);
     pthread_mutex_init(&hub->mu, NULL);
+    pthread_mutex_init(&hub->gui_mu, NULL);
     pthread_mutex_init(&hub->settings_mu, NULL);
     hub->host_settings.auto_sync_clipboard = true;
     hub->host_settings.cursor_highlight_glow = true;
@@ -1372,6 +1376,14 @@ void hub_destroy(Hub *hub) {
     }
     pthread_mutex_unlock(&hub->jobs_mu);
 
+    pthread_mutex_lock(&hub->gui_mu);
+    FcGuiEngine *gui = hub->gui;
+    hub->gui = NULL;
+    pthread_mutex_unlock(&hub->gui_mu);
+    if (gui) {
+        fc_gui_engine_destroy(gui);
+    }
+
     if (hub->grok) {
         grok_destroy(hub->grok);
         hub->grok = NULL;
@@ -1403,6 +1415,7 @@ void hub_destroy(Hub *hub) {
     pthread_mutex_destroy(&hub->jobs_mu);
     pthread_mutex_destroy(&hub->rec_mu);
     pthread_mutex_destroy(&hub->settings_mu);
+    pthread_mutex_destroy(&hub->gui_mu);
     pthread_mutex_destroy(&hub->mu);
     free(hub);
 }
@@ -1488,6 +1501,7 @@ static char *build_hello_locked(
     yyjson_mut_val *caps = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_bool(doc, caps, "agents", true);
     yyjson_mut_obj_add_bool(doc, caps, "screen", has_screen);
+    yyjson_mut_obj_add_bool(doc, caps, "gui", fc_gui_platform_available());
     yyjson_mut_obj_add_bool(doc, caps, "voice", has_parakeet || has_whisper || has_freefall);
     yyjson_mut_obj_add_bool(doc, caps, "clipboard", has_clipboard);
     yyjson_mut_obj_add_bool(doc, caps, "freefall", has_freefall);
@@ -2326,6 +2340,17 @@ ScreenHost *hub_screen_host(Hub *hub) {
     ScreenHost *sh = hub->screen_host;
     pthread_mutex_unlock(&hub->mu);
     return sh;
+}
+
+FcGuiEngine *hub_gui(Hub *hub) {
+    if (!hub) return NULL;
+    pthread_mutex_lock(&hub->gui_mu);
+    if (!hub->gui && !hub_stopping(hub)) {
+        hub->gui = fc_gui_engine_create(hub);
+    }
+    FcGuiEngine *eng = hub->gui;
+    pthread_mutex_unlock(&hub->gui_mu);
+    return eng;
 }
 
 void hub_compute_token_fp12(const Hub *hub, char out_fp12[13]) {

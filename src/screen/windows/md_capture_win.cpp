@@ -21,17 +21,24 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <dxgi1_2.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmsystem.h>
 #include <objbase.h>
 #include <process.h>
+#include <propsys.h>
 
 #include "md_win_internal.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <cwctype>
+#include <string>
 #include <vector>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
@@ -235,6 +242,7 @@ struct CaptureGpuResources {
 
 struct MdCapturePipeline {
     CRITICAL_SECTION lock;
+    CRITICAL_SECTION audio_sync_lock;
     HANDLE stop_event = nullptr;
     HANDLE wake_event = nullptr;
     HANDLE ready_event = nullptr;
@@ -1583,6 +1591,7 @@ MdStatus md_capture_create(MdVideoCodec codec,
         return MD_ERR_NOMEM;
     }
     InitializeCriticalSection(&pipe->lock);
+    InitializeCriticalSection(&pipe->audio_sync_lock);
     pipe->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     pipe->wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     pipe->ready_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1592,6 +1601,7 @@ MdStatus md_capture_create(MdVideoCodec codec,
         if (pipe->wake_event) CloseHandle(pipe->wake_event);
         if (pipe->ready_event) CloseHandle(pipe->ready_event);
         if (pipe->op_done_event) CloseHandle(pipe->op_done_event);
+        DeleteCriticalSection(&pipe->audio_sync_lock);
         DeleteCriticalSection(&pipe->lock);
         delete pipe;
         return MD_ERR_NOMEM;
@@ -1783,6 +1793,502 @@ static inline int16_t win_clamp_f32_to_i16(float v) {
     return (int16_t)(v * 32767.0f);
 }
 
+/* =========================================================================
+ * Automatic Host Speaker Silencing Via Virtual Audio Sink + Crash-Safe Restore
+ * ========================================================================= */
+
+/* PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+ * Defined locally without <initguid.h> or propsys.lib to avoid LNK2005/LNK2019. */
+static const PROPERTYKEY kFcPkeyDeviceFriendlyName = {
+    {0xa45c254eu, 0xdf1cu, 0x4efdu, {0x80u, 0x20u, 0x67u, 0xd1u, 0x46u, 0xa8u, 0x50u, 0xe0u}},
+    14u
+};
+
+static const CLSID kFcClsidPolicyConfigClient = {
+    0x870af99cu, 0x171du, 0x4f9eu, {0xafu, 0x0du, 0xe6u, 0x3du, 0xf4u, 0x0cu, 0x2bu, 0xc9u}
+};
+static const IID kFcIidPolicyConfig = {
+    0xf8679f50u, 0x850au, 0x41cfu, {0x9cu, 0x72u, 0x43u, 0x0fu, 0x29u, 0x02u, 0x90u, 0xc8u}
+};
+
+struct FcPolicyConfig : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX **) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX *, WAVEFORMATEX *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY &, PROPVARIANT *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY &, PROPVARIANT *) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+static INIT_ONCE g_audio_route_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_audio_route_cs;
+static bool g_audio_routed = false;
+static std::wstring g_saved_console_id;
+static std::wstring g_saved_media_id;
+static std::wstring g_active_virtual_id;
+
+static BOOL CALLBACK audio_route_init_cb(PINIT_ONCE /*once*/, PVOID /*param*/, PVOID * /*ctx*/) {
+    InitializeCriticalSection(&g_audio_route_cs);
+    return TRUE;
+}
+
+static void ensure_audio_route_init(void) {
+    (void)InitOnceExecuteOnce(&g_audio_route_once, audio_route_init_cb, nullptr, nullptr);
+}
+
+static std::string audio_w2u(const std::wstring &ws) {
+    if (ws.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0u, ws.c_str(), (int)ws.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out((size_t)n, '\0');
+    (void)WideCharToMultiByte(CP_UTF8, 0u, ws.c_str(), (int)ws.size(), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+static std::wstring audio_u2w(const std::string &us) {
+    if (us.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0u, us.c_str(), (int)us.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    (void)MultiByteToWideChar(CP_UTF8, 0u, us.c_str(), (int)us.size(), out.data(), n);
+    return out;
+}
+
+static std::wstring audio_to_lower_w(const std::wstring &s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        out.push_back((wchar_t)std::towlower(ch));
+    }
+    return out;
+}
+
+static int win_virtual_sink_rank(const std::wstring &friendly_name) {
+    std::wstring low = audio_to_lower_w(friendly_name);
+    if (low.find(L"cable input") != std::wstring::npos ||
+        low.find(L"vb-audio virtual cable") != std::wstring::npos) {
+        return 1;
+    }
+    if (low.find(L"steam streaming speakers") != std::wstring::npos ||
+        low.find(L"parsec virtual audio") != std::wstring::npos) {
+        return 2;
+    }
+    if (low.find(L"voicemeeter") != std::wstring::npos) {
+        return 3;
+    }
+    if (low.find(L"virtual audio") != std::wstring::npos ||
+        low.find(L"virtual cable") != std::wstring::npos) {
+        return 4;
+    }
+    return 0;
+}
+
+static std::wstring audio_restore_file_path(void) {
+    wchar_t base[MAX_PATH]{};
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", base, MAX_PATH);
+    if (n == 0u || n >= MAX_PATH) {
+        n = GetEnvironmentVariableW(L"HOME", base, MAX_PATH);
+    }
+    if (n == 0u || n >= MAX_PATH) {
+        n = GetEnvironmentVariableW(L"TEMP", base, MAX_PATH);
+    }
+    if (n == 0u || n >= MAX_PATH) {
+        return std::wstring();
+    }
+    std::wstring dir(base, n);
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    dir += L"\\.fastcontrol";
+    (void)CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\audio_restore.txt";
+}
+
+static bool audio_write_restore_file(const std::wstring &con_id, const std::wstring &med_id) {
+    if (con_id.empty()) return false;
+    std::wstring path = audio_restore_file_path();
+    if (path.empty()) return false;
+    std::wstring tmp_path = path + L".tmp";
+
+    std::string payload = audio_w2u(con_id) + "\n";
+    if (!med_id.empty() && med_id != con_id) {
+        payload += audio_w2u(med_id) + "\n";
+    }
+
+    HANDLE fh = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0u, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0u;
+    BOOL ok = WriteFile(fh, payload.data(), (DWORD)payload.size(), &written, nullptr);
+    CloseHandle(fh);
+    if (ok == FALSE || written != (DWORD)payload.size()) {
+        (void)DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    if (MoveFileExW(tmp_path.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+        (void)DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool audio_read_restore_file(std::wstring &out_con_id, std::wstring &out_med_id) {
+    out_con_id.clear();
+    out_med_id.clear();
+    std::wstring path = audio_restore_file_path();
+    if (path.empty()) return false;
+
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    char buf[1024]{};
+    DWORD got = 0u;
+    BOOL ok = ReadFile(fh, buf, (DWORD)(sizeof(buf) - 1u), &got, nullptr);
+    CloseHandle(fh);
+    if (ok == FALSE || got == 0u) return false;
+    buf[got] = '\0';
+
+    std::string text(buf, got);
+    size_t nl = text.find('\n');
+    std::string line1 = (nl == std::string::npos) ? text : text.substr(0u, nl);
+    while (!line1.empty() && (line1.back() == '\r' || line1.back() == ' ' || line1.back() == '\t')) {
+        line1.pop_back();
+    }
+    std::string line2;
+    if (nl != std::string::npos && nl + 1u < text.size()) {
+        size_t nl2 = text.find('\n', nl + 1u);
+        line2 = (nl2 == std::string::npos) ? text.substr(nl + 1u) : text.substr(nl + 1u, nl2 - nl - 1u);
+        while (!line2.empty() && (line2.back() == '\r' || line2.back() == ' ' || line2.back() == '\t')) {
+            line2.pop_back();
+        }
+    }
+
+    out_con_id = audio_u2w(line1);
+    out_med_id = line2.empty() ? out_con_id : audio_u2w(line2);
+    return !out_con_id.empty();
+}
+
+static void audio_delete_restore_file(void) {
+    std::wstring path = audio_restore_file_path();
+    if (!path.empty()) {
+        (void)DeleteFileW(path.c_str());
+    }
+}
+
+static std::wstring audio_get_device_id(IMMDevice *dev) {
+    if (!dev) return std::wstring();
+    LPWSTR wid = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(dev->GetId(&wid)) && wid != nullptr) {
+        out = wid;
+        CoTaskMemFree(wid);
+    }
+    return out;
+}
+
+static std::wstring audio_get_friendly_name(IMMDevice *dev) {
+    if (!dev) return std::wstring();
+    IPropertyStore *ps = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &ps)) && ps != nullptr) {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(ps->GetValue(kFcPkeyDeviceFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+            out = pv.pwszVal;
+        }
+        (void)PropVariantClear(&pv);
+        ps->Release();
+    }
+    return out;
+}
+
+static std::wstring audio_get_default_id(IMMDeviceEnumerator *en, ERole role, std::wstring *out_name) {
+    if (out_name) out_name->clear();
+    if (!en) return std::wstring();
+    IMMDevice *dev = nullptr;
+    std::wstring id;
+    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, role, &dev)) && dev != nullptr) {
+        id = audio_get_device_id(dev);
+        if (out_name) *out_name = audio_get_friendly_name(dev);
+        dev->Release();
+    }
+    return id;
+}
+
+static bool audio_is_device_active(IMMDeviceEnumerator *en, const std::wstring &dev_id) {
+    if (!en || dev_id.empty()) return false;
+    IMMDevice *dev = nullptr;
+    bool active = false;
+    if (SUCCEEDED(en->GetDevice(dev_id.c_str(), &dev)) && dev != nullptr) {
+        DWORD state = 0u;
+        if (SUCCEEDED(dev->GetState(&state)) && state == DEVICE_STATE_ACTIVE) {
+            active = true;
+        }
+        dev->Release();
+    }
+    return active;
+}
+
+static bool audio_find_endpoints(IMMDeviceEnumerator *en,
+                                 std::wstring *out_best_virtual_id,
+                                 std::wstring *out_first_physical_id) {
+    if (out_best_virtual_id) out_best_virtual_id->clear();
+    if (out_first_physical_id) out_first_physical_id->clear();
+    if (!en) return false;
+
+    IMMDeviceCollection *col = nullptr;
+    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &col)) || !col) {
+        return false;
+    }
+
+    UINT count = 0u;
+    (void)col->GetCount(&count);
+    int best_rank = 1000;
+    for (UINT i = 0u; i < count; ++i) {
+        IMMDevice *dev = nullptr;
+        if (FAILED(col->Item(i, &dev)) || !dev) continue;
+        std::wstring id = audio_get_device_id(dev);
+        std::wstring name = audio_get_friendly_name(dev);
+        dev->Release();
+        if (id.empty()) continue;
+
+        int rank = win_virtual_sink_rank(name);
+        if (rank > 0) {
+            if (rank < best_rank && out_best_virtual_id) {
+                best_rank = rank;
+                *out_best_virtual_id = id;
+            }
+        } else if (out_first_physical_id && out_first_physical_id->empty()) {
+            *out_first_physical_id = id;
+        }
+    }
+
+    col->Release();
+    return (out_best_virtual_id && !out_best_virtual_id->empty());
+}
+
+static void audio_ensure_virtual_sink_unmuted(IMMDeviceEnumerator *en, const std::wstring &virt_id) {
+    if (!en || virt_id.empty()) return;
+    IMMDevice *dev = nullptr;
+    if (FAILED(en->GetDevice(virt_id.c_str(), &dev)) || !dev) return;
+
+    IAudioEndpointVolume *epv = nullptr;
+    if (SUCCEEDED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void **>(&epv))) && epv != nullptr) {
+        BOOL muted = FALSE;
+        if (SUCCEEDED(epv->GetMute(&muted)) && muted != FALSE) {
+            (void)epv->SetMute(FALSE, nullptr);
+        }
+        float vol = 1.0f;
+        if (SUCCEEDED(epv->GetMasterVolumeLevelScalar(&vol)) && vol < 0.5f) {
+            (void)epv->SetMasterVolumeLevelScalar(1.0f, nullptr);
+        }
+        epv->Release();
+    }
+    dev->Release();
+}
+
+static bool win_audio_route_activate(IMMDeviceEnumerator *en,
+                                     std::wstring *out_virtual_id) {
+    if (out_virtual_id) out_virtual_id->clear();
+    if (!en) return false;
+    ensure_audio_route_init();
+
+    EnterCriticalSection(&g_audio_route_cs);
+
+    std::wstring virt_id;
+    std::wstring phys_fallback_id;
+    if (!audio_find_endpoints(en, &virt_id, &phys_fallback_id) || virt_id.empty()) {
+        LeaveCriticalSection(&g_audio_route_cs);
+        return false;
+    }
+
+    std::wstring cur_con_name, cur_med_name;
+    std::wstring cur_con_id = audio_get_default_id(en, eConsole, &cur_con_name);
+    std::wstring cur_med_id = audio_get_default_id(en, eMultimedia, &cur_med_name);
+
+    if (!g_audio_routed) {
+        if (!cur_con_id.empty() && win_virtual_sink_rank(cur_con_name) == 0) {
+            g_saved_console_id = cur_con_id;
+            g_saved_media_id = (!cur_med_id.empty() && win_virtual_sink_rank(cur_med_name) == 0)
+                                   ? cur_med_id
+                                   : cur_con_id;
+            (void)audio_write_restore_file(g_saved_console_id, g_saved_media_id);
+        } else {
+            /* Already on virtual sink (e.g. crash leftover): recover saved physical endpoint. */
+            if (!audio_read_restore_file(g_saved_console_id, g_saved_media_id) &&
+                !phys_fallback_id.empty()) {
+                g_saved_console_id = phys_fallback_id;
+                g_saved_media_id = phys_fallback_id;
+                (void)audio_write_restore_file(g_saved_console_id, g_saved_media_id);
+            }
+        }
+    }
+
+    bool switched = false;
+    FcPolicyConfig *pc = nullptr;
+    if (SUCCEEDED(CoCreateInstance(kFcClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                   kFcIidPolicyConfig,
+                                   reinterpret_cast<void **>(&pc))) && pc != nullptr) {
+        HRESULT hr_con = pc->SetDefaultEndpoint(virt_id.c_str(), eConsole);
+        HRESULT hr_med = pc->SetDefaultEndpoint(virt_id.c_str(), eMultimedia);
+        if (SUCCEEDED(hr_con) || SUCCEEDED(hr_med)) {
+            switched = true;
+        }
+        pc->Release();
+    }
+
+    if (switched) {
+        audio_ensure_virtual_sink_unmuted(en, virt_id);
+        g_active_virtual_id = virt_id;
+        g_audio_routed = true;
+        if (out_virtual_id) *out_virtual_id = virt_id;
+    }
+
+    LeaveCriticalSection(&g_audio_route_cs);
+    return switched;
+}
+
+static void win_audio_route_restore(IMMDeviceEnumerator *opt_en) {
+    ensure_audio_route_init();
+
+    EnterCriticalSection(&g_audio_route_cs);
+
+    std::wstring con_id = g_saved_console_id;
+    std::wstring med_id = g_saved_media_id;
+    bool need_restore = g_audio_routed;
+
+    if (!need_restore) {
+        std::wstring path = audio_restore_file_path();
+        if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            LeaveCriticalSection(&g_audio_route_cs);
+            return;
+        }
+        if (audio_read_restore_file(con_id, med_id)) {
+            need_restore = true;
+        } else {
+            audio_delete_restore_file();
+            LeaveCriticalSection(&g_audio_route_cs);
+            return;
+        }
+    }
+
+    if (need_restore) {
+        HRESULT co_hr = E_FAIL;
+        bool co_init = false;
+        IMMDeviceEnumerator *en = opt_en;
+        bool own_en = false;
+
+        if (!en) {
+            co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            co_init = SUCCEEDED(co_hr);
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                           __uuidof(IMMDeviceEnumerator),
+                                           reinterpret_cast<void **>(&en))) && en != nullptr) {
+                own_en = true;
+            }
+        }
+
+        if (en != nullptr) {
+            std::wstring phys_fallback;
+            (void)audio_find_endpoints(en, nullptr, &phys_fallback);
+            if (!audio_is_device_active(en, con_id)) {
+                con_id = phys_fallback;
+            }
+            if (!audio_is_device_active(en, med_id)) {
+                med_id = con_id;
+            }
+
+            if (!con_id.empty()) {
+                FcPolicyConfig *pc = nullptr;
+                if (SUCCEEDED(CoCreateInstance(kFcClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                               kFcIidPolicyConfig,
+                                               reinterpret_cast<void **>(&pc))) && pc != nullptr) {
+                    (void)pc->SetDefaultEndpoint(con_id.c_str(), eConsole);
+                    (void)pc->SetDefaultEndpoint(med_id.empty() ? con_id.c_str() : med_id.c_str(),
+                                                 eMultimedia);
+                    pc->Release();
+                }
+            }
+            if (own_en) en->Release();
+        }
+        if (co_init) {
+            CoUninitialize();
+        }
+
+        audio_delete_restore_file();
+        g_audio_routed = false;
+        g_saved_console_id.clear();
+        g_saved_media_id.clear();
+        g_active_virtual_id.clear();
+    }
+
+    LeaveCriticalSection(&g_audio_route_cs);
+}
+
+static void audio_decode_frame_stereo(const BYTE *data,
+                                      UINT32 frame_idx,
+                                      uint16_t ch,
+                                      uint16_t bits,
+                                      bool is_float,
+                                      float *out_l,
+                                      float *out_r) {
+    float l = 0.0f;
+    float r = 0.0f;
+    if (is_float && bits == 32u) {
+        const float *f = reinterpret_cast<const float *>(data) + (size_t)frame_idx * ch;
+        l = f[0];
+        r = (ch >= 2u) ? f[1] : l;
+        if (ch >= 6u) {
+            /* Mix center and surround gently into stereo so 5.1/7.1 dialogue is preserved. */
+            float c = f[2] * 0.707f;
+            l += c + f[4] * 0.5f;
+            r += c + f[5] * 0.5f;
+        }
+    } else if (bits == 16u) {
+        const int16_t *s = reinterpret_cast<const int16_t *>(data) + (size_t)frame_idx * ch;
+        l = (float)s[0] / 32768.0f;
+        r = (ch >= 2u) ? ((float)s[1] / 32768.0f) : l;
+    } else if (bits == 32u) {
+        const int32_t *s = reinterpret_cast<const int32_t *>(data) + (size_t)frame_idx * ch;
+        l = (float)((double)s[0] / 2147483648.0);
+        r = (ch >= 2u) ? (float)((double)s[1] / 2147483648.0) : l;
+    } else if (bits == 24u) {
+        const uint8_t *p = data + (size_t)frame_idx * ch * 3u;
+        auto read_s24 = [](const uint8_t *b) -> float {
+            int32_t v = ((int32_t)b[0]) | ((int32_t)b[1] << 8) | ((int32_t)(int8_t)b[2] << 16);
+            return (float)v / 8388608.0f;
+        };
+        l = read_s24(p);
+        r = (ch >= 2u) ? read_s24(p + 3u) : l;
+    }
+    *out_l = l;
+    *out_r = r;
+}
+
+static void audio_topup_silent_keepalive(IAudioClient *ka_client,
+                                         IAudioRenderClient *ka_render,
+                                         UINT32 ka_buf_frames) {
+    if (!ka_client || !ka_render || ka_buf_frames == 0u) return;
+    UINT32 padding = 0u;
+    if (FAILED(ka_client->GetCurrentPadding(&padding)) || padding >= ka_buf_frames) {
+        return;
+    }
+    UINT32 avail = ka_buf_frames - padding;
+    if (avail == 0u) return;
+    BYTE *buf = nullptr;
+    if (SUCCEEDED(ka_render->GetBuffer(avail, &buf))) {
+        (void)ka_render->ReleaseBuffer(avail, AUDCLNT_BUFFERFLAGS_SILENT);
+    }
+}
+
 static unsigned __stdcall win_audio_loopback_thread(void *arg) {
     MdCapturePipeline *pipe = static_cast<MdCapturePipeline *>(arg);
     if (!pipe) return 0u;
@@ -1793,7 +2299,9 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
     DWORD task_idx = 0u;
     HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
 
-    int16_t accum[240 * 2];
+    constexpr uint32_t kOutSr = 48000u;
+    constexpr uint32_t kPktFrames = 240u; /* 5 ms @ 48 kHz = 960 bytes stereo PCM16 */
+    int16_t accum[kPktFrames * 2u];
     uint32_t accum_frames = 0u;
     uint32_t silent_chunks = 0u;
 
@@ -1802,60 +2310,60 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
         IMMDevice *device = nullptr;
         IAudioClient *client = nullptr;
         IAudioCaptureClient *cap = nullptr;
+        IAudioClient *ka_client = nullptr;
+        IAudioRenderClient *ka_render = nullptr;
+        UINT32 ka_buf_frames = 0u;
         WAVEFORMATEX *mix_fmt = nullptr;
-        bool use_pcm16_direct = false;
         bool mix_is_float = false;
-        uint32_t eff_sr = 48000u;
-        uint16_t eff_ch = 2u;
-        uint16_t eff_bits = 16u;
+        uint32_t src_sr = kOutSr;
+        uint16_t src_ch = 2u;
+        uint16_t src_bits = 32u;
+        bool using_virtual_sink = false;
+        std::wstring captured_dev_id;
 
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                       __uuidof(IMMDeviceEnumerator),
                                       reinterpret_cast<void **>(&enumerator));
         if (SUCCEEDED(hr) && enumerator) {
-            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+            std::wstring virt_id;
+            if (win_audio_route_activate(enumerator, &virt_id) && !virt_id.empty()) {
+                hr = enumerator->GetDevice(virt_id.c_str(), &device);
+                if (SUCCEEDED(hr) && device) {
+                    using_virtual_sink = true;
+                    captured_dev_id = virt_id;
+                }
+            }
+            if (!device) {
+                hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+                if (SUCCEEDED(hr) && device) {
+                    captured_dev_id = audio_get_device_id(device);
+                }
+            }
         }
         if (SUCCEEDED(hr) && device) {
             hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                   reinterpret_cast<void **>(&client));
         }
         if (SUCCEEDED(hr) && client) {
-            WAVEFORMATEX wfx{};
-            wfx.wFormatTag = WAVE_FORMAT_PCM;
-            wfx.nChannels = 2u;
-            wfx.nSamplesPerSec = 48000u;
-            wfx.wBitsPerSample = 16u;
-            wfx.nBlockAlign = (WORD)(wfx.nChannels * (wfx.wBitsPerSample / 8u));
-            wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
-            wfx.cbSize = 0u;
-
-            DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
-                          AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                          AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wfx, nullptr);
-            if (SUCCEEDED(hr)) {
-                use_pcm16_direct = true;
-                eff_sr = 48000u;
-                eff_ch = 2u;
-                eff_bits = 16u;
-            } else {
-                hr = client->GetMixFormat(&mix_fmt);
-                if (SUCCEEDED(hr) && mix_fmt) {
-                    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                                            AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                            200000, 0, mix_fmt, nullptr);
-                    if (SUCCEEDED(hr)) {
-                        eff_sr = mix_fmt->nSamplesPerSec ? mix_fmt->nSamplesPerSec : 48000u;
-                        eff_ch = mix_fmt->nChannels ? mix_fmt->nChannels : 2u;
-                        eff_bits = mix_fmt->wBitsPerSample;
-                        if (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
-                            mix_is_float = true;
-                        } else if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
-                                   mix_fmt->cbSize >= 22u) {
-                            const WAVEFORMATEXTENSIBLE *ext =
-                                reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(mix_fmt);
-                            mix_is_float = (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0);
-                        }
+            /* Always initialize loopback with native GetMixFormat (never AUTOCONVERTPCM | LOOPBACK)
+             * and convert/resample cleanly in software to 48000 Hz stereo PCM16. */
+            hr = client->GetMixFormat(&mix_fmt);
+            if (SUCCEEDED(hr) && mix_fmt) {
+                hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                        200000, 0, mix_fmt, nullptr);
+                if (SUCCEEDED(hr)) {
+                    src_sr = mix_fmt->nSamplesPerSec ? mix_fmt->nSamplesPerSec : kOutSr;
+                    src_ch = mix_fmt->nChannels ? mix_fmt->nChannels : 2u;
+                    src_bits = mix_fmt->wBitsPerSample;
+                    if (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) {
+                        mix_is_float = true;
+                    } else if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                               mix_fmt->cbSize >= 22u) {
+                        const WAVEFORMATEXTENSIBLE *ext =
+                            reinterpret_cast<const WAVEFORMATEXTENSIBLE *>(mix_fmt);
+                        mix_is_float =
+                            (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) != 0);
                     }
                 }
             }
@@ -1864,10 +2372,33 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
             hr = client->GetService(__uuidof(IAudioCaptureClient),
                                     reinterpret_cast<void **>(&cap));
         }
+        if (SUCCEEDED(hr) && using_virtual_sink && device && mix_fmt) {
+            /* Open silent shared-mode render keepalive on the virtual sink (0.000 dB total silence)
+             * so WASAPI keeps the mixer clock warm and captures brief UI chimes from sample 0. */
+            if (SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                           reinterpret_cast<void **>(&ka_client))) && ka_client) {
+                if (SUCCEEDED(ka_client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0u,
+                                                    1000000, 0, mix_fmt, nullptr)) &&
+                    SUCCEEDED(ka_client->GetBufferSize(&ka_buf_frames)) &&
+                    SUCCEEDED(ka_client->GetService(__uuidof(IAudioRenderClient),
+                                                    reinterpret_cast<void **>(&ka_render))) &&
+                    ka_render) {
+                    audio_topup_silent_keepalive(ka_client, ka_render, ka_buf_frames);
+                    (void)ka_client->Start();
+                } else {
+                    safe_release(ka_render);
+                    safe_release(ka_client);
+                    ka_buf_frames = 0u;
+                }
+            }
+        }
         if (SUCCEEDED(hr) && client && cap) {
             hr = client->Start();
         }
         if (FAILED(hr) || !client || !cap) {
+            if (ka_client) (void)ka_client->Stop();
+            safe_release(ka_render);
+            safe_release(ka_client);
             if (mix_fmt) CoTaskMemFree(mix_fmt);
             safe_release(cap);
             safe_release(client);
@@ -1878,7 +2409,75 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
         }
 
         accum_frames = 0u;
+        float rs_prev_l = 0.0f;
+        float rs_prev_r = 0.0f;
+        bool rs_has_prev = false;
+        double rs_phase = 0.0;
+        const double rs_step = (double)src_sr / (double)kOutSr;
+        ULONGLONG last_dev_check_ms = GetTickCount64();
+
+        auto emit_sample = [&](float fl, float fr, uint64_t now_us) {
+            accum[accum_frames * 2u + 0u] = win_clamp_f32_to_i16(fl);
+            accum[accum_frames * 2u + 1u] = win_clamp_f32_to_i16(fr);
+            accum_frames++;
+            if (accum_frames == kPktFrames) {
+                bool all_zero = true;
+                for (size_t k = 0u; k < kPktFrames * 2u; ++k) {
+                    if (accum[k] != 0) {
+                        all_zero = false;
+                        break;
+                    }
+                }
+                if (all_zero) {
+                    if (silent_chunks < 1000u) silent_chunks++;
+                } else {
+                    silent_chunks = 0u;
+                }
+                if (silent_chunks <= 60u) {
+                    MdWinAudioCallback acb = nullptr;
+                    void *actx = nullptr;
+                    bool active = false;
+                    EnterCriticalSection(&pipe->lock);
+                    active = pipe->capture_audio;
+                    acb = pipe->audio_cb;
+                    actx = pipe->audio_cb_ctx;
+                    LeaveCriticalSection(&pipe->lock);
+                    if (active && acb) {
+                        uint32_t seq = pipe->next_audio_seq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+                        acb(actx,
+                            reinterpret_cast<const uint8_t *>(accum),
+                            sizeof(accum),
+                            seq,
+                            now_us,
+                            kOutSr,
+                            2u,
+                            MD_AUDIO_FMT_PCM16,
+                            (uint16_t)kPktFrames);
+                    }
+                }
+                accum_frames = 0u;
+            }
+        };
+
         while (WaitForSingleObject(pipe->audio_stop_event, 4u) == WAIT_TIMEOUT) {
+            if (ka_client && ka_render) {
+                audio_topup_silent_keepalive(ka_client, ka_render, ka_buf_frames);
+            }
+
+            /* Periodically check default endpoint changes (fallback mode) or device removal. */
+            ULONGLONG now_tick = GetTickCount64();
+            if (now_tick >= last_dev_check_ms + 500u) {
+                last_dev_check_ms = now_tick;
+                if (!using_virtual_sink) {
+                    std::wstring cur_def = audio_get_default_id(enumerator, eConsole, nullptr);
+                    if (!cur_def.empty() && cur_def != captured_dev_id) {
+                        break;
+                    }
+                } else if (!audio_is_device_active(enumerator, captured_dev_id)) {
+                    break;
+                }
+            }
+
             UINT32 pkt_frames = 0u;
             HRESULT p_hr = cap->GetNextPacketSize(&pkt_frames);
             if (FAILED(p_hr)) {
@@ -1894,61 +2493,39 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
                     break;
                 }
 
-                MdWinAudioCallback acb = nullptr;
-                void *actx = nullptr;
-                bool active = false;
-                EnterCriticalSection(&pipe->lock);
-                active = pipe->capture_audio;
-                acb = pipe->audio_cb;
-                actx = pipe->audio_cb_ctx;
-                LeaveCriticalSection(&pipe->lock);
-
-                if (active && acb && num_frames > 0u) {
+                if (num_frames > 0u) {
                     bool is_silent_buf = ((bflags & AUDCLNT_BUFFERFLAGS_SILENT) != 0u) || (data == nullptr);
                     uint64_t now_us = md_now_us();
-                    for (UINT32 i = 0u; i < num_frames; ++i) {
-                        int16_t l = 0, r = 0;
-                        if (!is_silent_buf) {
-                            if (use_pcm16_direct) {
-                                const int16_t *s = reinterpret_cast<const int16_t *>(data);
-                                l = s[i * 2u + 0u];
-                                r = s[i * 2u + 1u];
-                            } else if (mix_is_float && eff_bits == 32u) {
-                                const float *f = reinterpret_cast<const float *>(data);
-                                l = win_clamp_f32_to_i16(f[i * eff_ch]);
-                                r = (eff_ch >= 2u) ? win_clamp_f32_to_i16(f[i * eff_ch + 1u]) : l;
-                            } else if (eff_bits == 16u) {
-                                const int16_t *s = reinterpret_cast<const int16_t *>(data);
-                                l = s[i * eff_ch];
-                                r = (eff_ch >= 2u) ? s[i * eff_ch + 1u] : l;
+
+                    if (src_sr == kOutSr) {
+                        for (UINT32 i = 0u; i < num_frames; ++i) {
+                            float fl = 0.0f, fr = 0.0f;
+                            if (!is_silent_buf) {
+                                audio_decode_frame_stereo(data, i, src_ch, src_bits, mix_is_float, &fl, &fr);
                             }
+                            emit_sample(fl, fr, now_us);
                         }
-                        accum[accum_frames * 2u + 0u] = l;
-                        accum[accum_frames * 2u + 1u] = r;
-                        accum_frames++;
-                        if (accum_frames == 240u) {
-                            bool all_zero = true;
-                            for (size_t k = 0u; k < 480u; ++k) {
-                                if (accum[k] != 0) { all_zero = false; break; }
+                    } else {
+                        for (UINT32 i = 0u; i < num_frames; ++i) {
+                            float cur_l = 0.0f, cur_r = 0.0f;
+                            if (!is_silent_buf) {
+                                audio_decode_frame_stereo(data, i, src_ch, src_bits, mix_is_float, &cur_l, &cur_r);
                             }
-                            if (all_zero) {
-                                if (silent_chunks < 1000u) silent_chunks++;
-                            } else {
-                                silent_chunks = 0u;
+                            if (!rs_has_prev) {
+                                rs_prev_l = cur_l;
+                                rs_prev_r = cur_r;
+                                rs_has_prev = true;
                             }
-                            if (silent_chunks <= 50u) {
-                                uint32_t seq = pipe->next_audio_seq.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-                                acb(actx,
-                                    reinterpret_cast<const uint8_t *>(accum),
-                                    sizeof(accum),
-                                    seq,
-                                    now_us,
-                                    eff_sr,
-                                    2u,
-                                    MD_AUDIO_FMT_PCM16,
-                                    240u);
+                            while (rs_phase < 1.0) {
+                                float alpha = (float)rs_phase;
+                                float ol = rs_prev_l + (cur_l - rs_prev_l) * alpha;
+                                float or_ = rs_prev_r + (cur_r - rs_prev_r) * alpha;
+                                emit_sample(ol, or_, now_us);
+                                rs_phase += rs_step;
                             }
-                            accum_frames = 0u;
+                            rs_phase -= 1.0;
+                            rs_prev_l = cur_l;
+                            rs_prev_r = cur_r;
                         }
                     }
                 }
@@ -1964,6 +2541,9 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
             }
         }
 
+        if (ka_client) (void)ka_client->Stop();
+        safe_release(ka_render);
+        safe_release(ka_client);
         (void)client->Stop();
         if (mix_fmt) CoTaskMemFree(mix_fmt);
         safe_release(cap);
@@ -1975,13 +2555,25 @@ static unsigned __stdcall win_audio_loopback_thread(void *arg) {
         }
     }
 
+    /* Always restore the user's original physical playback device when loopback ends. */
+    win_audio_route_restore(nullptr);
+
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     if (co_init) CoUninitialize();
     return 0u;
 }
 
+extern "C" void md_win_audio_restore_if_pending(void);
+extern "C" void md_win_audio_restore_if_pending(void) {
+    win_audio_route_restore(nullptr);
+}
+
 static void win_audio_sync_thread(MdCapturePipeline *pipe) {
     if (!pipe) return;
+    /* Serialize audio thread start/stop (lock order: audio_sync_lock -> pipe->lock).
+     * Never taken by win_audio_loopback_thread, so joining INFINITE here is deadlock-free
+     * and guarantees pipe/audio_stop_event/lock stay alive until the thread exits. */
+    EnterCriticalSection(&pipe->audio_sync_lock);
     bool want = false;
     EnterCriticalSection(&pipe->lock);
     want = pipe->capture_audio && pipe->audio_cb != nullptr && pipe->running.load(std::memory_order_acquire);
@@ -1999,6 +2591,7 @@ static void win_audio_sync_thread(MdCapturePipeline *pipe) {
             }
         }
         LeaveCriticalSection(&pipe->lock);
+        LeaveCriticalSection(&pipe->audio_sync_lock);
         return;
     }
     if (!want && cur_thread != nullptr) {
@@ -2006,11 +2599,17 @@ static void win_audio_sync_thread(MdCapturePipeline *pipe) {
         HANDLE stop_ev = pipe->audio_stop_event;
         LeaveCriticalSection(&pipe->lock);
         if (stop_ev) SetEvent(stop_ev);
-        (void)WaitForSingleObject(cur_thread, 2500u);
+        (void)WaitForSingleObject(cur_thread, INFINITE);
         CloseHandle(cur_thread);
+        win_audio_route_restore(nullptr);
+        LeaveCriticalSection(&pipe->audio_sync_lock);
         return;
     }
     LeaveCriticalSection(&pipe->lock);
+    if (!want) {
+        win_audio_route_restore(nullptr);
+    }
+    LeaveCriticalSection(&pipe->audio_sync_lock);
 }
 
 void md_capture_stop(MdCapturePipeline *pipe) {
@@ -2038,6 +2637,7 @@ void md_capture_destroy(MdCapturePipeline *pipe) {
     if (pipe->wake_event) CloseHandle(pipe->wake_event);
     if (pipe->ready_event) CloseHandle(pipe->ready_event);
     if (pipe->op_done_event) CloseHandle(pipe->op_done_event);
+    DeleteCriticalSection(&pipe->audio_sync_lock);
     DeleteCriticalSection(&pipe->lock);
     delete pipe;
 }

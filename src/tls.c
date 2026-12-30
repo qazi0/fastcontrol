@@ -111,7 +111,7 @@ static bool is_ip_literal(const char *name) {
     return false;
 }
 
-static bool compute_spki_pin_hex(X509 *cert, char out_pin[65]) {
+static bool compute_spki_pin_hex(const X509 *cert, char out_pin[65]) {
     if (!cert || !out_pin) {
         return false;
     }
@@ -138,6 +138,10 @@ static bool compute_spki_pin_hex(X509 *cert, char out_pin[65]) {
     }
     out_pin[64] = '\0';
     return true;
+}
+
+bool tls_x509_spki_pin_hex(const void *x509_cert, char out_pin[65]) {
+    return compute_spki_pin_hex((const X509 *)x509_cert, out_pin);
 }
 
 static bool cert_matches_policy(X509 *cert, EVP_PKEY *pkey, const char *const *san_ips, size_t san_count) {

@@ -1,12 +1,13 @@
 package net.siraj.fastcontrol.ui
 
 import android.annotation.SuppressLint
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import androidx.activity.BackEventCompat
 import androidx.activity.compose.PredictiveBackHandler
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -20,19 +21,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.systemGestureExclusion
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,8 +53,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
@@ -66,14 +66,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -84,6 +80,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import net.siraj.fastcontrol.input.MacKeyMap
+import net.siraj.fastcontrol.input.RemoteInputDispatcher
+import net.siraj.fastcontrol.input.RemoteKeyboardCallbacks
+import net.siraj.fastcontrol.input.RemoteKeyboardSinkView
 import net.siraj.fastcontrol.input.VideoCoordinateMapper
 import net.siraj.fastcontrol.input.VideoRect
 import net.siraj.fastcontrol.input.ViewportTransform
@@ -93,12 +92,44 @@ import net.siraj.fastcontrol.session.ScreenPhase
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private const val IME_SENTINEL = " "
-private const val IME_BUFFER_LIMIT = 64
+private const val SURFACE_IDR_THROTTLE_MS = 300L
 private val BackSwipeZone = 240.dp
 private val BackDragLimit = 48.dp
 
 private enum class OpenPanel { NONE, KEYS, CONTROLS }
+
+internal data class LiveScreenChromeDecision(
+    val showKeysTray: Boolean,
+    val dockInColumn: Boolean,
+    val canStackKeysWithIme: Boolean,
+)
+
+/**
+ * Pure layout decision ensuring the remote video viewport always sits cleanly above the
+ * open Command tray, bottom dock, and Android IME with at least 140dp of unobstructed video.
+ */
+internal fun decideLiveScreenChrome(
+    totalHeightDp: Float,
+    imeHeightDp: Float,
+    keysRequested: Boolean,
+    bottomBarExpanded: Boolean,
+    keyboardOpen: Boolean,
+): LiveScreenChromeDecision {
+    val imeActive = imeHeightDp > 0f || keyboardOpen
+    val minViewportDp = 140f
+    val dockAllowanceDp = 64f
+    val keysTrayAllowanceDp = 216f
+    val estimatedImeDp = if (imeHeightDp > 0f) imeHeightDp else 260f
+    val canStackKeysWithIme =
+        (totalHeightDp - estimatedImeDp - dockAllowanceDp - keysTrayAllowanceDp) >= minViewportDp
+    val showKeysTray = keysRequested && (!imeActive || canStackKeysWithIme)
+    val dockInColumn = bottomBarExpanded || showKeysTray || imeActive
+    return LiveScreenChromeDecision(
+        showKeysTray = showKeysTray,
+        dockInColumn = dockInColumn,
+        canStackKeysWithIme = canStackKeysWithIme,
+    )
+}
 
 /**
  * Native Live Screen above the web view.
@@ -169,40 +200,78 @@ private fun LiveScreenContent(
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focus = remember { FocusRequester() }
+    val currentCallbacks by rememberUpdatedState(callbacks)
+    val currentHostPlatform by rememberUpdatedState(state.hostPlatform)
     val topPosition = remember { BarPosition(fromTop = true) }
-    val bottomPosition = remember { BarPosition(fromTop = false) }
     var panel by remember { mutableStateOf(OpenPanel.NONE) }
     var topOpen by remember { mutableStateOf(true) }
     var bottomOpen by remember { mutableStateOf(true) }
     var typing by remember { mutableStateOf(false) }
+    var keyboardRequestSeq by remember { mutableIntStateOf(0) }
     var latched by remember { mutableIntStateOf(0) }
     var croppedWindowId by remember { mutableLongStateOf(0L) }
+    var keyboardSinkView by remember { mutableStateOf<RemoteKeyboardSinkView?>(null) }
     val live = state.phase == ScreenPhase.LIVE && state.firstFrameRendered
 
-    fun sendKey(code: Int, modifiers: Int) {
-        callbacks.onSendKey(code, modifiers or latched)
-        latched = 0
-    }
-    fun sendText(text: String) {
-        val mapped = if (latched != 0 && text.length == 1) MacKeyMap.charToMacKey(text[0]) else null
-        if (mapped != null) sendKey(mapped.first, mapped.second) else callbacks.onSendText(text)
+    val inputDispatcher = remember {
+        RemoteInputDispatcher(
+            hostPlatformProvider = { currentHostPlatform },
+            onSendKey = { code, modifiers -> currentCallbacks.onSendKey(code, modifiers) },
+            onSendText = { text -> currentCallbacks.onSendText(text) },
+        )
     }
 
-    LaunchedEffect(typing) {
-        if (typing) {
-            runCatching { focus.requestFocus() }
-            keyboard?.show()
-        } else {
-            keyboard?.hide()
+    fun syncLatched() {
+        latched = inputDispatcher.latchedModifiers
+    }
+
+    fun sendKey(code: Int, modifiers: Int, resetIme: Boolean = false) {
+        inputDispatcher.dispatchKey(code, modifiers)
+        syncLatched()
+        if (resetIme) {
+            keyboardSinkView?.resetComposingState(keepKeyboardOpen = typing)
         }
     }
+
+    fun sendText(text: String, resetIme: Boolean = false) {
+        inputDispatcher.dispatchText(text)
+        syncLatched()
+        if (resetIme) {
+            keyboardSinkView?.resetComposingState(keepKeyboardOpen = typing)
+        }
+    }
+
+    fun toggleLatch(bit: Int) {
+        latched = inputDispatcher.toggleLatch(bit)
+    }
+
     val ime = WindowInsets.ime
+    val imeBottomPx = ime.getBottom(density)
+    val imeVisible = imeBottomPx > 0
+    val imeHeightDp = with(density) { imeBottomPx.toDp().value }
+
+    LaunchedEffect(typing, keyboardRequestSeq, keyboardSinkView) {
+        val sink = keyboardSinkView ?: return@LaunchedEffect
+        if (typing) {
+            sink.showKeyboard()
+        } else {
+            sink.hideKeyboard()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            keyboardSinkView?.hideKeyboard()
+            inputDispatcher.clearLatch()
+        }
+    }
+
     LaunchedEffect(ime, density) {
         var wasOpen = false
         snapshotFlow { ime.getBottom(density) > 0 }.collect { open ->
-            if (wasOpen && !open) typing = false
+            if (wasOpen && !open) {
+                typing = false
+            }
             wasOpen = open
         }
     }
@@ -228,123 +297,259 @@ private fun LiveScreenContent(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
+            .background(FcCanvas)
             .clipToBounds()
-            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
-            .onSizeChanged {
-                topPosition.areaWidth = it.width
-                topPosition.areaHeight = it.height
-                bottomPosition.areaWidth = it.width
-                bottomPosition.areaHeight = it.height
-            },
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
     ) {
-        val width = constraints.maxWidth
-        val height = constraints.maxHeight
-        val popoverHeight = (maxHeight - 172.dp - if (state.voiceCallActive) 56.dp else 0.dp).coerceAtLeast(240.dp)
-        val short = maxHeight < 480.dp
-        val video = remember(width, height, state.videoWidth, state.videoHeight) {
-            val known = state.videoWidth > 0 && state.videoHeight > 0
-            VideoCoordinateMapper.computeLetterboxRect(
-                width.toFloat(),
-                height.toFloat(),
-                if (known) state.videoWidth else 16,
-                if (known) state.videoHeight else 10,
-            )
-        }
+        val chrome = decideLiveScreenChrome(
+            totalHeightDp = maxHeight.value,
+            imeHeightDp = imeHeightDp,
+            keysRequested = panel == OpenPanel.KEYS,
+            bottomBarExpanded = bottomOpen,
+            keyboardOpen = typing,
+        )
 
-        if (motion.surfaceAllowed) {
-            Box(Modifier.fillMaxSize().background(FcCanvas))
-            VideoSurface(viewportTransform, video, width, height, callbacks)
-            TouchLayer(callbacks)
-        }
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = motion.shadeAlpha }.background(FcCanvas))
-        state.posterBitmap?.takeIf { !it.isRecycled }?.let { poster ->
-            Image(
-                bitmap = remember(poster) { poster.asImageBitmap() },
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    alpha = motion.coverAlpha
-                    translationX = motion.coverX
-                },
-            )
-        }
-        if (live && state.cursorHighlight) {
-            CursorHighlightLayer(cursorPacked, viewportTransform, cursorClickSeq, video)
-        }
+        RemoteKeyboardSink(
+            onSinkReady = { keyboardSinkView = it },
+            onDelete = { sendKey(MacKeyMap.KVK_DELETE, 0) },
+            onForwardDelete = { sendKey(MacKeyMap.KVK_FORWARD_DELETE, 0) },
+            onReturn = { sendKey(MacKeyMap.KVK_RETURN, 0) },
+            onKey = { code, mods -> sendKey(code, mods) },
+            onText = { text -> sendText(text) },
+        )
 
-        ImeReceiver(focus, onDelete = { sendKey(MacKeyMap.KVK_DELETE, 0) }, onReturn = { sendKey(MacKeyMap.KVK_RETURN, 0) }, onText = { sendText(it) })
-        CenterStatus(state, callbacks, Modifier.align(Alignment.Center))
-
-        AnimatedVisibility(
-            visible = motion.controlsAllowed,
-            enter = fadeIn(tween(if (FcMotion.enabled()) FcMotion.REVEAL_MS else 0, easing = FcMotion.Enter)),
-            exit = fadeOut(tween(if (FcMotion.enabled()) FcMotion.FADE_OUT_MS else 0, easing = FcMotion.Exit)),
-            modifier = Modifier.fillMaxSize(),
-        ) {
-            Box(Modifier.fillMaxSize()) {
-                Column(
-                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding().displayCutoutPadding().padding(FcSpace.S2),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(FcSpace.S2),
-                ) {
-                    TopControlBar(
-                        state = state,
-                        expanded = topOpen,
-                        controlsOpen = panel == OpenPanel.CONTROLS,
-                        onExpand = { topOpen = it; if (!it && panel == OpenPanel.CONTROLS) panel = OpenPanel.NONE },
-                        onToggleControls = { typing = false; panel = if (panel == OpenPanel.CONTROLS) OpenPanel.NONE else OpenPanel.CONTROLS },
-                        callbacks = callbacks,
-                        modifier = Modifier.movable(topPosition),
+        Column(Modifier.fillMaxSize()) {
+            // 1. Remote desktop viewport sits cleanly ABOVE MacKeysTray + BottomControlBar + IME.
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clipToBounds()
+                    .onSizeChanged {
+                        topPosition.areaWidth = it.width
+                        topPosition.areaHeight = it.height
+                        currentCallbacks.onViewportSizeChanged(it.width, it.height)
+                    },
+            ) {
+                val viewportWidth = constraints.maxWidth
+                val viewportHeight = constraints.maxHeight
+                val popoverHeight = (maxHeight - 96.dp - if (state.voiceCallActive) 56.dp else 0.dp)
+                    .coerceAtLeast(160.dp)
+                val video = remember(viewportWidth, viewportHeight, state.videoWidth, state.videoHeight) {
+                    val known = state.videoWidth > 0 && state.videoHeight > 0
+                    VideoCoordinateMapper.computeLetterboxRect(
+                        viewportWidth.toFloat(),
+                        viewportHeight.toFloat(),
+                        if (known) state.videoWidth else 16,
+                        if (known) state.videoHeight else 10,
                     )
-                    if (state.voiceCallActive && state.freefallAvailable) {
-                        VoiceCallBar(
-                            text = state.voiceCallText,
-                            running = state.voiceCallRunning,
-                            listening = state.voiceCallListening,
-                            onStopAction = callbacks::onStopFreefall,
-                        )
-                    }
-                    if (panel == OpenPanel.CONTROLS) {
-                        ControlsPopover(state, croppedWindowId, onCrop = { id -> croppedWindowId = id; callbacks.onFocusWindow(id, id != 0L) }, callbacks, popoverHeight)
-                    } else if (state.isZoomed) {
-                        TextAction("Reset Zoom", Modifier.fcFloating(FcRadius.Md), onClick = callbacks::onResetZoom)
+                }
+
+                if (motion.surfaceAllowed) {
+                    Box(Modifier.fillMaxSize().background(FcCanvas))
+                    VideoSurface(viewportTransform, video, viewportWidth, viewportHeight, callbacks)
+                    TouchLayer(
+                        callbacks = callbacks,
+                        onRemoteTap = {
+                            if (typing) {
+                                keyboardSinkView?.resetComposingState(keepKeyboardOpen = true)
+                            }
+                        },
+                    )
+                }
+                Box(Modifier.fillMaxSize().graphicsLayer { alpha = motion.shadeAlpha }.background(FcCanvas))
+                state.posterBitmap?.takeIf { !it.isRecycled }?.let { poster ->
+                    Image(
+                        bitmap = remember(poster) { poster.asImageBitmap() },
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize().graphicsLayer {
+                            alpha = motion.coverAlpha
+                            translationX = motion.coverX
+                        },
+                    )
+                }
+                if (live && state.cursorHighlight) {
+                    CursorHighlightLayer(cursorPacked, viewportTransform, cursorClickSeq, video)
+                }
+
+                CenterStatus(state, callbacks, Modifier.align(Alignment.Center))
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = motion.controlsAllowed,
+                    enter = fadeIn(tween(if (FcMotion.enabled()) FcMotion.REVEAL_MS else 0, easing = FcMotion.Enter)),
+                    exit = fadeOut(tween(if (FcMotion.enabled()) FcMotion.FADE_OUT_MS else 0, easing = FcMotion.Exit)),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    Box(Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .fillMaxWidth()
+                                .windowInsetsPadding(
+                                    WindowInsets.statusBars
+                                        .union(WindowInsets.displayCutout)
+                                        .only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                                )
+                                .padding(FcSpace.S2),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(FcSpace.S2),
+                        ) {
+                            TopControlBar(
+                                state = state,
+                                expanded = topOpen,
+                                controlsOpen = panel == OpenPanel.CONTROLS,
+                                onExpand = {
+                                    topOpen = it
+                                    if (!it && panel == OpenPanel.CONTROLS) panel = OpenPanel.NONE
+                                },
+                                onToggleControls = {
+                                    typing = false
+                                    panel = if (panel == OpenPanel.CONTROLS) OpenPanel.NONE else OpenPanel.CONTROLS
+                                },
+                                callbacks = callbacks,
+                                modifier = Modifier.movable(topPosition),
+                            )
+                            if (state.voiceCallActive && state.freefallAvailable) {
+                                VoiceCallBar(
+                                    text = state.voiceCallText,
+                                    running = state.voiceCallRunning,
+                                    listening = state.voiceCallListening,
+                                    onStopAction = callbacks::onStopFreefall,
+                                )
+                            }
+                            if (panel == OpenPanel.CONTROLS) {
+                                ControlsPopover(
+                                    state = state,
+                                    croppedWindowId = croppedWindowId,
+                                    onCrop = { id ->
+                                        croppedWindowId = id
+                                        callbacks.onFocusWindow(id, id != 0L)
+                                    },
+                                    onClose = { panel = OpenPanel.NONE },
+                                    callbacks = callbacks,
+                                    maxHeight = popoverHeight,
+                                )
+                            } else if (state.isZoomed) {
+                                TextAction("Reset Zoom", Modifier.fcFloating(FcRadius.Md), onClick = callbacks::onResetZoom)
+                            }
+                        }
+
+                        state.shareNotice?.takeIf { it.isNotBlank() }?.let { notice ->
+                            FcText(
+                                text = notice,
+                                style = Fc.type.bodyMedium,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(horizontal = FcSpace.S2, vertical = FcSpace.S2)
+                                    .fcFloating(FcRadius.Md)
+                                    .padding(horizontal = FcSpace.S4, vertical = FcSpace.S3)
+                                    .semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
+
+                        // When collapsed with no keyboard/tray open, float the single expand pill
+                        // at the bottom so the remote screen keeps 100% edge-to-edge height.
+                        if (!chrome.dockInColumn) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .windowInsetsPadding(
+                                        WindowInsets.navigationBars
+                                            .union(WindowInsets.displayCutout)
+                                            .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
+                                    )
+                                    .padding(FcSpace.S2),
+                            ) {
+                                BottomControlBar(
+                                    hostPlatform = state.hostPlatform,
+                                    expanded = false,
+                                    keysOpen = false,
+                                    keyboardOpen = false,
+                                    dictationPhase = state.dictationPhase,
+                                    latched = latched != 0,
+                                    onExpand = { bottomOpen = it },
+                                    onToggleKeys = { panel = OpenPanel.KEYS; bottomOpen = true },
+                                    onToggleKeyboard = {
+                                        bottomOpen = true
+                                        typing = true
+                                        keyboardRequestSeq++
+                                    },
+                                    onDelete = { sendKey(MacKeyMap.KVK_DELETE, 0, resetIme = true) },
+                                    onReturn = { sendKey(MacKeyMap.KVK_RETURN, 0, resetIme = true) },
+                                    callbacks = callbacks,
+                                )
+                            }
+                        }
                     }
                 }
+            }
+
+            // 2. Stacked bottom chrome below viewport: [MacKeysTray when open] -> [Bottom Dock] -> [IME spacer].
+            if (motion.controlsAllowed && chrome.dockInColumn) {
                 Column(
-                    modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().navigationBarsPadding().displayCutoutPadding().imePadding().padding(FcSpace.S2),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(FcCanvas)
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars
+                                .union(WindowInsets.ime)
+                                .union(WindowInsets.displayCutout)
+                                .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
+                        )
+                        .padding(horizontal = FcSpace.S2, vertical = FcSpace.S1),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(FcSpace.S2),
                 ) {
-                    state.shareNotice?.takeIf { it.isNotBlank() }?.let { notice ->
-                        FcText(
-                            text = notice,
-                            style = Fc.type.bodyMedium,
-                            modifier = Modifier.fcFloating(FcRadius.Md).padding(horizontal = FcSpace.S4, vertical = FcSpace.S3).semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                    }
-                    if (panel == OpenPanel.KEYS && !(short && typing)) {
+                    if (chrome.showKeysTray) {
                         MacKeysTray(
                             latched = latched,
                             hostPlatform = state.hostPlatform,
-                            onLatch = { latched = latched xor it },
-                            onKey = { code, modifiers -> sendKey(code, modifiers) },
-                            onSymbol = { sendText(it.toString()) },
-                            onText = callbacks::onSendText,
+                            onLatch = ::toggleLatch,
+                            onKey = { code, modifiers -> sendKey(code, modifiers, resetIme = true) },
+                            onSymbol = { sendText(it.toString(), resetIme = true) },
+                            onText = { pasted ->
+                                callbacks.onSendText(pasted)
+                                keyboardSinkView?.resetComposingState(keepKeyboardOpen = typing)
+                            },
                         )
                     }
                     BottomControlBar(
                         hostPlatform = state.hostPlatform,
                         expanded = bottomOpen,
-                        keysOpen = panel == OpenPanel.KEYS,
-                        keyboardOpen = typing,
-                        dictating = state.dictating,
+                        keysOpen = chrome.showKeysTray,
+                        keyboardOpen = typing || imeVisible,
+                        dictationPhase = state.dictationPhase,
                         latched = latched != 0,
-                        onExpand = { bottomOpen = it; if (!it) { typing = false; if (panel == OpenPanel.KEYS) panel = OpenPanel.NONE } },
-                        onToggleKeys = { if (short) typing = false; panel = if (panel == OpenPanel.KEYS) OpenPanel.NONE else OpenPanel.KEYS },
-                        onToggleKeyboard = { typing = !typing; if (panel == OpenPanel.CONTROLS) panel = OpenPanel.NONE },
-                        onReturn = { sendKey(MacKeyMap.KVK_RETURN, 0) },
+                        onExpand = {
+                            bottomOpen = it
+                            if (!it) {
+                                typing = false
+                                if (panel == OpenPanel.KEYS) panel = OpenPanel.NONE
+                            }
+                        },
+                        onToggleKeys = {
+                            val nextOpen = panel != OpenPanel.KEYS
+                            if (nextOpen && !chrome.canStackKeysWithIme) {
+                                typing = false
+                            }
+                            panel = if (nextOpen) OpenPanel.KEYS else OpenPanel.NONE
+                        },
+                        onToggleKeyboard = {
+                            if (panel == OpenPanel.CONTROLS) panel = OpenPanel.NONE
+                            if (typing && imeVisible) {
+                                typing = false
+                            } else {
+                                if (!chrome.canStackKeysWithIme && panel == OpenPanel.KEYS) {
+                                    panel = OpenPanel.NONE
+                                }
+                                typing = true
+                                keyboardRequestSeq++
+                            }
+                        },
+                        onDelete = { sendKey(MacKeyMap.KVK_DELETE, 0, resetIme = true) },
+                        onReturn = { sendKey(MacKeyMap.KVK_RETURN, 0, resetIme = true) },
                         callbacks = callbacks,
-                        modifier = Modifier.movable(bottomPosition),
                     )
                 }
             }
@@ -381,14 +586,21 @@ private fun VideoSurface(
                 layout(width, height) { placeable.place(video.left.roundToInt(), video.top.roundToInt()) }
             },
             factory = { context ->
+                var lastIdrMs = 0L
                 SurfaceView(context).apply {
+                    isFocusable = false
+                    isFocusableInTouchMode = false
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
                             holder.surface.takeIf { it.isValid }?.let { current.onAttachSurface(it) }
                         }
 
                         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            current.onRequestKeyframe()
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastIdrMs >= SURFACE_IDR_THROTTLE_MS) {
+                                lastIdrMs = now
+                                current.onRequestKeyframe()
+                            }
                         }
 
                         override fun surfaceDestroyed(holder: SurfaceHolder) = current.onDetachSurface()
@@ -401,8 +613,12 @@ private fun VideoSurface(
 
 @SuppressLint("ClickableViewAccessibility")
 @Composable
-private fun TouchLayer(callbacks: ScreenOverlayCallbacks) {
+private fun TouchLayer(
+    callbacks: ScreenOverlayCallbacks,
+    onRemoteTap: () -> Unit,
+) {
     val current by rememberUpdatedState(callbacks)
+    val currentRemoteTap by rememberUpdatedState(onRemoteTap)
     val zonePx = with(LocalDensity.current) { BackSwipeZone.toPx() }
     AndroidView(
         modifier = Modifier
@@ -410,7 +626,16 @@ private fun TouchLayer(callbacks: ScreenOverlayCallbacks) {
             .systemGestureExclusion { Rect(0f, 0f, it.size.width.toFloat(), (it.size.height - zonePx).coerceAtLeast(0f)) }
             .semantics { contentDescription = "Live Screen" },
         factory = { context ->
-            View(context).apply { setOnTouchListener { view, event -> current.onTouchMotion(event, view.width, view.height) } }
+            View(context).apply {
+                isFocusable = false
+                isFocusableInTouchMode = false
+                setOnTouchListener { view, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_UP && event.pointerCount == 1) {
+                        currentRemoteTap()
+                    }
+                    current.onTouchMotion(event, view.width, view.height)
+                }
+            }
         },
     )
 }
@@ -551,26 +776,42 @@ private fun CenterStatus(state: ScreenOverlayState, callbacks: ScreenOverlayCall
 }
 
 @Composable
-private fun ImeReceiver(focus: FocusRequester, onDelete: () -> Unit, onReturn: () -> Unit, onText: (String) -> Unit) {
-    val empty = remember { TextFieldValue(IME_SENTINEL, TextRange(IME_SENTINEL.length)) }
-    var buffer by remember { mutableStateOf(empty) }
-    BasicTextField(
-        value = buffer,
-        onValueChange = { next ->
-            val before = buffer.text
-            val after = next.text
-            if (after != before) {
-                val shared = before.commonPrefixWith(after).length
-                repeat(before.length - shared) { onDelete() }
-                after.substring(shared).split('\n').forEachIndexed { index, line ->
-                    if (index > 0) onReturn()
-                    if (line.isNotEmpty()) onText(line)
-                }
+private fun RemoteKeyboardSink(
+    onSinkReady: (RemoteKeyboardSinkView) -> Unit,
+    onDelete: () -> Unit,
+    onForwardDelete: () -> Unit,
+    onReturn: () -> Unit,
+    onKey: (code: Int, modifiers: Int) -> Unit,
+    onText: (String) -> Unit,
+) {
+    val currentReady by rememberUpdatedState(onSinkReady)
+    val currentDelete by rememberUpdatedState(onDelete)
+    val currentForwardDelete by rememberUpdatedState(onForwardDelete)
+    val currentReturn by rememberUpdatedState(onReturn)
+    val currentKey by rememberUpdatedState(onKey)
+    val currentText by rememberUpdatedState(onText)
+
+    val sinkCallbacks = remember {
+        object : RemoteKeyboardCallbacks {
+            override fun onDelete() = currentDelete()
+            override fun onForwardDelete() = currentForwardDelete()
+            override fun onReturn() = currentReturn()
+            override fun onKey(macKeyCode: Int, modifiers: Int) = currentKey(macKeyCode, modifiers)
+            override fun onText(text: String) = currentText(text)
+        }
+    }
+
+    AndroidView(
+        modifier = Modifier.size(1.dp).alpha(0f),
+        factory = { context ->
+            RemoteKeyboardSinkView(context).apply {
+                callbacks = sinkCallbacks
+                currentReady(this)
             }
-            val restart = after.isEmpty() || '\n' in after || (after.length > IME_BUFFER_LIMIT && after.endsWith(' '))
-            buffer = if (restart) empty else next
         },
-        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false),
-        modifier = Modifier.size(1.dp).alpha(0f).focusRequester(focus),
+        update = { view ->
+            view.callbacks = sinkCallbacks
+            currentReady(view)
+        },
     )
 }

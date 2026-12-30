@@ -6,6 +6,7 @@
  */
 
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <WebKit/WebKit.h>
@@ -14,10 +15,19 @@
 #include "types.h"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <dns_sd.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <openssl/evp.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <sys/spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char **environ;
 
 #include <algorithm>
 #include <cstdio>
@@ -282,7 +292,9 @@ static void DNSSD_API bonjour_addr_cb(DNSServiceRef sdRef,
     if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip))) return;
     /* Ignore link-local 169.254.x.x if a routable IPv4 exists. */
     if (std::strncmp(ip, "169.254.", 8u) == 0) return;
-    [bctx->ctrl bonjourSetAddressForKey:bctx->key ip:ip];
+    FcMacAppController *ctrl = bctx->ctrl;
+    std::string keyCopy = bctx->key;
+    [ctrl bonjourSetAddressForKey:keyCopy ip:ip];
 }
 
 static void DNSSD_API bonjour_resolve_cb(DNSServiceRef sdRef,
@@ -299,12 +311,14 @@ static void DNSSD_API bonjour_resolve_cb(DNSServiceRef sdRef,
     FcBonjourCtx *bctx = (FcBonjourCtx *)context;
     if (!bctx || err != kDNSServiceErr_NoError) return;
     uint16_t port = ntohs(port_be);
-    [bctx->ctrl bonjourResolvedKey:bctx->key
-                        ifaceIndex:ifaceIndex
-                        hostTarget:(hosttarget ? hosttarget : "")
-                              port:port
-                            txtLen:txtLen
-                         txtRecord:txtRecord];
+    FcMacAppController *ctrl = bctx->ctrl;
+    std::string keyCopy = bctx->key;
+    [ctrl bonjourResolvedKey:keyCopy
+                  ifaceIndex:ifaceIndex
+                  hostTarget:(hosttarget ? hosttarget : "")
+                        port:port
+                      txtLen:txtLen
+                   txtRecord:txtRecord];
 }
 
 static void DNSSD_API bonjour_browse_cb(DNSServiceRef sdRef,
@@ -1574,7 +1588,8 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
                       port:(uint16_t)port
                     txtLen:(uint16_t)txtLen
                  txtRecord:(const unsigned char *)txtRecord {
-    auto it = _discovered.find(key);
+    std::string keyCopy = key;
+    auto it = _discovered.find(keyCopy);
     if (it == _discovered.end()) return;
     FcDiscoveredRelay *item = it->second;
     item->host_target = hostTarget ? hostTarget : "";
@@ -1592,7 +1607,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     item->resolve_ctx = NULL;
 
     if (!item->host_target.empty() && item->addr_ref == NULL) {
-        FcBonjourCtx *actx = new FcBonjourCtx{ self, key };
+        FcBonjourCtx *actx = new FcBonjourCtx{ self, keyCopy };
         item->addr_ctx = actx;
         DNSServiceErrorType err = DNSServiceGetAddrInfo(&item->addr_ref,
                                                         0,
@@ -1720,4 +1735,277 @@ int host_run_desktop_app(Hub *hub, ScreenHost *sh, const RelayConfig *cfg) {
         [app setDelegate:nil];
         return 0;
     }
+}
+
+/* =========================================================================
+ * Dormant Accessory NSApplication Runloop For LaunchAgent / .app Daemon
+ * Prevents macOS LaunchServices -600 when clicking FastControl.app while the
+ * background daemon is running (0% idle CPU, zero Dock icon, zero WebView).
+ * ========================================================================= */
+
+@interface FcMacDaemonDelegate : NSObject <NSApplicationDelegate> {
+    std::string _execPath;
+    int _sigReadFd;
+    dispatch_source_t _sigSource;
+    pid_t _guiPid;
+    dispatch_source_t _guiProcSource;
+    bool _stopping;
+}
+- (instancetype)initWithExecPath:(const char *)execPath sigReadFd:(int)sigReadFd;
+- (void)armSignalWatch;
+- (void)cleanupSources;
+@end
+
+@implementation FcMacDaemonDelegate
+
+- (instancetype)initWithExecPath:(const char *)execPath sigReadFd:(int)sigReadFd {
+    self = [super init];
+    if (self) {
+        _execPath = execPath ? execPath : "";
+        _sigReadFd = sigReadFd;
+        _sigSource = nil;
+        _guiPid = -1;
+        _guiProcSource = nil;
+        _stopping = false;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [self cleanupSources];
+}
+
+- (void)cleanupSources {
+    if (_sigSource != nil) {
+        dispatch_source_cancel(_sigSource);
+        _sigSource = nil;
+    }
+    if (_guiProcSource != nil) {
+        dispatch_source_cancel(_guiProcSource);
+        _guiProcSource = nil;
+    }
+    if (_guiPid > 0) {
+        int status = 0;
+        pid_t w = waitpid(_guiPid, &status, WNOHANG);
+        if (w == _guiPid || (w < 0 && errno == ECHILD)) {
+            _guiPid = -1;
+        }
+    }
+}
+
+- (void)activateRunningApp:(NSRunningApplication *)app {
+    if (!app || app.terminated) return;
+    if (@available(macOS 14.0, *)) {
+        if (![app activateFromApplication:[NSRunningApplication currentApplication]
+                                  options:NSApplicationActivateAllWindows]) {
+            [app activateWithOptions:NSApplicationActivateAllWindows];
+        }
+    } else {
+        [app activateWithOptions:NSApplicationActivateAllWindows];
+    }
+}
+
+- (BOOL)tryActivateExistingGuiInstance {
+    if (_guiPid > 0) {
+        int status = 0;
+        pid_t w = waitpid(_guiPid, &status, WNOHANG);
+        if (w == _guiPid || (w < 0 && errno == ECHILD)) {
+            if (_guiProcSource != nil) {
+                dispatch_source_cancel(_guiProcSource);
+                _guiProcSource = nil;
+            }
+            _guiPid = -1;
+        } else {
+            NSRunningApplication *child =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:_guiPid];
+            if (child != nil && !child.terminated) {
+                [self activateRunningApp:child];
+                return YES;
+            }
+        }
+    }
+
+    NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+    if (bid.length > 0) {
+        pid_t selfPid = getpid();
+        NSArray<NSRunningApplication *> *apps =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:bid];
+        for (NSRunningApplication *app in apps) {
+            if (app.processIdentifier == selfPid || app.terminated) continue;
+            if (app.activationPolicy == NSApplicationActivationPolicyRegular) {
+                [self activateRunningApp:app];
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (void)watchGuiChild:(pid_t)child {
+    if (_guiProcSource != nil) {
+        dispatch_source_cancel(_guiProcSource);
+        _guiProcSource = nil;
+    }
+    _guiPid = child;
+    __weak FcMacDaemonDelegate *weakSelf = self;
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC,
+                                                   (uintptr_t)child,
+                                                   DISPATCH_PROC_EXIT,
+                                                   dispatch_get_main_queue());
+    if (!src) {
+        return;
+    }
+    _guiProcSource = src;
+    dispatch_source_set_event_handler(src, ^{
+        FcMacDaemonDelegate *strong = weakSelf;
+        if (!strong) return;
+        int status = 0;
+        pid_t w = waitpid(child, &status, WNOHANG);
+        if (w == child || (w < 0 && errno == ECHILD)) {
+            if (strong->_guiPid == child) {
+                strong->_guiPid = -1;
+            }
+            if (strong->_guiProcSource == src) {
+                dispatch_source_cancel(src);
+                strong->_guiProcSource = nil;
+            }
+        }
+    });
+    dispatch_resume(src);
+}
+
+- (void)launchOrActivateDesktopGui {
+    if (_stopping || _execPath.empty()) return;
+    if ([self tryActivateExistingGuiInstance]) {
+        return;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        return;
+    }
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        return;
+    }
+
+    int err = 0;
+    err |= posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    err |= posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    err |= posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    /* POSIX_SPAWN_CLOEXEC_DEFAULT guarantees zero daemon sockets/pipes leak to the GUI child. */
+    err |= posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+
+    pid_t child = -1;
+    if (err == 0) {
+        char *argv_spawn[] = {
+            const_cast<char *>(_execPath.c_str()),
+            const_cast<char *>("-app"),
+            NULL
+        };
+        if (posix_spawn(&child, _execPath.c_str(), &fa, &attr, argv_spawn, environ) != 0) {
+            child = -1;
+        }
+    }
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+
+    if (child > 0) {
+        [self watchGuiChild:child];
+    }
+}
+
+- (void)armSignalWatch {
+    if (_sigReadFd < 0 || _sigSource != nil) return;
+
+    __weak FcMacDaemonDelegate *weakSelf = self;
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ,
+                                                   (uintptr_t)_sigReadFd,
+                                                   0u,
+                                                   dispatch_get_main_queue());
+    if (!src) return;
+    _sigSource = src;
+    int fd = _sigReadFd;
+    dispatch_source_set_event_handler(src, ^{
+        FcMacDaemonDelegate *strong = weakSelf;
+        if (!strong) return;
+        uint8_t drain[32];
+        while (read(fd, drain, sizeof(drain)) > 0) {
+            /* Drain all queued signal wake bytes. */
+        }
+        strong->_stopping = true;
+        [strong cleanupSources];
+        [NSApp stop:nil];
+        NSEvent *wakeEv = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                             location:NSZeroPoint
+                                        modifierFlags:0
+                                            timestamp:0
+                                         windowNumber:0
+                                              context:nil
+                                              subtype:0
+                                                data1:0
+                                                data2:0];
+        if (wakeEv) {
+            [NSApp postEvent:wakeEv atStart:YES];
+        }
+    });
+    dispatch_resume(src);
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+    [self armSignalWatch];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    (void)flag;
+    [self launchOrActivateDesktopGui];
+    return NO;
+}
+
+@end
+
+int host_run_daemon_loop(int sig_read_fd, const RelayConfig *cfg) {
+    (void)cfg;
+    if (sig_read_fd < 0) {
+        return -1;
+    }
+
+    char raw_exe[PATH_MAX];
+    uint32_t exe_sz = (uint32_t)sizeof(raw_exe);
+    if (_NSGetExecutablePath(raw_exe, &exe_sz) != 0) {
+        return -1;
+    }
+    char resolved_exe[PATH_MAX];
+    const char *exec_path = realpath(raw_exe, resolved_exe) ? resolved_exe : raw_exe;
+    if (!exec_path || std::strstr(exec_path, ".app/Contents/MacOS/") == NULL) {
+        return -1;
+    }
+
+    CFDictionaryRef sess_dict = CGSessionCopyCurrentDictionary();
+    if (!sess_dict) {
+        return -1;
+    }
+    CFRelease(sess_dict);
+
+    /* Set non-blocking on sig_read_fd so the dispatch read handler drains without blocking. */
+    int fl = fcntl(sig_read_fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK) == 0) {
+        (void)fcntl(sig_read_fd, F_SETFL, fl | O_NONBLOCK);
+    }
+
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        FcMacDaemonDelegate *del = [[FcMacDaemonDelegate alloc] initWithExecPath:exec_path
+                                                                       sigReadFd:sig_read_fd];
+        [app setDelegate:del];
+        [del armSignalWatch];
+        [app run];
+        [del cleanupSources];
+        [app setDelegate:nil];
+    }
+    return 0;
 }

@@ -46,9 +46,12 @@ import net.siraj.fastcontrol.input.MacKeyMap
 import net.siraj.fastcontrol.input.TouchInputCallbacks
 import net.siraj.fastcontrol.input.TrackpadTouchEngine
 import net.siraj.fastcontrol.input.ViewportTransform
+import net.siraj.fastcontrol.input.isSoftwareKeyEvent
 import net.siraj.fastcontrol.video.LowLatencyDecoder
+import net.siraj.fastcontrol.voice.DictationToggleAction
 import net.siraj.fastcontrol.voice.MacDictationController
 import net.siraj.fastcontrol.voice.VoiceCallManager
+import net.siraj.fastcontrol.voice.nextDictationActionOnToggle
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -318,13 +321,15 @@ class ScreenSessionController(
         }
         voiceObserverScope.launch {
             dictationController.state.collect { ds ->
+                val phase = ds.phase
                 _state.update {
                     it.copy(
-                        dictating = ds.isRecording || ds.isTranscribing,
+                        dictating = phase != DictationPhase.IDLE,
+                        dictationPhase = phase,
                         dictationEngine = ds.engine,
                     )
                 }
-                onKeepScreenOnChanged("mac_dictation", ds.isRecording)
+                onKeepScreenOnChanged("mac_dictation", phase == DictationPhase.RECORDING)
             }
         }
     }
@@ -732,6 +737,9 @@ class ScreenSessionController(
 
     fun onHardwareKeyEvent(event: KeyEvent): Boolean {
         if (!_state.value.visible || nativeHandle == 0L) return false
+        if (isSoftwareKeyEvent(event.deviceId, event.flags)) {
+            return false
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
@@ -1069,10 +1077,21 @@ class ScreenSessionController(
     }
 
     override fun onToggleDictation() {
-        if (_state.value.dictating) {
-            finishMacDictation()
-        } else {
-            startMacDictationForServer(activeServer?.id ?: _state.value.serverId)
+        when (nextDictationActionOnToggle(_state.value.dictationPhase)) {
+            DictationToggleAction.IGNORE -> Unit
+            DictationToggleAction.STOP_TO_TRANSCRIBING -> {
+                finishMacDictation()
+                val synced = dictationController.state.value.phase
+                _state.update {
+                    it.copy(
+                        dictating = synced != DictationPhase.IDLE,
+                        dictationPhase = synced,
+                    )
+                }
+            }
+            DictationToggleAction.START -> {
+                startMacDictationForServer(activeServer?.id ?: _state.value.serverId)
+            }
         }
     }
 
@@ -1104,6 +1123,16 @@ class ScreenSessionController(
     override fun onTouchMotion(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean {
         touchEngine.updateViewSize(viewWidth, viewHeight)
         return touchEngine.onTouchEvent(event)
+    }
+
+    override fun onViewportSizeChanged(viewWidth: Int, viewHeight: Int) {
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        touchEngine.updateViewSize(viewWidth, viewHeight)
+        val cx = cursorPredX
+        val cy = cursorPredY
+        if (_viewportTransform.value.isZoomed && cx >= 0f && cy >= 0f) {
+            touchEngine.followCursorIfZoomed(cx, cy)
+        }
     }
 
     override fun onSetMouseMode(mode: MouseMode) {

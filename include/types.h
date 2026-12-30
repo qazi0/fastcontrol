@@ -72,6 +72,7 @@ typedef struct GrokManager GrokManager;
 typedef struct UsageManager UsageManager;
 typedef struct SpeechManager SpeechManager;
 typedef struct ScreenHost ScreenHost;
+typedef struct FcGuiEngine FcGuiEngine;
 
 typedef struct HostSettings {
     bool auto_sync_clipboard;
@@ -122,6 +123,7 @@ typedef struct HttpRequest {
     char x_file_name[4096];
     char range_header[128];
     char if_range_header[128];
+    char if_none_match[128];
     const uint8_t *body;
     size_t body_len;
     char body_file_path[768];
@@ -223,6 +225,7 @@ AntigravityManager *hub_antigravity(Hub *hub);
 GrokManager *hub_grok(Hub *hub);
 void hub_set_screen_host(Hub *hub, ScreenHost *sh);
 ScreenHost *hub_screen_host(Hub *hub);
+FcGuiEngine *hub_gui(Hub *hub);
 void hub_compute_token_fp12(const Hub *hub, char out_fp12[13]);
 bool hub_generate_pair_code(Hub *hub, char out_code[7], uint32_t *out_ttl_sec);
 bool hub_exchange_pair_code(Hub *hub, const char *code);
@@ -252,6 +255,7 @@ void net_mdns_start_ex(
 void net_mdns_stop(void);
 RelayStatus tls_create(const char *tls_dir, const char *const *san_ips, size_t san_count, TlsContext **out_ctx, char out_pin_hex[65]);
 RelayStatus tls_refresh_sans(TlsContext *ctx, const char *const *san_ips, size_t san_count);
+bool tls_x509_spki_pin_hex(const void *x509_cert, char out_pin[65]);
 void *tls_acquire_ssl_ctx(TlsContext *ctx); /* returns retained SSL_CTX*; caller must SSL_CTX_free() */
 void tls_destroy(TlsContext *ctx);
 void *tls_ssl_ctx(TlsContext *ctx); /* deprecated non-retained accessor for legacy unit test only */
@@ -421,6 +425,7 @@ RelayStatus host_freefall_stop(void);
 RelayStatus host_freefall_set_provider(const char *provider, size_t len);
 int host_run_menubar_app(Hub *hub, ScreenHost *sh);
 int host_run_desktop_app(Hub *hub, ScreenHost *sh, const RelayConfig *cfg);
+int host_run_daemon_loop(int sig_read_fd, const RelayConfig *cfg);
 
 /* --- Unified Control Panel & Screen Bootstrap Endpoints (src/control_panel.c) --- */
 void control_panel_init(Hub *hub);
@@ -437,6 +442,18 @@ void handle_screen_focus_post(Hub *hub, const HttpRequest *req, HttpResponse *re
 void handle_clipboard_post(Hub *hub, const HttpRequest *req, HttpResponse *resp);
 void handle_voice_task_post(Hub *hub, const HttpRequest *req, HttpResponse *resp);
 void handle_voice_stop_post(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+
+/* --- Native GUI Observation And Automation Endpoints (src/gui/fc_gui_core.c) --- */
+void handle_gui_status_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_displays_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_windows_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_screenshot_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_ax_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_ocr_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_inspect_get(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_observe_post(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_act_post(Hub *hub, const HttpRequest *req, HttpResponse *resp);
+void handle_gui_wait_post(Hub *hub, const HttpRequest *req, HttpResponse *resp);
 
 #ifdef __cplusplus
 }

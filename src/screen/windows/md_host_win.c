@@ -31,6 +31,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Crash-safe virtual-audio-sink restore helper defined in md_capture_win.cpp. */
+extern void md_win_audio_restore_if_pending(void);
+
 struct ScreenHost {
     Hub *hub;
     uint16_t listen_port;
@@ -432,6 +435,7 @@ static void host_on_session_state(void *user_ctx,
         sh->last_seen_path = MD_PATH_UNKNOWN;
         sh->last_seen_peer_ip[0] = '\0';
         sh->has_seen_session_meta = false;
+        sh->stream_cfg.hi_dpi &= (uint8_t)~MD_STREAM_FLAG_AUDIO;
         LeaveCriticalSection(&sh->lock);
 
         atomic_store_explicit(&sh->want_capture, false, memory_order_release);
@@ -722,6 +726,13 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
     uint64_t retry_backoff_us = 250000u;
     uint64_t last_clip_poll_us = 0u;
     bool clip_seeded = false;
+    bool has_applied_video_cfg = false;
+    MdVideoCodec applied_codec = MD_CODEC_HEVC;
+    uint16_t applied_w = 0u;
+    uint16_t applied_h = 0u;
+    uint16_t applied_fps = 0u;
+    uint32_t applied_kbps = 0u;
+    bool applied_c444 = false;
 
     while (!atomic_load_explicit(&sh->stop_bg, memory_order_acquire)) {
         uint64_t now_us = md_now_us();
@@ -793,6 +804,14 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                     if (sh->transport) {
                         md_transport_host_set_active_codec(sh->transport, md_capture_get_effective_codec(cap));
                     }
+                    has_applied_video_cfg = true;
+                    applied_codec = md_capture_get_effective_codec(cap);
+                    applied_w = cfg_snap.target_width;
+                    applied_h = cfg_snap.target_height;
+                    applied_fps = cfg_snap.target_fps;
+                    applied_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                    applied_c444 = ((cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
+                                    cfg_snap.codec == MD_CODEC_HEVC);
                     /* Encoder emits a single clean initial IDR on frame 1; no double IDR. */
                     retry_backoff_us = 250000u;
                     next_retry_us = 0u;
@@ -821,29 +840,46 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                 if (abr_fps >= 15u && abr_fps < eff_fps) {
                     eff_fps = (uint16_t)abr_fps;
                 }
-                md_win_capture_set_chroma_444(cap,
-                    (cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
-                    cfg_snap.codec == MD_CODEC_HEVC);
+                bool want_c444 = ((cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
+                                  cfg_snap.codec == MD_CODEC_HEVC);
+                md_win_capture_set_chroma_444(cap, want_c444);
                 md_win_capture_set_client_cursor(cap,
                     (cfg_snap.hi_dpi & MD_STREAM_FLAG_CLIENT_CURSOR) != 0u,
                     host_on_cursor_shape, sh);
                 md_win_capture_set_audio(cap,
                     (cfg_snap.hi_dpi & MD_STREAM_FLAG_AUDIO) != 0u,
                     host_on_captured_audio, sh);
-                MdStatus reconf_st = md_capture_reconfigure(cap,
-                                                            cfg_snap.codec,
-                                                            cfg_snap.target_width,
-                                                            cfg_snap.target_height,
-                                                            eff_fps,
-                                                            eff_kbps);
-                MdVideoCodec eff_codec = md_capture_get_effective_codec(cap);
-                if (reconf_st == MD_OK) {
-                    EnterCriticalSection(&sh->lock);
-                    sh->stream_cfg.codec = eff_codec;
-                    LeaveCriticalSection(&sh->lock);
-                }
-                if (sh->transport) {
-                    md_transport_host_set_active_codec(sh->transport, eff_codec);
+
+                bool video_changed = (!has_applied_video_cfg ||
+                                      applied_codec != cfg_snap.codec ||
+                                      applied_w != cfg_snap.target_width ||
+                                      applied_h != cfg_snap.target_height ||
+                                      applied_fps != eff_fps ||
+                                      applied_kbps != eff_kbps ||
+                                      applied_c444 != want_c444);
+                if (video_changed) {
+                    MdStatus reconf_st = md_capture_reconfigure(cap,
+                                                                cfg_snap.codec,
+                                                                cfg_snap.target_width,
+                                                                cfg_snap.target_height,
+                                                                eff_fps,
+                                                                eff_kbps);
+                    MdVideoCodec eff_codec = md_capture_get_effective_codec(cap);
+                    if (reconf_st == MD_OK) {
+                        EnterCriticalSection(&sh->lock);
+                        sh->stream_cfg.codec = eff_codec;
+                        LeaveCriticalSection(&sh->lock);
+                    }
+                    if (sh->transport) {
+                        md_transport_host_set_active_codec(sh->transport, eff_codec);
+                    }
+                    has_applied_video_cfg = true;
+                    applied_codec = eff_codec;
+                    applied_w = cfg_snap.target_width;
+                    applied_h = cfg_snap.target_height;
+                    applied_fps = eff_fps;
+                    applied_kbps = eff_kbps;
+                    applied_c444 = want_c444;
                 }
                 bool req_crop = (cfg_snap.crop_to_window != 0u) && (cfg_snap.focus_window_id != 0u);
                 uint32_t req_wid = req_crop ? cfg_snap.focus_window_id : 0u;
@@ -891,11 +927,13 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
             retry_backoff_us = 250000u;
             next_retry_us = 0u;
             clip_seeded = false;
+            has_applied_video_cfg = false;
         } else if (!want_cap) {
             host_set_exec_state(sh, false);
             retry_backoff_us = 250000u;
             next_retry_us = 0u;
             clip_seeded = false;
+            has_applied_video_cfg = false;
         }
 
         /* 2. Service offloaded window-list requests and report video_active strictly from frames. */
@@ -1004,6 +1042,7 @@ ScreenHost *screen_host_create(
     const char *token_fp12
 ) {
     md_win_input_init();
+    md_win_audio_restore_if_pending();
     {
         HANDLE proc = GetCurrentProcess();
         DWORD cur = GetPriorityClass(proc);
@@ -1145,6 +1184,7 @@ void screen_host_stop(ScreenHost *sh) {
         sh->bg_thread = NULL;
     }
     host_destroy_capture_release(sh);
+    md_win_audio_restore_if_pending();
 
     if (sh->transport != NULL) {
         md_transport_host_set_video_active(sh->transport, false);
@@ -1164,6 +1204,7 @@ void screen_host_destroy(ScreenHost *sh) {
     }
     screen_host_stop(sh);
     host_destroy_capture_release(sh);
+    md_win_audio_restore_if_pending();
     if (sh->transport != NULL) {
         md_transport_destroy(sh->transport);
         sh->transport = NULL;
@@ -1369,4 +1410,10 @@ RelayStatus screen_host_focus_window(ScreenHost *sh, uint32_t window_id, bool cr
         sh_wake_bg(sh);
     }
     return STATUS_OK;
+}
+
+int host_run_daemon_loop(int sig_read_fd, const RelayConfig *cfg) {
+    (void)sig_read_fd;
+    (void)cfg;
+    return -1;
 }

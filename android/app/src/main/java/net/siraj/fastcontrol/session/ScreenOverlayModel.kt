@@ -25,6 +25,12 @@ enum class DictationEngine {
     ANDROID,
 }
 
+enum class DictationPhase {
+    IDLE,
+    RECORDING,
+    TRANSCRIBING,
+}
+
 data class HostCapabilities(
     val platform: String = "darwin",
     val freefallAvailable: Boolean = false,
@@ -234,6 +240,7 @@ data class ScreenOverlayState(
     val voiceCallRunning: Boolean = false,
     val voiceCallText: String = "",
     val dictating: Boolean = false,
+    val dictationPhase: DictationPhase = DictationPhase.IDLE,
     val dictationEngine: DictationEngine = DictationEngine.PARAKEET,
     val windows: List<RemoteWindowUi> = emptyList(),
     val activeWindowId: Long = 0L,
@@ -253,6 +260,7 @@ interface ScreenOverlayCallbacks {
     fun onSendKey(macKeyCode: Int, modifiers: Int)
     fun onSendText(text: String)
     fun onTouchMotion(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean
+    fun onViewportSizeChanged(viewWidth: Int, viewHeight: Int) = Unit
     fun onSetMouseMode(mode: MouseMode)
     fun onSetCursorHighlight(enabled: Boolean)
     fun onSetStreamAudio(enabled: Boolean)

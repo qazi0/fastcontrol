@@ -36,8 +36,8 @@ android {
         applicationId = "net.siraj.fastcontrol"
         minSdk = 26
         targetSdk = 36
-        versionCode = 162
-        versionName = "0.6.1"
+        versionCode = 170
+        versionName = "0.7.0"
 
         ndk {
             abiFilters.clear()

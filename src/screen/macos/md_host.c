@@ -358,6 +358,7 @@ static void host_on_session_state(void *user_ctx,
         sh->last_seen_path = MD_PATH_UNKNOWN;
         sh->last_seen_peer_ip[0] = '\0';
         sh->has_seen_session_meta = false;
+        sh->stream_cfg.hi_dpi &= (uint8_t)~MD_STREAM_FLAG_AUDIO;
         pthread_mutex_unlock(&sh->lock);
 
         atomic_store_explicit(&sh->want_capture, false, memory_order_release);
@@ -1196,6 +1197,7 @@ ScreenHost *screen_host_create(
 
     md_transport_host_set_active_codec(sh->transport, MD_CODEC_HEVC);
     md_transport_host_set_video_active(sh->transport, false);
+    md_mac_audio_restore_if_pending();
     return sh;
 }
 
@@ -1247,6 +1249,7 @@ void screen_host_stop(ScreenHost *sh) {
     }
     (void)host_freefall_stop();
     md_macos_release_held_inputs();
+    md_mac_audio_restore_if_pending();
     sh->started = false;
 }
 
@@ -1257,6 +1260,7 @@ void screen_host_destroy(ScreenHost *sh) {
     screen_host_stop(sh);
     host_destroy_capture_locked_release(sh);
     host_set_latency_activity(sh, false);
+    md_mac_audio_restore_if_pending();
     if (sh->transport != NULL) {
         md_transport_destroy(sh->transport);
         sh->transport = NULL;

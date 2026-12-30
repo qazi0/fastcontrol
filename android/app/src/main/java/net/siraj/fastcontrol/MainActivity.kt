@@ -694,6 +694,9 @@ class MainActivity : ComponentActivity() {
         if (isDestroyed) return
         webViewCovered = visible
         if (visible) {
+            // Prevent the hidden WebView from keeping or stealing IME focus while Live Screen is open.
+            webView.clearFocus()
+            webContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             // Pin WebView pixel size BEFORE hiding system bars so immersive bar transitions
             // cannot resize the WebView or shift scroll position.
             val w = webView.width
@@ -709,6 +712,7 @@ class MainActivity : ComponentActivity() {
             applySystemBarAppearance(darkCanvas = true)
             setStickyImmersive(true)
         } else {
+            webContainer.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             // Restore system bars and appearance BEFORE unpinning WebView so insets settle cleanly.
             setStickyImmersive(false)
             applySystemBarAppearance(darkCanvas = qrOpen || isNight())

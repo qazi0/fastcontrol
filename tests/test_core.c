@@ -6,10 +6,12 @@
  */
 
 #include "types.h"
+#include "screen/fc_gui.h"
 
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
@@ -21,6 +23,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -63,6 +67,35 @@ extern void ws_serve_connection_ex(
     const atomic_int *server_stop_flag
 );
 extern void hub_set_activity_grace_ms(Hub *hub, uint64_t grace_ms);
+extern void fc_gui_engine_set_snapshot_ttl_ms(FcGuiEngine *eng, uint64_t ttl_ms);
+extern bool fc_gui_engine_store_test_snapshot(FcGuiEngine *eng,
+                                              const FcGuiTransform *tr,
+                                              const FcGuiAxTree *ax,
+                                              const FcGuiRawFrame *frame,
+                                              char out_id[FC_GUI_SNAP_ID_CAP]);
+extern FcGuiStatus fc_gui_engine_lookup_test_snapshot(FcGuiEngine *eng,
+                                                      const char *snap_id,
+                                                      FcGuiTransform *out_tr);
+extern bool fc_gui_etag_matches(const char *if_none_match, const char *exact_hash_hex);
+extern void fc_gui_test_normalize_ax_tree(FcGuiAxTree *tree);
+extern bool fc_gui_test_is_modal_targeted(const FcGuiModalList *modals,
+                                          uint32_t target_wid,
+                                          bool has_pt,
+                                          double hx,
+                                          double hy);
+extern bool fc_gui_test_is_blocked_ocr_app(const char *app_name, const char *bundle_or_exe);
+extern bool fc_gui_test_match_ax_text(const FcGuiAxTree *tree,
+                                      const char *query,
+                                      FcGuiRect *out_bounds,
+                                      uint32_t *out_idx);
+extern bool fc_gui_test_match_ocr_text(const FcGuiOcrResult *ocr,
+                                       const char *query,
+                                       FcGuiRect *out_bounds,
+                                       uint32_t *out_idx);
+extern void fc_gui_test_filter_ocr_query(FcGuiOcrResult *ocr, const char *query);
+extern bool fc_gui_test_should_run_ocr_fallback(const FcGuiAxTree *opt_tree,
+                                                bool include_ocr,
+                                                bool ocr_fallback);
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -384,6 +417,21 @@ static void test_tls_spki_pin(void) {
     char expected_pin[65];
     CHECK(compute_cert_spki_sha256_hex(cert_path, expected_pin), "OpenSSL SPKI extraction failed");
     CHECK(strcmp(pin1, expected_pin) == 0, "TLS SPKI pin mismatch vs cert.pem X509_PUBKEY SHA-256");
+
+    /* Verify exported tls_x509_spki_pin_hex helper matches byte-for-byte */
+    FILE *cf = fopen(cert_path, "rb");
+    CHECK(cf != NULL, "fopen cert.pem failed");
+    X509 *loaded_cert = PEM_read_X509(cf, NULL, NULL, NULL);
+    fclose(cf);
+    CHECK(loaded_cert != NULL, "PEM_read_X509 failed");
+    char exported_pin[65];
+    memset(exported_pin, 0, sizeof(exported_pin));
+    CHECK(tls_x509_spki_pin_hex(loaded_cert, exported_pin), "tls_x509_spki_pin_hex failed");
+    CHECK(strcmp(exported_pin, pin1) == 0, "tls_x509_spki_pin_hex mismatch");
+    CHECK(!tls_x509_spki_pin_hex(NULL, exported_pin), "tls_x509_spki_pin_hex must reject NULL cert");
+    CHECK(!tls_x509_spki_pin_hex(loaded_cert, NULL), "tls_x509_spki_pin_hex must reject NULL out_pin");
+    X509_free(loaded_cert);
+
     tls_destroy(ctx1);
 
     /* Reload must preserve exact SPKI pin */
@@ -1284,6 +1332,740 @@ static void test_pair_code_exchange(void) {
     hub_destroy(hub);
 }
 
+/* 13. GUI coordinate transforms (Retina 2x, Windows 150%, negative monitor, window crop, downscale) */
+static void test_gui_transforms(void) {
+    /* Retina 2x display downscaled to 1440 */
+    FcGuiTransform retina;
+    memset(&retina, 0, sizeof(retina));
+    snprintf(retina.coord_space_name, sizeof(retina.coord_space_name), "macos_points");
+    retina.origin_x = 0.0;
+    retina.origin_y = 0.0;
+    retina.source_w = 1512.0;
+    retina.source_h = 982.0;
+    retina.backing_w = 3024u;
+    retina.backing_h = 1964u;
+    retina.image_w = 1440u;
+    retina.image_h = 935u;
+    retina.dpi_scale = 2.0;
+
+    double ix = 0.0, iy = 0.0, hx = 0.0, hy = 0.0;
+    CHECK(fc_gui_transform_host_to_image(&retina, 756.0, 491.0, &ix, &iy), "retina host->img failed");
+    CHECK(fabs(ix - 720.0) < 1e-6 && fabs(iy - 467.5) < 1e-6, "retina center map mismatch");
+    CHECK(fc_gui_transform_to_host(&retina, FC_GUI_SPACE_IMAGE, ix, iy, &hx, &hy), "retina img->host failed");
+    CHECK(fabs(hx - 756.0) < 1e-6 && fabs(hy - 491.0) < 1e-6, "retina round-trip drift");
+
+    /* Windows 150% DPI + negative secondary monitor left of primary (x=-1920, y=-300) + window crop + downscale */
+    FcGuiTransform neg_win;
+    memset(&neg_win, 0, sizeof(neg_win));
+    snprintf(neg_win.coord_space_name, sizeof(neg_win.coord_space_name), "windows_physical_px");
+    neg_win.origin_x = -1920.0;
+    neg_win.origin_y = -300.0;
+    neg_win.source_w = 1200.0;
+    neg_win.source_h = 800.0;
+    neg_win.backing_w = 1200u;
+    neg_win.backing_h = 800u;
+    neg_win.image_w = 600u;
+    neg_win.image_h = 400u;
+    neg_win.dpi_scale = 1.5;
+    neg_win.cropped = true;
+
+    CHECK(fc_gui_transform_to_host(&neg_win, FC_GUI_SPACE_IMAGE, 0.0, 0.0, &hx, &hy), "neg origin failed");
+    CHECK(fabs(hx - (-1920.0)) < 1e-6 && fabs(hy - (-300.0)) < 1e-6, "neg origin mismatch");
+    CHECK(fc_gui_transform_to_host(&neg_win, FC_GUI_SPACE_IMAGE, 300.0, 200.0, &hx, &hy), "neg center failed");
+    CHECK(fabs(hx - (-1320.0)) < 1e-6 && fabs(hy - 100.0) < 1e-6, "neg center mismatch");
+    CHECK(fc_gui_transform_host_to_image(&neg_win, hx, hy, &ix, &iy), "neg round-trip failed");
+    CHECK(fabs(ix - 300.0) < 1e-6 && fabs(iy - 200.0) < 1e-6, "neg round-trip mismatch");
+
+    /* Normalized coordinates */
+    CHECK(fc_gui_transform_to_host(&neg_win, FC_GUI_SPACE_NORM, 0.25, 0.75, &hx, &hy), "norm->host failed");
+    CHECK(fabs(hx - (-1620.0)) < 1e-6 && fabs(hy - 300.0) < 1e-6, "norm->host mismatch");
+
+    /* Host pass-through allowed without transform; image/norm must reject NULL/invalid */
+    CHECK(fc_gui_transform_to_host(NULL, FC_GUI_SPACE_HOST, -42.5, 99.25, &hx, &hy), "host passthrough failed");
+    CHECK(fabs(hx - (-42.5)) < 1e-9 && fabs(hy - 99.25) < 1e-9, "host passthrough mismatch");
+    CHECK(!fc_gui_transform_to_host(NULL, FC_GUI_SPACE_IMAGE, 10.0, 10.0, &hx, &hy), "NULL tr must fail for image space");
+    CHECK(!fc_gui_transform_to_host(&retina, FC_GUI_SPACE_IMAGE, NAN, 10.0, &hx, &hy), "NaN must fail");
+    FcGuiTransform bad_tr = retina;
+    bad_tr.source_w = 0.0;
+    CHECK(!fc_gui_transform_host_to_image(&bad_tr, 10.0, 10.0, &ix, &iy), "zero source_w must fail");
+}
+
+static void make_test_bgra_frame(FcGuiRawFrame *f, uint32_t w, uint32_t h, uint32_t extra_stride,
+                                 double ox, double oy, double sw, double sh) {
+    memset(f, 0, sizeof(*f));
+    f->width = w;
+    f->height = h;
+    f->stride = w * 4u + extra_stride;
+    f->bgra = (uint8_t *)calloc(1u, (size_t)f->stride * (size_t)h);
+    snprintf(f->transform.coord_space_name, sizeof(f->transform.coord_space_name), "macos_points");
+    f->transform.origin_x = ox;
+    f->transform.origin_y = oy;
+    f->transform.source_w = sw;
+    f->transform.source_h = sh;
+    f->transform.backing_w = w;
+    f->transform.backing_h = h;
+    f->transform.image_w = w;
+    f->transform.image_h = h;
+    f->transform.dpi_scale = (sw > 0.0) ? ((double)w / sw) : 1.0;
+
+    for (uint32_t y = 0u; y < h; y++) {
+        uint8_t *row = f->bgra + (size_t)y * (size_t)f->stride;
+        for (uint32_t x = 0u; x < w; x++) {
+            uint8_t *p = row + (size_t)x * 4u;
+            p[0] = (uint8_t)((x * 255u) / (w > 1u ? (w - 1u) : 1u));
+            p[1] = (uint8_t)((y * 255u) / (h > 1u ? (h - 1u) : 1u));
+            p[2] = (uint8_t)(((x + y) * 127u) / (w + h > 1u ? (w + h) : 1u));
+            p[3] = 255u;
+        }
+    }
+    fc_gui_image_compute_hashes(f);
+}
+
+/* 14. GUI image crop/scale, BLAKE2b exact hash, dHash, 16x16 tile diff, and overlay bounds safety */
+static void test_gui_image_pipeline(void) {
+    /* Retina 2x negative-monitor frame: 320x160 backing pixels = 160x80 host points at (-1920, -100) */
+    FcGuiRawFrame src;
+    make_test_bgra_frame(&src, 320u, 160u, 0u, -1920.0, -100.0, 160.0, 80.0);
+    CHECK(src.bgra != NULL, "alloc src failed");
+    CHECK(strlen(src.exact_hash_hex) == 16u && strlen(src.dhash_hex) == 16u, "hash hex lengths bad");
+
+    /* Stride padding must not alter exact hash or dHash */
+    FcGuiRawFrame padded;
+    make_test_bgra_frame(&padded, 320u, 160u, 32u, -1920.0, -100.0, 160.0, 80.0);
+    CHECK(padded.exact_hash == src.exact_hash, "stride padding altered BLAKE2b exact_hash");
+    CHECK(padded.dhash == src.dhash, "stride padding altered dHash");
+    CHECK(fc_gui_dhash_distance(padded.dhash, src.dhash) == 0u, "identical dHash distance must be 0");
+    fc_gui_raw_frame_free(&padded);
+
+    /* 1-pixel flip changes exact_hash while keeping dHash stable (distance <= 2) */
+    FcGuiRawFrame flipped;
+    make_test_bgra_frame(&flipped, 320u, 160u, 0u, -1920.0, -100.0, 160.0, 80.0);
+    flipped.bgra[0] ^= 0xFFu;
+    flipped.bgra[1] ^= 0xFFu;
+    flipped.bgra[2] ^= 0xFFu;
+    fc_gui_image_compute_hashes(&flipped);
+    CHECK(flipped.exact_hash != src.exact_hash, "1-pixel flip did not change exact_hash");
+    CHECK(fc_gui_dhash_distance(src.dhash, flipped.dhash) <= 2u, "1-pixel flip broke dHash stability");
+    fc_gui_raw_frame_free(&flipped);
+
+    /* Horizontally flipped gradient must yield high dHash Hamming distance */
+    FcGuiRawFrame inv;
+    make_test_bgra_frame(&inv, 320u, 160u, 0u, 0.0, 0.0, 160.0, 80.0);
+    for (uint32_t y = 0u; y < inv.height; y++) {
+        uint8_t *row = inv.bgra + (size_t)y * (size_t)inv.stride;
+        for (uint32_t x = 0u; x < inv.width; x++) {
+            uint8_t *p = row + (size_t)x * 4u;
+            uint8_t v = (uint8_t)(255u - (x * 255u) / (inv.width - 1u));
+            p[0] = v;
+            p[1] = v;
+            p[2] = v;
+        }
+    }
+    fc_gui_image_compute_hashes(&inv);
+    CHECK(fc_gui_dhash_distance(src.dhash, inv.dhash) >= 32u, "inverted gradient dHash distance too small");
+    fc_gui_raw_frame_free(&inv);
+
+    /* Crop host region (-1880, -80, 80, 40) -> 160x80 backing -> downscale maxWidth=80 -> 80x40 output */
+    FcGuiRawFrame cropped;
+    memset(&cropped, 0, sizeof(cropped));
+    FcGuiRect reg = {-1880.0, -80.0, 80.0, 40.0};
+    CHECK(fc_gui_image_crop_and_scale(&src, true, reg, 80u, 0u, &cropped) == FC_GUI_OK, "crop_and_scale failed");
+    CHECK(cropped.width == 80u && cropped.height == 40u, "cropped+scaled dimensions mismatch");
+    CHECK(cropped.transform.cropped, "cropped flag not set");
+    CHECK(fabs(cropped.transform.origin_x - (-1880.0)) < 1e-6 &&
+          fabs(cropped.transform.origin_y - (-80.0)) < 1e-6, "cropped origin mismatch");
+    CHECK(fabs(cropped.transform.source_w - 80.0) < 1e-6 &&
+          fabs(cropped.transform.source_h - 40.0) < 1e-6, "cropped source size mismatch");
+    CHECK(fabs(cropped.transform.dpi_scale - 2.0) < 1e-6, "cropped dpi_scale mismatch");
+    double hx = 0.0, hy = 0.0;
+    CHECK(fc_gui_transform_to_host(&cropped.transform, FC_GUI_SPACE_IMAGE, 40.0, 20.0, &hx, &hy),
+          "cropped transform_to_host failed");
+    CHECK(fabs(hx - (-1840.0)) < 1e-6 && fabs(hy - (-60.0)) < 1e-6, "cropped center host coord mismatch");
+
+    /* Out-of-bounds crop must fail cleanly */
+    FcGuiRawFrame bad_crop;
+    FcGuiRect oob = {5000.0, 5000.0, 100.0, 100.0};
+    CHECK(fc_gui_image_crop_and_scale(&src, true, oob, 0u, 0u, &bad_crop) == FC_GUI_ERR_INVALID,
+          "out-of-bounds crop must return INVALID");
+
+    /* 16x16 tile diff bbox verification on 64x64 frame (16 tiles total) */
+    FcGuiRawFrame prev_f, curr_f;
+    make_test_bgra_frame(&prev_f, 64u, 64u, 0u, -1920.0, 0.0, 128.0, 128.0);
+    make_test_bgra_frame(&curr_f, 64u, 64u, 0u, -1920.0, 0.0, 128.0, 128.0);
+
+    FcGuiFrameDiff diff0;
+    fc_gui_image_diff(&prev_f, &curr_f, &diff0);
+    CHECK(diff0.compared && !diff0.changed && diff0.changed_pct == 0.0, "identical diff must be unchanged");
+
+    /* Paint exactly tile (2, 1) -> image pixels [32..48) x [16..32) */
+    for (uint32_t y = 16u; y < 32u; y++) {
+        uint8_t *row = curr_f.bgra + (size_t)y * (size_t)curr_f.stride;
+        for (uint32_t x = 32u; x < 48u; x++) {
+            uint8_t *p = row + (size_t)x * 4u;
+            p[0] ^= 0xFFu;
+            p[1] ^= 0xFFu;
+            p[2] ^= 0xFFu;
+        }
+    }
+    fc_gui_image_compute_hashes(&curr_f);
+    FcGuiFrameDiff diff1;
+    fc_gui_image_diff(&prev_f, &curr_f, &diff1);
+    CHECK(diff1.compared && diff1.changed, "single-tile edit must report changed");
+    CHECK(fabs(diff1.changed_pct - 6.25) < 1e-6, "1/16 tile changedPct must be 6.25");
+    CHECK(fabs(diff1.diff_bbox_image.x - 32.0) < 1e-6 && fabs(diff1.diff_bbox_image.y - 16.0) < 1e-6 &&
+          fabs(diff1.diff_bbox_image.w - 16.0) < 1e-6 && fabs(diff1.diff_bbox_image.h - 16.0) < 1e-6,
+          "diff_bbox_image mismatch");
+    CHECK(fabs(diff1.diff_bbox_host.x - (-1856.0)) < 1e-6 && fabs(diff1.diff_bbox_host.y - 32.0) < 1e-6 &&
+          fabs(diff1.diff_bbox_host.w - 32.0) < 1e-6 && fabs(diff1.diff_bbox_host.h - 32.0) < 1e-6,
+          "diff_bbox_host mismatch");
+
+    /* Cross-resolution diff safety under ASan */
+    FcGuiFrameDiff diff_xres;
+    fc_gui_image_diff(&src, &curr_f, &diff_xres);
+    CHECK(diff_xres.compared, "cross-resolution diff must run safely");
+
+    /* Overlay compositor bounds-safety stress test (SoM + grid + cursor including edge/OOB/NaN/1e10 spanning nodes) */
+    FcGuiAxNode nodes[5];
+    memset(nodes, 0, sizeof(nodes));
+    nodes[0].som_id = 1u;
+    snprintf(nodes[0].ref, sizeof(nodes[0].ref), "e1");
+    nodes[0].bounds = (FcGuiRect){-1870.0, -75.0, 30.0, 18.0};
+    nodes[0].is_interactive = true;
+    nodes[1].som_id = 2u;
+    snprintf(nodes[1].ref, sizeof(nodes[1].ref), "e2");
+    nodes[1].bounds = (FcGuiRect){-50000.0, -50000.0, 100.0, 100.0}; /* Way offscreen */
+    nodes[2].som_id = 3u;
+    snprintf(nodes[2].ref, sizeof(nodes[2].ref), "e3");
+    nodes[2].bounds = (FcGuiRect){NAN, 10.0, 20.0, 20.0}; /* NaN bounds */
+    nodes[3].som_id = 4u;
+    snprintf(nodes[3].ref, sizeof(nodes[3].ref), "e4");
+    nodes[3].bounds = (FcGuiRect){-1805.0, -45.0, 40.0, 40.0}; /* Clipped at bottom-right edge */
+    nodes[4].som_id = 5u;
+    snprintf(nodes[4].ref, sizeof(nodes[4].ref), "e5");
+    nodes[4].bounds = (FcGuiRect){-1.0e10, -1.0e10, 2.0e10, 2.0e10}; /* Extreme viewport-spanning bounds */
+
+    FcGuiAxTree tree;
+    memset(&tree, 0, sizeof(tree));
+    tree.nodes = nodes;
+    tree.count = 5u;
+
+    uint64_t before_overlay_hash = cropped.exact_hash;
+    FcGuiOverlayOpts ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.draw_grid = true;
+    ov.grid_step = 20u;
+    ov.grid_space = FC_GUI_SPACE_HOST;
+    ov.draw_som = true;
+    ov.draw_cursor = true;
+    ov.cursor_valid = true;
+    ov.cursor_host_x = -1840.0;
+    ov.cursor_host_y = -60.0;
+    fc_gui_image_draw_overlays(&cropped, &ov, &tree);
+    /* Also verify extreme out-of-range cursor does not trigger float-to-int UB */
+    ov.cursor_host_x = 1.0e12;
+    ov.cursor_host_y = -1.0e12;
+    fc_gui_image_draw_overlays(&cropped, &ov, &tree);
+    fc_gui_image_compute_hashes(&cropped);
+    CHECK(cropped.exact_hash != before_overlay_hash, "overlays did not draw onto frame");
+
+    /* Tiny 1x1 frame hash + overlay safety */
+    FcGuiRawFrame tiny;
+    make_test_bgra_frame(&tiny, 1u, 1u, 0u, 0.0, 0.0, 1.0, 1.0);
+    fc_gui_image_draw_overlays(&tiny, &ov, &tree);
+    fc_gui_raw_frame_free(&tiny);
+
+    fc_gui_raw_frame_free(&prev_f);
+    fc_gui_raw_frame_free(&curr_f);
+    fc_gui_raw_frame_free(&cropped);
+    fc_gui_raw_frame_free(&src);
+}
+
+/* 15. Cross-platform key-combo parser */
+static void test_gui_key_combo_parser(void) {
+    uint16_t kc = 0u;
+    uint8_t mods = 0u;
+
+    CHECK(fc_gui_parse_key_combo("primary+shift+p", &kc, &mods), "primary+shift+p failed");
+    CHECK(kc == 0x23u && mods == (FC_MOD_PRIMARY | MD_MOD_SHIFT), "primary+shift+p values mismatch");
+
+    CHECK(fc_gui_parse_key_combo("Cmd+Opt+Ctrl+s", &kc, &mods), "Cmd+Opt+Ctrl+s failed");
+    CHECK(kc == 0x01u && mods == (MD_MOD_CMD | MD_MOD_OPT | MD_MOD_CTRL), "Cmd+Opt+Ctrl+s mismatch");
+
+    CHECK(fc_gui_parse_key_combo("alt+F4", &kc, &mods), "alt+F4 failed");
+    CHECK(kc == 0x76u && mods == MD_MOD_OPT, "alt+F4 mismatch");
+
+    CHECK(fc_gui_parse_key_combo("meta+tab", &kc, &mods), "meta+tab failed");
+    CHECK(kc == 0x30u && mods == MD_MOD_CMD, "meta+tab mismatch");
+
+    CHECK(fc_gui_parse_key_combo("enter", &kc, &mods) && kc == 0x24u && mods == 0u, "enter mismatch");
+    CHECK(fc_gui_parse_key_combo("return", &kc, &mods) && kc == 0x24u, "return mismatch");
+    CHECK(fc_gui_parse_key_combo("escape", &kc, &mods) && kc == 0x35u, "escape mismatch");
+    CHECK(fc_gui_parse_key_combo("space", &kc, &mods) && kc == 0x31u, "space mismatch");
+    CHECK(fc_gui_parse_key_combo("backspace", &kc, &mods) && kc == 0x33u, "backspace mismatch");
+    CHECK(fc_gui_parse_key_combo("delete", &kc, &mods) && kc == 0x75u, "delete mismatch");
+    CHECK(fc_gui_parse_key_combo("home", &kc, &mods) && kc == 0x73u, "home mismatch");
+    CHECK(fc_gui_parse_key_combo("end", &kc, &mods) && kc == 0x77u, "end mismatch");
+    CHECK(fc_gui_parse_key_combo("pageup", &kc, &mods) && kc == 0x74u, "pageup mismatch");
+    CHECK(fc_gui_parse_key_combo("pagedown", &kc, &mods) && kc == 0x79u, "pagedown mismatch");
+    CHECK(fc_gui_parse_key_combo("up", &kc, &mods) && kc == 0x7Eu, "up mismatch");
+    CHECK(fc_gui_parse_key_combo("down", &kc, &mods) && kc == 0x7Du, "down mismatch");
+    CHECK(fc_gui_parse_key_combo("left", &kc, &mods) && kc == 0x7Bu, "left mismatch");
+    CHECK(fc_gui_parse_key_combo("right", &kc, &mods) && kc == 0x7Cu, "right mismatch");
+    CHECK(fc_gui_parse_key_combo("f1", &kc, &mods) && kc == 0x7Au, "f1 mismatch");
+    CHECK(fc_gui_parse_key_combo("f12", &kc, &mods) && kc == 0x6Fu, "f12 mismatch");
+    CHECK(fc_gui_parse_key_combo("f20", &kc, &mods) && kc == 0x5Au, "f20 mismatch");
+    CHECK(fc_gui_parse_key_combo("0", &kc, &mods) && kc == 0x1Du, "0 mismatch");
+    CHECK(fc_gui_parse_key_combo("9", &kc, &mods) && kc == 0x19u, "9 mismatch");
+    CHECK(fc_gui_parse_key_combo("primary++", &kc, &mods) && kc == 0x18u && mods == FC_MOD_PRIMARY, "primary++ mismatch");
+    CHECK(fc_gui_parse_key_combo("shift+/", &kc, &mods) && kc == 0x2Cu && mods == MD_MOD_SHIFT, "shift+/ mismatch");
+
+    /* Invalid combos must be rejected */
+    CHECK(!fc_gui_parse_key_combo("", &kc, &mods), "empty combo must fail");
+    CHECK(!fc_gui_parse_key_combo("primary", &kc, &mods), "modifier-only must fail");
+    CHECK(!fc_gui_parse_key_combo("primary+", &kc, &mods), "trailing plus must fail");
+    CHECK(!fc_gui_parse_key_combo("ctrl+notakey", &kc, &mods), "unknown key must fail");
+    CHECK(!fc_gui_parse_key_combo("a+b", &kc, &mods), "two non-modifier keys must fail");
+}
+
+/* 16. Snapshot LRU eviction, TTL expiry, compact AX formatter, and password redaction */
+static void test_gui_snapshots_and_compact_ax(void) {
+    FcGuiEngine *eng = fc_gui_engine_create(NULL);
+    CHECK(eng != NULL, "fc_gui_engine_create failed");
+
+    char ids[10][FC_GUI_SNAP_ID_CAP];
+    FcGuiTransform tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.source_w = 1000.0;
+    tr.source_h = 800.0;
+    tr.image_w = 1000u;
+    tr.image_h = 800u;
+
+    /* Fill all 8 slots */
+    for (int i = 0; i < 8; i++) {
+        tr.origin_x = (double)(i * 100);
+        CHECK(fc_gui_engine_store_test_snapshot(eng, &tr, NULL, NULL, ids[i]), "store snapshot failed");
+        test_sleep_ms(2u);
+    }
+    /* Touch ids[0] so ids[1] becomes the LRU slot */
+    FcGuiTransform out_tr;
+    CHECK(fc_gui_engine_lookup_test_snapshot(eng, ids[0], &out_tr) == FC_GUI_OK, "lookup ids[0] failed");
+    CHECK(fabs(out_tr.origin_x - 0.0) < 1e-6, "ids[0] transform mismatch");
+
+    /* Storing 9th snapshot must evict ids[1] (LRU) while keeping ids[0] */
+    tr.origin_x = 800.0;
+    CHECK(fc_gui_engine_store_test_snapshot(eng, &tr, NULL, NULL, ids[8]), "store 9th snapshot failed");
+    CHECK(fc_gui_engine_lookup_test_snapshot(eng, ids[1], NULL) == FC_GUI_ERR_SNAPSHOT_EXPIRED,
+          "LRU snapshot ids[1] should have been evicted");
+    CHECK(fc_gui_engine_lookup_test_snapshot(eng, ids[0], NULL) == FC_GUI_OK,
+          "recently touched ids[0] should survive eviction");
+    CHECK(fc_gui_engine_lookup_test_snapshot(eng, ids[8], NULL) == FC_GUI_OK,
+          "newest ids[8] should be present");
+
+    /* TTL expiry */
+    fc_gui_engine_set_snapshot_ttl_ms(eng, 40u);
+    CHECK(fc_gui_engine_store_test_snapshot(eng, &tr, NULL, NULL, ids[9]), "store ttl snapshot failed");
+    CHECK(fc_gui_engine_lookup_test_snapshot(eng, ids[9], NULL) == FC_GUI_OK, "fresh ttl snap must resolve");
+    test_sleep_ms(65u);
+    CHECK(fc_gui_engine_lookup_test_snapshot(eng, ids[9], NULL) == FC_GUI_ERR_SNAPSHOT_EXPIRED,
+          "expired ttl snap must return SNAPSHOT_EXPIRED");
+
+    fc_gui_engine_destroy(eng);
+
+    /* Compact Playwright-style AX formatter + mandatory password redaction */
+    FcGuiAxNode nodes[3];
+    memset(nodes, 0, sizeof(nodes));
+    snprintf(nodes[0].ref, sizeof(nodes[0].ref), "e1");
+    nodes[0].depth = 0u;
+    nodes[0].role = FC_ROLE_WINDOW;
+    snprintf(nodes[0].name, sizeof(nodes[0].name), "Settings");
+    nodes[0].bounds = (FcGuiRect){100.0, 50.0, 800.0, 600.0};
+    nodes[0].states = FC_STATE_ENABLED;
+
+    snprintf(nodes[1].ref, sizeof(nodes[1].ref), "e2");
+    nodes[1].som_id = 2u;
+    nodes[1].depth = 1u;
+    nodes[1].role = FC_ROLE_BUTTON;
+    snprintf(nodes[1].name, sizeof(nodes[1].name), "Save");
+    snprintf(nodes[1].identifier, sizeof(nodes[1].identifier), "btn-save");
+    nodes[1].bounds = (FcGuiRect){557.0, 165.0, 52.0, 27.0};
+    nodes[1].states = FC_STATE_ENABLED | FC_STATE_DEFAULT;
+    nodes[1].is_interactive = true;
+
+    snprintf(nodes[2].ref, sizeof(nodes[2].ref), "e3");
+    nodes[2].som_id = 3u;
+    nodes[2].depth = 1u;
+    nodes[2].role = FC_ROLE_PASSWORD;
+    snprintf(nodes[2].name, sizeof(nodes[2].name), "API Secret");
+    snprintf(nodes[2].value, sizeof(nodes[2].value), "DO_NOT_LEAK_ME_12345");
+    nodes[2].bounds = (FcGuiRect){200.0, 220.0, 240.0, 28.0};
+    nodes[2].states = FC_STATE_ENABLED | FC_STATE_FOCUSED | FC_STATE_PASSWORD;
+    nodes[2].is_interactive = true;
+
+    FcGuiAxTree tree;
+    memset(&tree, 0, sizeof(tree));
+    tree.window_id = 4821u;
+    snprintf(tree.app_name, sizeof(tree.app_name), "FastControl");
+    snprintf(tree.window_title, sizeof(tree.window_title), "Preferences");
+    tree.window_bounds = (FcGuiRect){100.0, 50.0, 800.0, 600.0};
+    tree.nodes = nodes;
+    tree.count = 3u;
+
+    size_t clen = 0u;
+    char *compact = fc_gui_ax_format_compact(&tree, &clen);
+    CHECK(compact != NULL && clen > 0u, "fc_gui_ax_format_compact failed");
+    CHECK(strstr(compact, "  [e2] button \"Save\" #btn-save default (557,165 52x27)") != NULL,
+          "compact button line mismatch");
+    CHECK(strstr(compact, "value=\"[REDACTED]\"") != NULL, "password field must be redacted");
+    CHECK(strstr(compact, "DO_NOT_LEAK_ME_12345") == NULL, "password secret leaked into compact AX text");
+    free(compact);
+
+    /* AX normalization must NOT promote containers/focus-only/offscreen/tiny nodes to SoM */
+    FcGuiAxNode norm_nodes[5];
+    memset(norm_nodes, 0, sizeof(norm_nodes));
+    norm_nodes[0].role = FC_ROLE_WINDOW;
+    norm_nodes[0].actions = FC_ACT_FOCUS | FC_ACT_SCROLL;
+    norm_nodes[0].bounds = (FcGuiRect){0.0, 0.0, 1280.0, 800.0};
+    norm_nodes[1].role = FC_ROLE_WEBAREA;
+    norm_nodes[1].actions = FC_ACT_FOCUS | FC_ACT_SCROLL;
+    norm_nodes[1].bounds = (FcGuiRect){0.0, 60.0, 1280.0, 740.0};
+    norm_nodes[2].role = FC_ROLE_BUTTON;
+    norm_nodes[2].actions = FC_ACT_PRESS;
+    norm_nodes[2].bounds = (FcGuiRect){10.0, 10.0, 80.0, 30.0};
+    norm_nodes[3].role = FC_ROLE_BUTTON;
+    norm_nodes[3].is_interactive = true;
+    norm_nodes[3].states = FC_STATE_OFFSCREEN;
+    norm_nodes[3].bounds = (FcGuiRect){10.0, 10.0, 80.0, 30.0};
+    norm_nodes[4].role = FC_ROLE_BUTTON;
+    norm_nodes[4].is_interactive = true;
+    norm_nodes[4].bounds = (FcGuiRect){10.0, 10.0, 2.0, 2.0};
+    FcGuiAxTree norm_tree;
+    memset(&norm_tree, 0, sizeof(norm_tree));
+    norm_tree.nodes = norm_nodes;
+    norm_tree.count = 5u;
+    fc_gui_test_normalize_ax_tree(&norm_tree);
+    CHECK(!norm_nodes[0].is_interactive && norm_nodes[0].som_id == 0u, "window container must not get som_id");
+    CHECK(!norm_nodes[1].is_interactive && norm_nodes[1].som_id == 0u, "webarea container must not get som_id");
+    CHECK(norm_nodes[2].is_interactive && norm_nodes[2].som_id == 3u && strcmp(norm_nodes[2].ref, "e3") == 0,
+          "visible interactive button must get 1:1 som_id matching ref");
+    CHECK(norm_nodes[3].som_id == 0u, "offscreen node must not get som_id");
+    CHECK(norm_nodes[4].som_id == 0u, "tiny <4x4 node must not get som_id");
+
+    /* Embedded sheet modal sharing parent_window_id must NOT allow clicks outside modal bounds */
+    FcGuiModalList mlist;
+    memset(&mlist, 0, sizeof(mlist));
+    mlist.count = 1u;
+    mlist.items[0].window_id = 4821u;
+    mlist.items[0].parent_window_id = 4821u;
+    mlist.items[0].bounds = (FcGuiRect){300.0, 100.0, 400.0, 200.0};
+    CHECK(!fc_gui_test_is_modal_targeted(&mlist, 4821u, true, 50.0, 50.0),
+          "click outside embedded sheet bounds must stay modal_blocked");
+    CHECK(!fc_gui_test_is_modal_targeted(&mlist, 4821u, false, 0.0, 0.0),
+          "pointless action on parent_window_id with sheet must stay modal_blocked");
+    CHECK(fc_gui_test_is_modal_targeted(&mlist, 4821u, true, 450.0, 200.0),
+          "click inside embedded sheet bounds must be allowed");
+    mlist.items[0].window_id = 9999u; /* Separate modal window */
+    CHECK(fc_gui_test_is_modal_targeted(&mlist, 9999u, false, 0.0, 0.0),
+          "explicit target of distinct modal window_id must be allowed");
+}
+
+/* 17. HTTP 304/409 status mapping, ETag matching, CORS expose headers, and live loopback wire check */
+static int find_free_tcp_port(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    int port = -1;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+        socklen_t slen = sizeof(sa);
+        if (getsockname(fd, (struct sockaddr *)&sa, &slen) == 0) {
+            port = (int)ntohs(sa.sin_port);
+        }
+    }
+    close(fd);
+    return port;
+}
+
+static bool loopback_http_exchange(int port, const char *req_str, char *out_buf, size_t out_cap) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv = {2, 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    size_t rlen = strlen(req_str);
+    size_t sent = 0u;
+    while (sent < rlen) {
+        ssize_t n = send(fd, req_str + sent, rlen - sent, 0);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t got = 0u;
+    while (got + 1u < out_cap) {
+        ssize_t n = recv(fd, out_buf + got, out_cap - 1u - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out_buf[got] = '\0';
+    close(fd);
+    return got > 0u;
+}
+
+static void test_gui_http_304_409_and_wire(void) {
+    /* Status code mapping and ETag matching */
+    CHECK(fc_gui_status_http_code(FC_GUI_ERR_NOT_MODIFIED) == 304, "NOT_MODIFIED must map to 304");
+    CHECK(fc_gui_status_http_code(FC_GUI_ERR_SNAPSHOT_EXPIRED) == 409, "SNAPSHOT_EXPIRED must map to 409");
+    CHECK(fc_gui_status_http_code(FC_GUI_ERR_STALE_REF) == 409, "STALE_REF must map to 409");
+    CHECK(fc_gui_status_http_code(FC_GUI_ERR_MODAL_BLOCKED) == 409, "MODAL_BLOCKED must map to 409");
+    CHECK(strcmp(fc_gui_status_code_str(FC_GUI_ERR_MODAL_BLOCKED), "modal_blocked") == 0, "modal_blocked code mismatch");
+
+    CHECK(fc_gui_etag_matches("\"0123456789abcdef\"", "0123456789abcdef"), "quoted ETag match failed");
+    CHECK(fc_gui_etag_matches("W/\"0123456789ABCDEF\"", "0123456789abcdef"), "weak case-insensitive ETag match failed");
+    CHECK(fc_gui_etag_matches("\"aaaa\", \"0123456789abcdef\"", "0123456789abcdef"), "multi-ETag match failed");
+    CHECK(fc_gui_etag_matches("*", "0123456789abcdef"), "wildcard ETag match failed");
+    CHECK(!fc_gui_etag_matches("\"deadbeef00000000\"", "0123456789abcdef"), "mismatched ETag must fail");
+
+    /* Live loopback HTTP server verification for /api/gui auth, CORS, 200 status, and 409 Conflict */
+    int port = find_free_tcp_port();
+    CHECK(port > 0, "find_free_tcp_port failed");
+
+    RelayConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = port;
+    snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
+    snprintf(cfg.host_name, sizeof(cfg.host_name), "gui-wire-host");
+    snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef");
+
+    Hub *hub = hub_create(&cfg);
+    CHECK(hub != NULL, "hub_create failed");
+    const char *bind_ips[] = {"127.0.0.1"};
+    HttpServer *srv = NULL;
+    CHECK(http_server_start(hub, NULL, bind_ips, 1u, port, &srv) == STATUS_OK && srv != NULL,
+          "http_server_start failed");
+
+    char wire_resp[4096];
+
+    /* 1. Unauthenticated /api/gui/status must return 401 */
+    CHECK(loopback_http_exchange(
+              port,
+              "GET /api/gui/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "unauth /api/gui/status exchange failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 401 Unauthorized", 25) == 0, "expected 401 for unauth /api/gui/status");
+
+    /* 2. CORS preflight on /api/gui/screenshot must allow If-None-Match and expose X-FC-* headers */
+    CHECK(loopback_http_exchange(
+              port,
+              "OPTIONS /api/gui/screenshot HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+              "Origin: http://localhost:3000\r\nConnection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "OPTIONS /api/gui/screenshot failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 204 No Content", 23) == 0, "expected 204 on OPTIONS");
+    CHECK(strstr(wire_resp, "If-None-Match") != NULL, "OPTIONS missing If-None-Match");
+    CHECK(strstr(wire_resp, "Access-Control-Expose-Headers:") != NULL &&
+          strstr(wire_resp, "X-FC-Snapshot-Id") != NULL,
+          "OPTIONS missing Access-Control-Expose-Headers");
+
+    /* 3. Authenticated GET /api/gui/status must return 200 OK with apiVersion:1 */
+    CHECK(loopback_http_exchange(
+              port,
+              "GET /api/gui/status HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+              "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+              "Connection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "GET /api/gui/status failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 200 OK", 15) == 0, "expected 200 OK for /api/gui/status");
+    CHECK(strstr(wire_resp, "\"apiVersion\":1") != NULL, "/api/gui/status missing apiVersion:1");
+
+    /* 4. Authenticated POST /api/gui/act with expired snapshotId must return HTTP/1.1 409 Conflict */
+    const char *act_body = "{\"action\":\"click\",\"snapshotId\":\"snap_99999\",\"ref\":\"e1\"}";
+    char act_req[512];
+    snprintf(act_req, sizeof(act_req),
+             "POST /api/gui/act HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+             "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+             "Content-Type: application/json\r\n"
+             "Content-Length: %zu\r\n"
+             "Connection: close\r\n\r\n%s",
+             strlen(act_body), act_body);
+    CHECK(loopback_http_exchange(port, act_req, wire_resp, sizeof(wire_resp)),
+          "POST /api/gui/act exchange failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 409 Conflict", 21) == 0,
+          "expected HTTP/1.1 409 Conflict status text for expired snapshot");
+    CHECK(strstr(wire_resp, "\"code\":\"snapshot_expired\"") != NULL,
+          "expected snapshot_expired code in 409 JSON body");
+
+    /* 5. /api/gui/ocr auth (401), method check (405), CORS (204), and stub 503 check */
+    CHECK(loopback_http_exchange(
+              port,
+              "GET /api/gui/ocr HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "unauth /api/gui/ocr exchange failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 401 Unauthorized", 25) == 0,
+          "expected 401 for unauth /api/gui/ocr");
+
+    CHECK(loopback_http_exchange(
+              port,
+              "POST /api/gui/ocr HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+              "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+              "Content-Length: 0\r\nConnection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "POST /api/gui/ocr exchange failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 405 Method Not Allowed", 31) == 0,
+          "expected 405 for POST /api/gui/ocr");
+
+    CHECK(loopback_http_exchange(
+              port,
+              "OPTIONS /api/gui/ocr HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+              "Origin: http://localhost:3000\r\nConnection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "OPTIONS /api/gui/ocr exchange failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 204 No Content", 23) == 0,
+          "expected 204 for OPTIONS /api/gui/ocr");
+
+    if (!fc_gui_platform_available()) {
+        CHECK(loopback_http_exchange(
+                  port,
+                  "GET /api/gui/ocr?accurate=1&lang=en-US HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n"
+                  "Connection: close\r\n\r\n",
+                  wire_resp, sizeof(wire_resp)),
+              "GET /api/gui/ocr exchange failed");
+        CHECK(strncmp(wire_resp, "HTTP/1.1 503 Service Unavailable", 32) == 0,
+              "expected 503 on stub /api/gui/ocr");
+        CHECK(strstr(wire_resp, "\"code\":\"unsupported\"") != NULL,
+              "expected unsupported code in stub /api/gui/ocr");
+    }
+
+    http_server_stop(srv);
+    http_server_destroy(srv);
+    hub_destroy(hub);
+}
+
+/* 18. Native OS OCR security guard, fallback threshold, query filter, and AX/OCR text matching */
+static void test_gui_ocr_core(void) {
+    /* Null-safe free */
+    fc_gui_ocr_result_free(NULL);
+
+    /* Fail-closed blocked password/security app guard */
+    CHECK(fc_gui_test_is_blocked_ocr_app("SecurityAgent", NULL), "SecurityAgent must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("Keychain Access", NULL), "Keychain Access must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("Passwords", NULL), "Passwords must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("1Password", NULL), "1Password must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("Bitwarden", NULL), "Bitwarden must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("KeePassXC", NULL), "KeePassXC must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("CredentialUIBroker", NULL), "CredentialUIBroker must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("App", "com.apple.Passwords"), "Passwords bundle must be blocked");
+    CHECK(fc_gui_test_is_blocked_ocr_app("App", "1password.exe"), "1password.exe must be blocked");
+    CHECK(!fc_gui_test_is_blocked_ocr_app("Safari", "com.apple.Safari"), "Safari must not be blocked");
+    CHECK(!fc_gui_test_is_blocked_ocr_app("Cursor", "Cursor.exe"), "Cursor must not be blocked");
+    CHECK(!fc_gui_test_is_blocked_ocr_app("TextEdit", "com.apple.TextEdit"), "TextEdit must not be blocked");
+
+    /* OCR fallback threshold (<= 3 interactive nodes triggers fallback) */
+    FcGuiAxNode fb_nodes[5];
+    memset(fb_nodes, 0, sizeof(fb_nodes));
+    for (int i = 0; i < 3; i++) fb_nodes[i].is_interactive = true;
+    FcGuiAxTree fb_tree;
+    memset(&fb_tree, 0, sizeof(fb_tree));
+    fb_tree.nodes = fb_nodes;
+    fb_tree.count = 5u;
+
+    CHECK(fc_gui_test_should_run_ocr_fallback(NULL, false, true), "NULL tree must trigger ocrFallback");
+    CHECK(fc_gui_test_should_run_ocr_fallback(&fb_tree, false, true), "3 interactive nodes must trigger ocrFallback");
+    CHECK(!fc_gui_test_should_run_ocr_fallback(&fb_tree, false, false), "disabled ocr flags must not trigger");
+    fb_nodes[3].is_interactive = true; /* Now 4 interactive nodes */
+    CHECK(!fc_gui_test_should_run_ocr_fallback(&fb_tree, false, true), "4 interactive nodes must not trigger ocrFallback");
+    CHECK(fc_gui_test_should_run_ocr_fallback(&fb_tree, true, false), "explicit includeOcr must always run");
+
+    /* AX text matching: prefers exact interactive, skips password and offscreen nodes */
+    FcGuiAxNode ax_nodes[4];
+    memset(ax_nodes, 0, sizeof(ax_nodes));
+    ax_nodes[0].role = FC_ROLE_PASSWORD;
+    ax_nodes[0].states = FC_STATE_ENABLED | FC_STATE_PASSWORD;
+    ax_nodes[0].is_interactive = true;
+    snprintf(ax_nodes[0].name, sizeof(ax_nodes[0].name), "Submit");
+    ax_nodes[0].bounds = (FcGuiRect){10.0, 10.0, 100.0, 30.0};
+
+    ax_nodes[1].role = FC_ROLE_TEXT;
+    ax_nodes[1].states = FC_STATE_ENABLED;
+    ax_nodes[1].is_interactive = false;
+    snprintf(ax_nodes[1].name, sizeof(ax_nodes[1].name), "Submit");
+    ax_nodes[1].bounds = (FcGuiRect){20.0, 50.0, 80.0, 20.0};
+
+    ax_nodes[2].role = FC_ROLE_BUTTON;
+    ax_nodes[2].states = FC_STATE_ENABLED;
+    ax_nodes[2].is_interactive = true;
+    snprintf(ax_nodes[2].name, sizeof(ax_nodes[2].name), "Submit");
+    ax_nodes[2].bounds = (FcGuiRect){400.0, 300.0, 90.0, 32.0};
+
+    ax_nodes[3].role = FC_ROLE_BUTTON;
+    ax_nodes[3].states = FC_STATE_ENABLED | FC_STATE_OFFSCREEN;
+    ax_nodes[3].is_interactive = true;
+    snprintf(ax_nodes[3].name, sizeof(ax_nodes[3].name), "HiddenOnly");
+    ax_nodes[3].bounds = (FcGuiRect){500.0, 500.0, 90.0, 32.0};
+
+    FcGuiAxTree ax_tree;
+    memset(&ax_tree, 0, sizeof(ax_tree));
+    ax_tree.nodes = ax_nodes;
+    ax_tree.count = 4u;
+
+    FcGuiRect mbox;
+    uint32_t midx = 99u;
+    CHECK(fc_gui_test_match_ax_text(&ax_tree, "submit", &mbox, &midx), "AX text match failed");
+    CHECK(midx == 2u && fabs(mbox.x - 400.0) < 1e-6, "AX text match must prefer interactive non-password button");
+    CHECK(!fc_gui_test_match_ax_text(&ax_tree, "HiddenOnly", &mbox, &midx), "offscreen AX node must not match");
+
+    /* OCR text matching and query filtering */
+    FcGuiOcrResult ocr;
+    memset(&ocr, 0, sizeof(ocr));
+    ocr.lines = (FcGuiOcrLine *)calloc(3u, sizeof(FcGuiOcrLine));
+    CHECK(ocr.lines != NULL, "calloc ocr lines failed");
+    ocr.count = 3u;
+    ocr.capacity = 3u;
+    snprintf(ocr.engine, sizeof(ocr.engine), "apple_vision");
+
+    ocr.lines[0].id = 1u;
+    snprintf(ocr.lines[0].text, sizeof(ocr.lines[0].text), "Save Draft Now");
+    ocr.lines[0].bounds = (FcGuiRect){100.0, 100.0, 140.0, 24.0};
+    ocr.lines[0].confidence = 0.99;
+
+    ocr.lines[1].id = 2u;
+    snprintf(ocr.lines[1].text, sizeof(ocr.lines[1].text), "Save");
+    ocr.lines[1].bounds = (FcGuiRect){500.0, 200.0, 60.0, 28.0};
+    ocr.lines[1].confidence = 0.95;
+
+    ocr.lines[2].id = 3u;
+    snprintf(ocr.lines[2].text, sizeof(ocr.lines[2].text), "Cancel");
+    ocr.lines[2].bounds = (FcGuiRect){600.0, 200.0, 70.0, 28.0};
+    ocr.lines[2].confidence = 0.98;
+
+    CHECK(fc_gui_test_match_ocr_text(&ocr, "save", &mbox, &midx), "OCR text match failed");
+    CHECK(midx == 1u && fabs(mbox.x - 500.0) < 1e-6, "OCR match must prefer exact match over substring");
+
+    fc_gui_test_filter_ocr_query(&ocr, "SAVE");
+    CHECK(ocr.count == 2u, "OCR query filter count mismatch");
+    CHECK(strcmp(ocr.lines[0].text, "Save Draft Now") == 0 && strcmp(ocr.lines[1].text, "Save") == 0,
+          "OCR query filter ordering mismatch");
+    fc_gui_ocr_result_free(&ocr);
+    CHECK(ocr.lines == NULL && ocr.count == 0u, "fc_gui_ocr_result_free did not clear struct");
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -1350,6 +2132,12 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ws_permessage_deflate);
     RUN_TEST(test_activity_gate);
     RUN_TEST(test_pair_code_exchange);
+    RUN_TEST(test_gui_transforms);
+    RUN_TEST(test_gui_image_pipeline);
+    RUN_TEST(test_gui_key_combo_parser);
+    RUN_TEST(test_gui_snapshots_and_compact_ax);
+    RUN_TEST(test_gui_http_304_409_and_wire);
+    RUN_TEST(test_gui_ocr_core);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

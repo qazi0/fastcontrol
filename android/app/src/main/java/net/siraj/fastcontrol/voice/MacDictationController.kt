@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import net.siraj.fastcontrol.bridge.MdConstants
 import net.siraj.fastcontrol.session.DictationEngine
+import net.siraj.fastcontrol.session.DictationPhase
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -30,7 +31,28 @@ data class MacDictationState(
     val isTranscribing: Boolean = false,
     val engine: DictationEngine = DictationEngine.PARAKEET,
     val livePreview: String = "",
-)
+) {
+    val phase: DictationPhase
+        get() = resolveDictationPhase(isRecording = isRecording, isTranscribing = isTranscribing)
+}
+
+internal enum class DictationToggleAction {
+    START,
+    STOP_TO_TRANSCRIBING,
+    IGNORE,
+}
+
+internal fun resolveDictationPhase(isRecording: Boolean, isTranscribing: Boolean): DictationPhase = when {
+    isRecording -> DictationPhase.RECORDING
+    isTranscribing -> DictationPhase.TRANSCRIBING
+    else -> DictationPhase.IDLE
+}
+
+internal fun nextDictationActionOnToggle(phase: DictationPhase): DictationToggleAction = when (phase) {
+    DictationPhase.IDLE -> DictationToggleAction.START
+    DictationPhase.RECORDING -> DictationToggleAction.STOP_TO_TRANSCRIBING
+    DictationPhase.TRANSCRIBING -> DictationToggleAction.IGNORE
+}
 
 /**
  * Pure RIFF/WAVE builder prefixed with the 4-byte MD_CTRL_VOICE_AUDIO header:
@@ -142,7 +164,28 @@ class MacDictationController(
     }
 
     private val clearTranscribingRunnable = Runnable {
-        _state.update { it.copy(isTranscribing = false) }
+        mainHandler.removeCallbacks(transcribingWatchdogRunnable)
+        _state.update {
+            if (it.isRecording) it else it.copy(isTranscribing = false, livePreview = "")
+        }
+    }
+
+    private val transcribingWatchdogRunnable = Runnable {
+        val current = _state.value
+        if (current.isTranscribing && !current.isRecording) {
+            Log.w(TAG, "Transcription watchdog elapsed; returning dictation button to idle")
+            val pcm = activePcm
+            if (pcm != null && pcm.stopRequested.get()) {
+                activePcm = null
+                pcm.cancelled.set(true)
+                pcm.workerThread?.interrupt()
+            }
+            if (androidActive && userRequestedStop) {
+                finalizeAndSendAndroidTextOnMain(extraSegment = lastPartialText)
+                return@Runnable
+            }
+            _state.value = MacDictationState(engine = activeEngine)
+        }
     }
 
     private val androidRestartRunnable = Runnable {
@@ -172,18 +215,21 @@ class MacDictationController(
     }
 
     fun finishDictation() {
-        mainHandler.post {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             finishDictationOnMain()
+        } else {
+            mainHandler.post {
+                finishDictationOnMain()
+            }
         }
     }
 
     fun toggleDictation(engine: DictationEngine) {
         mainHandler.post {
-            val pcm = activePcm
-            if (androidActive || (pcm != null && !pcm.stopRequested.get())) {
-                finishDictationOnMain()
-            } else {
-                startDictationOnMain(engine)
+            when (nextDictationActionOnToggle(_state.value.phase)) {
+                DictationToggleAction.IGNORE -> Unit
+                DictationToggleAction.STOP_TO_TRANSCRIBING -> finishDictationOnMain()
+                DictationToggleAction.START -> startDictationOnMain(engine)
             }
         }
     }
@@ -214,19 +260,34 @@ class MacDictationController(
         }
     }
 
+    private fun enterTranscribingOnMain(engine: DictationEngine, preview: String = "Transcribing") {
+        _state.value = MacDictationState(
+            isRecording = false,
+            isTranscribing = true,
+            engine = engine,
+            livePreview = preview,
+        )
+        mainHandler.removeCallbacks(transcribingWatchdogRunnable)
+        mainHandler.postDelayed(transcribingWatchdogRunnable, MAX_TRANSCRIBING_TIMEOUT_MS)
+    }
+
     private fun finishDictationOnMain() {
         val pcm = activePcm
         if (pcm != null && !pcm.stopRequested.get()) {
             pcm.stopRequested.set(true)
+            // Transition optimistically on the exact tap frame so the UI immediately shows
+            // the loading spinner instead of staying red while AudioRecord drains.
+            enterTranscribingOnMain(pcm.engine)
             runCatching { pcm.activeRecorder?.stop() }
             return
         }
-        if (androidActive) {
+        if (androidActive && !userRequestedStop) {
             userRequestedStop = true
             mainHandler.removeCallbacks(androidRestartRunnable)
             mainHandler.removeCallbacks(androidElapsedTickRunnable)
             val rec = recognizer
             if (rec != null) {
+                enterTranscribingOnMain(DictationEngine.ANDROID)
                 runCatching { rec.stopListening() }
                 mainHandler.removeCallbacks(androidStopFallbackRunnable)
                 mainHandler.postDelayed(androidStopFallbackRunnable, ANDROID_STOP_FLUSH_TIMEOUT_MS)
@@ -238,6 +299,7 @@ class MacDictationController(
 
     private fun cancelInternalOnMain() {
         mainHandler.removeCallbacks(clearTranscribingRunnable)
+        mainHandler.removeCallbacks(transcribingWatchdogRunnable)
         mainHandler.removeCallbacks(androidRestartRunnable)
         mainHandler.removeCallbacks(androidStopFallbackRunnable)
         mainHandler.removeCallbacks(androidElapsedTickRunnable)
@@ -414,12 +476,13 @@ class MacDictationController(
                             }
                         },
                     )
-                } catch (ex: Exception) {
+                } catch (ex: Throwable) {
                     if (!session.cancelled.get()) {
                         Log.w(TAG, "Mac dictation capture failed", ex)
                         mainHandler.post {
                             if (activePcm === session) {
                                 activePcm = null
+                                mainHandler.removeCallbacks(transcribingWatchdogRunnable)
                                 _state.value = MacDictationState(engine = engine)
                                 onStatusError(ex.message ?: "Microphone Unavailable")
                             }
@@ -429,11 +492,14 @@ class MacDictationController(
                     return@Thread
                 }
 
+                var completedCleanly = false
                 try {
                     if (session.cancelled.get() || Thread.currentThread().isInterrupted || totalPcmBytes < 1600L) {
+                        completedCleanly = true
                         mainHandler.post {
                             if (activePcm === session) {
                                 activePcm = null
+                                mainHandler.removeCallbacks(transcribingWatchdogRunnable)
                                 _state.value = MacDictationState(engine = engine)
                             }
                         }
@@ -442,16 +508,12 @@ class MacDictationController(
 
                     mainHandler.post {
                         if (activePcm === session) {
-                            _state.value = MacDictationState(
-                                isRecording = false,
-                                isTranscribing = true,
-                                engine = engine,
-                                livePreview = "Transcribing",
-                            )
+                            enterTranscribingOnMain(engine)
                         }
                     }
 
-                    val sentOk = if (useUdpAtStart && isUdpLive()) {
+                    val usedUdp = useUdpAtStart && isUdpLive()
+                    val sentOk = if (usedUdp) {
                         val singleShotLimit = SINGLE_SHOT_WAV_MAX_SECONDS.toLong() * PcmAudioCapture.BYTES_PER_SECOND
                         if (totalPcmBytes <= singleShotLimit) {
                             val pcmBytes = tmpFile.readBytes()
@@ -482,30 +544,45 @@ class MacDictationController(
                     }
 
                     val totalSec = (totalPcmBytes / PcmAudioCapture.BYTES_PER_SECOND).coerceAtLeast(1L)
+                    completedCleanly = true
                     mainHandler.post {
                         if (activePcm !== session) return@post
                         activePcm = null
                         if (session.cancelled.get()) {
+                            mainHandler.removeCallbacks(transcribingWatchdogRunnable)
                             _state.value = MacDictationState(engine = engine)
                         } else if (!sentOk) {
+                            mainHandler.removeCallbacks(transcribingWatchdogRunnable)
                             _state.value = MacDictationState(engine = engine)
                             onStatusError("Audio Send Failed")
-                        } else if (useUdpAtStart) {
-                            _state.value = MacDictationState(
-                                isRecording = false,
-                                isTranscribing = true,
-                                engine = engine,
-                                livePreview = "Transcribing",
-                            )
+                        } else if (usedUdp) {
+                            enterTranscribingOnMain(engine)
                             val holdMs = (totalSec * 120L + 1_500L).coerceIn(1_500L, 12_000L)
                             mainHandler.removeCallbacks(clearTranscribingRunnable)
                             mainHandler.postDelayed(clearTranscribingRunnable, holdMs)
                         } else {
+                            mainHandler.removeCallbacks(transcribingWatchdogRunnable)
                             _state.value = MacDictationState(engine = engine)
                         }
                     }
+                } catch (ex: Throwable) {
+                    if (!session.cancelled.get()) {
+                        Log.w(TAG, "Mac dictation upload failed", ex)
+                    }
                 } finally {
                     runCatching { tmpFile.delete() }
+                    if (!completedCleanly) {
+                        mainHandler.post {
+                            if (activePcm === session) {
+                                activePcm = null
+                                mainHandler.removeCallbacks(transcribingWatchdogRunnable)
+                                _state.value = MacDictationState(engine = engine)
+                                if (!session.cancelled.get()) {
+                                    onStatusError("Audio Send Failed")
+                                }
+                            }
+                        }
+                    }
                 }
             },
             "FastControl-MacDictate",
@@ -696,5 +773,6 @@ class MacDictationController(
         private const val MAX_ANDROID_ERRORS = 6
         private const val ANDROID_ERROR_BASE_MS = 250L
         private const val ANDROID_ERROR_MAX_MS = 4_000L
+        private const val MAX_TRANSCRIBING_TIMEOUT_MS = 45_000L
     }
 }

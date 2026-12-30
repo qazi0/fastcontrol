@@ -236,6 +236,11 @@ set(RELAY_LIB_SOURCES
     src/antigravity_rpc.c
     src/antigravity.c
     src/grok.c
+    src/gui/fc_gui_core.c
+    src/gui/fc_gui_image.c
+    src/gui/fc_gui_client.c
+    src/gui/fc_gui_cli.c
+    src/gui/fc_gui_mcp.c
     "${WEBFS_DATA_C}"
 )
 
@@ -313,6 +318,7 @@ if(APPLE AND ENABLE_SCREEN_HOST)
         src/screen/macos/md_menubar.mm
         src/screen/macos/md_viewer_macos.mm
         src/screen/macos/md_mac_app.mm
+        src/screen/macos/fc_gui_macos.mm
     )
     target_include_directories(screen_macos PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -347,12 +353,15 @@ if(APPLE AND ENABLE_SCREEN_HOST)
         "-framework CoreMedia"
         "-framework CoreVideo"
         "-framework Foundation"
+        "-framework ImageIO"
         "-framework IOKit"
         "-framework LocalAuthentication"
         "-framework QuartzCore"
         "-framework ScreenCaptureKit"
         "-framework Security"
+        "-framework UniformTypeIdentifiers"
         "-framework VideoToolbox"
+        "-framework Vision"
         "-framework WebKit"
     )
     if(SANITIZER_FLAGS)
@@ -369,6 +378,7 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
         src/screen/windows/md_input_win.cpp
         src/screen/windows/md_viewer_win.cpp
         src/screen/windows/md_win_app.cpp
+        src/screen/windows/fc_gui_win.cpp
     )
     target_include_directories(screen_windows PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -400,6 +410,8 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
         user32
         gdi32
         ole32
+        oleaut32
+        windowscodecs
         avrt
         winmm
         winhttp

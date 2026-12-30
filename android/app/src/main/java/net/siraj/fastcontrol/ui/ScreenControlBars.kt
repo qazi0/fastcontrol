@@ -13,13 +13,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.runtime.Composable
@@ -45,12 +48,16 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import net.siraj.fastcontrol.input.BACKSPACE_REPEAT_INITIAL_DELAY_MS
+import net.siraj.fastcontrol.input.BACKSPACE_REPEAT_INTERVAL_MS
+import net.siraj.fastcontrol.session.DictationPhase
 import net.siraj.fastcontrol.session.MouseMode
 import net.siraj.fastcontrol.session.ScreenOverlayCallbacks
 import net.siraj.fastcontrol.session.ScreenOverlayState
@@ -168,18 +175,19 @@ private fun StreamStatus(state: ScreenOverlayState, modifier: Modifier) {
     }
 }
 
-/** 316dp: Host Keys, Keyboard, Dictate, Paste Image, Return, Hide. */
+/** 316dp: Host Keys, Keyboard, Dictate (Idle/Recording/Transcribing), Delete, Return, Hide. */
 @Composable
 internal fun BottomControlBar(
     hostPlatform: String,
     expanded: Boolean,
     keysOpen: Boolean,
     keyboardOpen: Boolean,
-    dictating: Boolean,
+    dictationPhase: DictationPhase,
     latched: Boolean,
     onExpand: (Boolean) -> Unit,
     onToggleKeys: () -> Unit,
     onToggleKeyboard: () -> Unit,
+    onDelete: () -> Unit,
     onReturn: () -> Unit,
     callbacks: ScreenOverlayCallbacks,
     modifier: Modifier = Modifier,
@@ -225,17 +233,69 @@ internal fun BottomControlBar(
             activeContainer = Fc.colors.high,
             activeTint = Fc.colors.ink,
         )
-        FcIconButton(
-            icon = if (dictating) FcIcons.Stop else FcIcons.Mic,
-            label = if (dictating) "Finish Dictation" else "Dictate",
-            onClick = callbacks::onToggleDictation,
-            active = dictating,
+        DictationControlButton(
+            phase = dictationPhase,
+            onToggle = callbacks::onToggleDictation,
+        )
+        FcRepeatingIconButton(
+            icon = FcIcons.Delete,
+            label = "Delete",
+            onTrigger = onDelete,
+            initialDelayMs = BACKSPACE_REPEAT_INITIAL_DELAY_MS,
+            repeatIntervalMs = BACKSPACE_REPEAT_INTERVAL_MS,
+        )
+        FcIconButton(FcIcons.Return, "Return", onReturn)
+        FcIconButton(FcIcons.Down, "Hide Keys", { onExpand(false) }, tint = Fc.colors.muted)
+    }
+}
+
+/**
+ * Three-state dictation control inside one fixed 48dp slot (zero layout shift):
+ * Idle (neutral mic), Recording (red stop), and Transcribing (disabled circular progress).
+ */
+@Composable
+private fun DictationControlButton(
+    phase: DictationPhase,
+    onToggle: () -> Unit,
+) {
+    when (phase) {
+        DictationPhase.IDLE -> FcIconButton(
+            icon = FcIcons.Mic,
+            label = "Dictate",
+            onClick = onToggle,
+        )
+        DictationPhase.RECORDING -> FcIconButton(
+            icon = FcIcons.Stop,
+            label = "Stop Dictation",
+            onClick = onToggle,
+            active = true,
             activeContainer = Color(0xFF33181B),
             activeTint = Fc.colors.error,
         )
-        FcIconButton(FcIcons.Photo, "Paste Image", callbacks::onPasteImage)
-        FcIconButton(FcIcons.Return, "Return", onReturn)
-        FcIconButton(FcIcons.Down, "Hide Keys", { onExpand(false) }, tint = Fc.colors.muted)
+        DictationPhase.TRANSCRIBING -> Box(
+            modifier = Modifier
+                .size(FcTouchTarget)
+                .clip(CircleShape)
+                .semantics {
+                    contentDescription = "Transcribing"
+                    disabled()
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .background(Fc.colors.raised, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    color = Fc.colors.ink,
+                    trackColor = Fc.colors.high,
+                    strokeWidth = 2.dp,
+                )
+            }
+        }
     }
 }
 
@@ -249,6 +309,7 @@ internal fun ControlsPopover(
     state: ScreenOverlayState,
     croppedWindowId: Long,
     onCrop: (Long) -> Unit,
+    onClose: () -> Unit,
     callbacks: ScreenOverlayCallbacks,
     maxHeight: Dp,
     modifier: Modifier = Modifier,
@@ -287,13 +348,29 @@ internal fun ControlsPopover(
             }
             SwitchRow("Cursor Highlight", state.cursorHighlight, callbacks::onSetCursorHighlight)
             SwitchRow("Stream Audio", state.streamAudio, callbacks::onSetStreamAudio)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
-            ) {
-                CompactAction("Wake", FcIcons.Sun, callbacks::onWakeDisplay, Modifier.weight(1f))
-                CompactAction("Refresh", FcIcons.Refresh, callbacks::onRequestKeyframe, Modifier.weight(1f))
-                CompactAction("Clipboard", FcIcons.Paste, callbacks::onSyncClipboard, Modifier.weight(1f))
+            Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S2)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
+                ) {
+                    CompactAction(
+                        label = "Send Image",
+                        icon = FcIcons.Photo,
+                        onClick = {
+                            onClose()
+                            callbacks.onPasteImage()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    CompactAction("Clipboard", FcIcons.Paste, callbacks::onSyncClipboard, Modifier.weight(1f))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(FcSpace.S2),
+                ) {
+                    CompactAction("Wake", FcIcons.Sun, callbacks::onWakeDisplay, Modifier.weight(1f))
+                    CompactAction("Refresh", FcIcons.Refresh, callbacks::onRequestKeyframe, Modifier.weight(1f))
+                }
             }
             if (state.windows.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(FcSpace.S1)) {
@@ -396,7 +473,7 @@ private fun SleekSegments(label: String, options: List<String>, selected: Int, o
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
+                .height(FcTouchTarget)
                 .clip(FcRadius.Md)
                 .background(Fc.colors.bg)
                 .selectableGroup(),
@@ -431,7 +508,7 @@ private fun SwitchRow(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 44.dp)
+            .heightIn(min = FcTouchTarget)
             .toggleable(value = on, role = Role.Switch, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -455,7 +532,7 @@ private fun SwitchRow(label: String, on: Boolean, onChange: (Boolean) -> Unit) {
 private fun CompactAction(label: String, icon: ImageVector, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
-            .height(44.dp)
+            .height(FcTouchTarget)
             .clip(FcRadius.Md)
             .background(Fc.colors.raised)
             .clickable(role = Role.Button, onClick = onClick)

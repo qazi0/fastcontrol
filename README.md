@@ -6,11 +6,67 @@ Control your Codex, Claude Code, Antigravity, and Grok sessions and stream your 
 
 - Browse projects and chats across multiple computers. Send messages, stop tasks, answer questions, and approve tool requests.
 - Follow Codex and Claude subagent transcripts, Claude workflow workers, background command output, and Antigravity swarms (`Overview`, `Board`, `Members`, `Graph`, colored `@handles`, `#seq` jump links, and live `@member` steering).
-- Stream your full desktop or a single cropped window at 60 to 144 FPS over authenticated UDP (`47910`): ScreenCaptureKit and VideoToolbox HEVC/H.264 on macOS, DXGI Desktop Duplication and zero-copy NVENC (with Media Foundation hardware fallback) on Windows, and async `MediaCodec` on Android.
-- Control mouse (trackpad or direct touch), keyboard, window focus, and clipboard sync directly from Android, with Live Screen preserved across app switches and Recents.
+- Stream your full desktop or a single cropped window at 60 to 144 FPS over authenticated UDP (`47910`) with synchronized remote audio and automatic host speaker silencing: ScreenCaptureKit and VideoToolbox HEVC/H.264 on macOS, DXGI Desktop Duplication and zero-copy NVENC (with Media Foundation hardware fallback) on Windows, and async `MediaCodec` on Android.
+- Observe and automate macOS and Windows desktops from AI agents via the dormant `/api/gui/*` HTTP plane, native OS OCR (Apple Vision and `Windows.Media.Ocr`), the `fastcontrol gui` CLI, and the built-in `fastcontrol mcp` JSON-RPC 2.0 stdio server with zero idle overhead.
+- Control mouse (trackpad, drag, or direct touch), keyboard, window focus, and clipboard sync directly from Android, with Live Screen preserved across app switches and Recents.
 - Check subscription usage limits, reset times, local token counts, and estimated API costs for today and the last 30 days.
 - Dictate voice messages transcribed locally via Whisper Base Q5 (`56.94 MiB`), Apple Neural Engine Parakeet v3 (`parakeet-ane` on macOS), or on-device Android speech. On macOS, optional Freefall integration runs voice-driven desktop tasks.
 - Attach images, PDFs, and local files to chats, view images full-screen, play generated audio, read local Markdown files, and receive notifications when tasks finish or need attention.
+
+## GUI Automation, Native OCR, And MCP Server (v0.7.0)
+
+FastControl v0.7.0 embeds a dormant-by-default desktop observation and automation stack inside the single native C17 binary (0.0% idle CPU, zero UDP stream startup):
+
+- **HTTP API (`/api/gui/*`)**: `GET /api/gui/{status,displays,windows,screenshot,ax,ocr,inspect}` and `POST /api/gui/{observe,act,wait}` behind Bearer auth. Supports dual `host` / `image` / `norm` coordinate transforms (Retina 2x, Windows Per-Monitor V2 DPI, negative multi-monitor origins), Set-Of-Mark (SoM) numbered badges, coordinate ruler grids, cursor crosshair overlays, `ETag` / `If-None-Match` (`304 Not Modified`), 8-slot 120 s LRU snapshot refs with `409 Conflict` stale-ref and modal-blocked guards, compound `act + wait + verify`, and fail-closed password redaction (`[REDACTED]`).
+- **Native Zero-Dependency OS OCR**: Apple `Vision.framework` on macOS and inbox WinRT `Windows.Media.Ocr` on Windows power `GET /api/gui/ocr`, `observe` `ocrFallback` (when AX returns `<= 3` interactive controls), visual `--text` / `"text"` click targeting (AX match first, OCR fallback), and `wait` `ocrAppear`, failing closed with HTTP `403` on password and security applications.
+- **Native CLI (`fastcontrol gui`)**: Zero-config discovery across local and saved paired hosts with strict OpenSSL SPKI SHA-256 pinning:
+
+```sh
+fastcontrol gui targets
+fastcontrol gui status --target <host>
+fastcontrol gui observe --target <host> --som --grid --cursor --ocr-fallback --out frame.jpg
+fastcontrol gui ocr --target <host> --accurate
+fastcontrol gui click --target <host> --text "Save" --settle 150 --return-ax
+fastcontrol gui wait --target <host> --ocr-appear "Done" --timeout 5000
+```
+
+- **Native MCP Stdio Server (`fastcontrol mcp`)**: Exposes 9 tools (`gui_targets`, `gui_windows`, `gui_observe`, `gui_screenshot`, `gui_ax_tree`, `gui_ocr`, `gui_act`, `gui_wait`, `gui_inspect_point`) over newline-delimited JSON-RPC 2.0 (`2025-06-18` with fallback to `2025-03-26` / `2024-11-05`) with strict SPKI pinning and multimodal image responses.
+
+### MCP Client Registration
+
+- **Claude Code**:
+
+```sh
+claude mcp add fastcontrol -- fastcontrol mcp
+```
+
+- **Codex (`~/.codex/config.toml`)**:
+
+```toml
+[mcp_servers.fastcontrol]
+command = "fastcontrol"
+args = ["mcp"]
+```
+
+- **Antigravity (`mcp_config.json`)**:
+
+```json
+{
+  "mcpServers": {
+    "fastcontrol": {
+      "command": "fastcontrol",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Other v0.7.0 Fixes
+
+- **Remote Audio And Host Speaker Silencing**: Decoupled macOS ScreenCaptureKit audio from VideoToolbox encoding, added `seq`-ordered adaptive jitter buffering with smooth fade/PLC in the macOS viewer, upgraded Windows WASAPI loopback to native `GetMixFormat` + 48 kHz resampling + silent render keepalive, and added crash-safe host speaker silencing (CoreAudio mute-and-restore on macOS, `IPolicyConfig` virtual-sink routing such as VB-Audio Virtual Cable with `audio_restore.txt` recovery on Windows).
+- **Windows XAML Pointer Drag Fix**: Fixed synthesized mouse movement and dragging on WinUI/XAML/UWP controls and scrollbars.
+- **macOS `-600` Reopen Fix**: Added an accessory `NSApplication` daemon runloop (`host_run_daemon_loop`) so opening `FastControl.app` from Finder, Dock, or Spotlight reliably launches or activates the desktop window after GUI API calls without leaking daemon sockets.
+- **Android Live Screen Fixes**: Fixed soft keyboard input, Delete/Backspace handling, and voice dictation microphone spinner state in Live Screen.
 
 ## Install With An AI Agent
 

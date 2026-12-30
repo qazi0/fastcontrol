@@ -9,6 +9,7 @@
 #endif
 
 #include "types.h"
+#include "screen/fc_gui.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -269,6 +270,7 @@ char *control_panel_build_json(Hub *hub, size_t *out_len) {
     yyjson_mut_val *caps = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_bool(doc, caps, "agents", true);
     yyjson_mut_obj_add_bool(doc, caps, "screen", sm.available);
+    yyjson_mut_obj_add_bool(doc, caps, "gui", fc_gui_platform_available());
     yyjson_mut_obj_add_bool(doc, caps, "voice", sp_avail || ff_avail);
     yyjson_mut_obj_add_bool(doc, caps, "clipboard", clip_avail);
     yyjson_mut_obj_add_bool(doc, caps, "freefall", ff_avail);
@@ -660,6 +662,7 @@ void handle_screen_bootstrap_post(Hub *hub, const HttpRequest *req, HttpResponse
     yyjson_mut_obj_add_bool(doc, caps, "speech", sp_avail);
     yyjson_mut_obj_add_bool(doc, caps, "voice", sp_avail || ff_avail);
     yyjson_mut_obj_add_bool(doc, caps, "clipboard", clip_avail);
+    yyjson_mut_obj_add_bool(doc, caps, "gui", fc_gui_platform_available());
     yyjson_mut_obj_add_val(doc, root, "capabilities", caps);
 
     yyjson_mut_val *ep_arr = yyjson_mut_arr(doc);
