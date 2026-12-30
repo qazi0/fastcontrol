@@ -288,6 +288,9 @@ class ScreenSessionController(
     )
 
     private val voiceObserverScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val clipboardPasteExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FastControl-PasteClip").apply { isDaemon = true }
+    }
 
     init {
         voiceObserverScope.launch {
@@ -498,8 +501,33 @@ class ScreenSessionController(
 
     fun isScreenVisible(): Boolean = _state.value.visible
 
+    fun isScreenSessionActive(): Boolean {
+        val s = _state.value
+        return s.visible && s.phase in setOf(
+            ScreenPhase.OPENING,
+            ScreenPhase.LIVE,
+            ScreenPhase.RECONNECTING,
+        )
+    }
+
+    fun activeScreenServerId(): String? =
+        if (isScreenSessionActive()) {
+            activeServer?.id ?: lastOpenParams?.serverId ?: _state.value.serverId.ifBlank { null }
+        } else {
+            null
+        }
+
     fun activeScreenServerIdForRestore(): String? =
         if (_state.value.visible) (lastOpenParams?.serverId ?: activeServer?.id) else null
+
+    fun copyTextToPhoneClipboard(text: String) {
+        if (text.isEmpty()) return
+        lastClipboardFromMac = text
+        runCatching {
+            val cm = appContext.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("fastcontrol", text))
+        }
+    }
 
     fun openScreen(
         serverId: String?,
@@ -910,11 +938,12 @@ class ScreenSessionController(
         dictationController.finishDictation()
     }
 
-    /** Dormant-safe clipboard text push (used by Android Share Sheet and Process Text). */
+    /** Dormant-safe clipboard text push (used by Android Share Sheet, Process Text, and Paste). */
     fun sendClipboardText(
         serverId: String?,
         text: String,
         paste: Boolean = false,
+        showInOverlayNotice: Boolean = false,
         onComplete: (Boolean, String) -> Unit = { _, _ -> },
     ) {
         if (text.isEmpty()) {
@@ -927,6 +956,35 @@ class ScreenSessionController(
             onComplete(false, "Pair A Computer First")
             return
         }
+        lastClipboardFromMac = text
+
+        fun deliverResult(ok: Boolean, msg: String) {
+            mainHandler.post {
+                if (showInOverlayNotice) {
+                    showShareNotice(msg)
+                }
+                onComplete(ok, msg)
+            }
+        }
+
+        if (paste) {
+            val hostPlatform = _state.value.hostPlatform
+            val pasteMod = pasteModifierForPlatform(hostPlatform)
+            Thread({
+                val ok = syncTextAndPasteOnWorker(
+                    server = server,
+                    bytes = bytes,
+                    pasteKeyCode = MacKeyMap.KVK_ANSI_V,
+                    pasteModifiers = pasteMod,
+                    useAtomicHttpFirst = bytes.size <= MAX_HTTP_CLIPBOARD_TEXT_BYTES,
+                    fallbackToRemoteKeyOnly = false,
+                )
+                val msg = if (ok) "Pasted On ${server.name}" else "Could Not Reach ${server.name}"
+                deliverResult(ok, msg)
+            }, "FastControl-ShareTextPaste").start()
+            return
+        }
+
         val liveHandle = nativeHandle
         if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE &&
             activeServer?.id == server.id
@@ -934,26 +992,74 @@ class ScreenSessionController(
             submitNative {
                 val cur = nativeHandle
                 val ok = cur != 0L && ScreenNative.nativeClientSendClipboardText(cur, bytes) == 0
-                if (ok && paste && cur != 0L) {
-                    ScreenNative.nativeClientSendMacro(cur, MdConstants.MACRO_PASTE)
-                }
-                mainHandler.post {
-                    onComplete(ok, if (ok) "Sent To ${server.name}" else "Could Not Send Clipboard")
-                }
+                deliverResult(
+                    ok,
+                    if (ok) "Clipboard Synced To ${server.name}" else "Could Not Send Clipboard",
+                )
             }
             return
         }
         Thread({
             val ok = postDormantBytes(
                 server = server,
-                path = "/api/clipboard?paste=${if (paste) 1 else 0}",
+                path = "/api/clipboard?paste=0",
                 contentType = "text/plain; charset=utf-8",
                 body = bytes,
             )
-            mainHandler.post {
-                onComplete(ok, if (ok) "Sent To ${server.name}" else "Could Not Reach ${server.name}")
-            }
+            deliverResult(
+                ok,
+                if (ok) "Clipboard Synced To ${server.name}" else "Could Not Reach ${server.name}",
+            )
         }, "FastControl-ShareText").start()
+    }
+
+    /** Sends one or more shared image URIs sequentially without racing the remote clipboard. */
+    fun sendClipboardImageUris(
+        serverId: String?,
+        uris: List<Uri>,
+        paste: Boolean = true,
+        onComplete: (Boolean, String) -> Unit = { _, _ -> },
+    ) {
+        val clean = uris.distinct()
+        if (clean.isEmpty()) {
+            onComplete(false, "Could Not Read Image")
+            return
+        }
+        if (clean.size == 1) {
+            sendClipboardImageUri(serverId, clean.first(), paste = paste, onComplete = onComplete)
+            return
+        }
+        val server = resolveServer(serverId)
+        if (server == null) {
+            onComplete(false, "Pair A Computer First")
+            return
+        }
+        Thread({
+            var sentCount = 0
+            for ((index, uri) in clean.withIndex()) {
+                val ok = sendSingleImageBlocking(server, uri, paste)
+                if (ok) sentCount++
+                if (paste && index + 1 < clean.size) {
+                    try {
+                        Thread.sleep(160L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+            val ok = sentCount > 0
+            val msg = when {
+                sentCount == clean.size ->
+                    if (paste) "Pasted $sentCount Images On ${server.name}" else "Sent $sentCount Images To ${server.name}"
+                sentCount > 0 ->
+                    "Sent $sentCount Of ${clean.size} Images To ${server.name}"
+                else -> "Could Not Send Images"
+            }
+            mainHandler.post {
+                showShareNotice(msg)
+                onComplete(ok, msg)
+            }
+        }, "FastControl-ShareImages").start()
     }
 
     /** Dormant-safe clipboard image push (bounded downscaling + strict Bitmap recycling). */
@@ -969,51 +1075,143 @@ class ScreenSessionController(
             return
         }
         Thread({
-            val jpegBytes = decodeBoundedJpeg(uri)
-            if (jpegBytes == null) {
-                mainHandler.post { onComplete(false, "Could Not Read Image") }
-                return@Thread
-            }
-            val liveHandle = nativeHandle
-            if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE &&
-                activeServer?.id == server.id
-            ) {
-                submitNative {
-                    val cur = nativeHandle
-                    val rc = if (cur == 0L) -1 else if (paste) {
-                        ScreenNative.nativeClientSendClipboardImageAndPaste(cur, jpegBytes)
-                    } else {
-                        ScreenNative.nativeClientSendClipboardImage(cur, jpegBytes)
-                    }
-                    val ok = rc == 0
-                    mainHandler.post {
-                        val msg = if (ok) {
-                            if (paste) "Pasted On ${server.name}" else "Sent Image To ${server.name}"
-                        } else {
-                            "Could Not Send Image"
-                        }
-                        showShareNotice(msg)
-                        onComplete(ok, msg)
-                    }
-                }
-                return@Thread
-            }
-            val ok = postDormantBytes(
-                server = server,
-                path = "/api/clipboard?paste=${if (paste) 1 else 0}",
-                contentType = "image/jpeg",
-                body = jpegBytes,
-            )
+            val ok = sendSingleImageBlocking(server, uri, paste)
             mainHandler.post {
                 val msg = if (ok) {
                     if (paste) "Pasted On ${server.name}" else "Sent Image To ${server.name}"
                 } else {
-                    "Could Not Reach ${server.name}"
+                    "Could Not Send Image"
                 }
                 showShareNotice(msg)
                 onComplete(ok, msg)
             }
         }, "FastControl-ShareImage").start()
+    }
+
+    private fun sendSingleImageBlocking(server: Server, uri: Uri, paste: Boolean): Boolean {
+        val jpegBytes = decodeBoundedJpeg(uri) ?: return false
+        val liveHandle = nativeHandle
+        if (liveHandle != 0L && _state.value.visible && _state.value.phase == ScreenPhase.LIVE &&
+            activeServer?.id == server.id
+        ) {
+            val latch = CountDownLatch(1)
+            var rc = -1
+            submitNative {
+                try {
+                    val cur = nativeHandle
+                    rc = if (cur == 0L) -1 else if (paste) {
+                        ScreenNative.nativeClientSendClipboardImageAndPaste(cur, jpegBytes)
+                    } else {
+                        ScreenNative.nativeClientSendClipboardImage(cur, jpegBytes)
+                    }
+                } finally {
+                    latch.countDown()
+                }
+            }
+            latch.await(3, TimeUnit.SECONDS)
+            if (rc == 0) return true
+        }
+        return postDormantBytes(
+            server = server,
+            path = "/api/clipboard?paste=${if (paste) 1 else 0}",
+            contentType = "image/jpeg",
+            body = jpegBytes,
+        )
+    }
+
+    /**
+     * Atomically syncs UTF-8 text to the remote host clipboard and triggers remote paste.
+     *
+     * Prefers HTTP POST /api/clipboard?paste=1 because the host executes clipboard write and
+     * Cmd+V/Ctrl+V synchronously in one handler, avoiding priority reordering in md_reliable.c
+     * where high-priority INPUT_KEY/INPUT_MACRO can overtake low-priority CLIPBOARD_TEXT.
+     * Falls back to UDP CLIPBOARD_TEXT + bounded flush wait + INPUT_KEY if HTTP is unreachable.
+     */
+    private fun syncTextAndPasteOnWorker(
+        server: Server?,
+        bytes: ByteArray,
+        pasteKeyCode: Int,
+        pasteModifiers: Int,
+        useAtomicHttpFirst: Boolean,
+        fallbackToRemoteKeyOnly: Boolean,
+    ): Boolean {
+        if (useAtomicHttpFirst && server != null) {
+            val httpOk = postDormantBytes(
+                server = server,
+                path = "/api/clipboard?paste=1",
+                contentType = "text/plain; charset=utf-8",
+                body = bytes,
+                connectTimeoutMs = 1_200L,
+                readTimeoutMs = 2_500L,
+            )
+            if (httpOk) {
+                return true
+            }
+        }
+        val liveHandle = nativeHandle
+        if (liveHandle != 0L && _state.value.visible) {
+            val clipLatch = CountDownLatch(1)
+            var clipRc = -1
+            submitNative {
+                try {
+                    val cur = nativeHandle
+                    if (cur != 0L) {
+                        clipRc = ScreenNative.nativeClientSendClipboardText(cur, bytes)
+                    }
+                } finally {
+                    clipLatch.countDown()
+                }
+            }
+            clipLatch.await(1500, TimeUnit.MILLISECONDS)
+            if (clipRc == 0) {
+                val flushWaitMs = maxOf(60L, (_state.value.rttMs.toLong() * 2L).coerceIn(60L, 180L))
+                try {
+                    Thread.sleep(flushWaitMs)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+                onSendKey(pasteKeyCode, pasteModifiers)
+                return true
+            }
+        }
+        if (fallbackToRemoteKeyOnly) {
+            onSendKey(pasteKeyCode, pasteModifiers)
+        }
+        return false
+    }
+
+    private fun readPhoneClipboardSafe(): PhoneClipboardContent {
+        return try {
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return PhoneClipboardContent.EmptyOrUnreadable
+            val clip = cm.primaryClip
+            if (clip == null || clip.itemCount <= 0) {
+                return PhoneClipboardContent.EmptyOrUnreadable
+            }
+            val desc = clip.description
+            val hasImageMime = desc != null && (0 until desc.mimeTypeCount).any { idx ->
+                desc.getMimeType(idx)?.startsWith("image/", ignoreCase = true) == true
+            }
+            val item = clip.getItemAt(0)
+            val uri = item.uri
+            val uriIsImage = uri != null && runCatching {
+                appContext.contentResolver.getType(uri)?.startsWith("image/", ignoreCase = true) == true
+            }.getOrDefault(false)
+            val coerced = if (item.text.isNullOrEmpty() && !(uri != null && (hasImageMime || uriIsImage))) {
+                runCatching { item.coerceToText(appContext) }.getOrNull()
+            } else {
+                null
+            }
+            resolvePhoneClipboardContent(
+                hasImageMime = hasImageMime,
+                itemText = item.text,
+                itemUriString = uri?.toString(),
+                uriIsImage = uriIsImage,
+                coercedText = coerced,
+            )
+        } catch (_: Throwable) {
+            PhoneClipboardContent.EmptyOrUnreadable
+        }
     }
 
     fun release() {
@@ -1022,6 +1220,7 @@ class ScreenSessionController(
         voiceObserverScope.cancel()
         voiceCallManager.stopCall()
         dictationController.release()
+        clipboardPasteExecutor.shutdownNow()
         teardownActiveTransport(capturePoster = false, notifyHostStop = true)
     }
 
@@ -1262,6 +1461,7 @@ class ScreenSessionController(
             showShareNotice("Phone Clipboard Is Empty")
             return
         }
+        lastClipboardFromMac = text
         val bytes = text.toByteArray(Charsets.UTF_8)
         submitNative {
             val cur = nativeHandle
@@ -1269,6 +1469,45 @@ class ScreenSessionController(
         }
         val targetLabel = if (_state.value.hostPlatform == "windows") "Computer" else "Mac"
         showShareNotice("Clipboard Synced To $targetLabel")
+    }
+
+    override fun onPasteClipboard() {
+        val content = readPhoneClipboardSafe()
+        val server = resolveServer(activeServer?.id ?: _state.value.serverId)
+        val plan = planClipboardPaste(
+            content = content,
+            hostPlatform = _state.value.hostPlatform,
+            hasServer = server != null,
+        )
+        when (plan) {
+            is ClipboardPastePlan.SyncTextAndPaste -> {
+                lastClipboardFromMac = plan.text
+                val bytes = plan.text.toByteArray(Charsets.UTF_8)
+                runCatching {
+                    clipboardPasteExecutor.execute {
+                        syncTextAndPasteOnWorker(
+                            server = server,
+                            bytes = bytes,
+                            pasteKeyCode = plan.pasteKeyCode,
+                            pasteModifiers = plan.pasteModifiers,
+                            useAtomicHttpFirst = plan.useAtomicHttpFirst,
+                            fallbackToRemoteKeyOnly = true,
+                        )
+                    }
+                }
+            }
+            is ClipboardPastePlan.SyncImageAndPaste -> {
+                val parsed = runCatching { Uri.parse(plan.uriString) }.getOrNull()
+                if (parsed != null) {
+                    sendClipboardImageUri(server?.id, parsed, paste = true)
+                } else {
+                    onSendKey(MacKeyMap.KVK_ANSI_V, pasteModifierForPlatform(_state.value.hostPlatform))
+                }
+            }
+            is ClipboardPastePlan.RemotePasteKeyOnly -> {
+                onSendKey(plan.pasteKeyCode, plan.pasteModifiers)
+            }
+        }
     }
 
     override fun onResetZoom() {
@@ -2348,18 +2587,29 @@ class ScreenSessionController(
         path: String,
         contentType: String,
         body: ByteArray,
-    ): Boolean = postDormantBytesWithStatus(server, path, contentType, body) in 200..299
+        connectTimeoutMs: Long = 4_000L,
+        readTimeoutMs: Long = 10_000L,
+    ): Boolean = postDormantBytesWithStatus(
+        server = server,
+        path = path,
+        contentType = contentType,
+        body = body,
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+    ) in 200..299
 
     private fun postDormantBytesWithStatus(
         server: Server,
         path: String,
         contentType: String,
         body: ByteArray,
+        connectTimeoutMs: Long = 4_000L,
+        readTimeoutMs: Long = 10_000L,
     ): Int {
         val client = RelayTLS.client(server, HttpClients.shared)
             .newBuilder()
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(connectTimeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(readTimeoutMs, TimeUnit.MILLISECONDS)
             .build()
         val mediaType = contentType.toMediaType()
         var lastCode = -1

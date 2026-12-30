@@ -89,6 +89,7 @@ import net.siraj.fastcontrol.input.ViewportTransform
 import net.siraj.fastcontrol.session.ScreenOverlayCallbacks
 import net.siraj.fastcontrol.session.ScreenOverlayState
 import net.siraj.fastcontrol.session.ScreenPhase
+import net.siraj.fastcontrol.session.pasteModifierForPlatform
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -218,6 +219,7 @@ private fun LiveScreenContent(
             hostPlatformProvider = { currentHostPlatform },
             onSendKey = { code, modifiers -> currentCallbacks.onSendKey(code, modifiers) },
             onSendText = { text -> currentCallbacks.onSendText(text) },
+            onPasteShortcut = { currentCallbacks.onPasteClipboard() },
         )
     }
 
@@ -507,6 +509,17 @@ private fun LiveScreenContent(
                             hostPlatform = state.hostPlatform,
                             onLatch = ::toggleLatch,
                             onKey = { code, modifiers -> sendKey(code, modifiers, resetIme = true) },
+                            onPaste = {
+                                val pasteMod = pasteModifierForPlatform(state.hostPlatform)
+                                if ((latched and pasteMod.inv()) != 0) {
+                                    sendKey(MacKeyMap.KVK_ANSI_V, pasteMod, resetIme = true)
+                                } else {
+                                    inputDispatcher.clearLatch()
+                                    syncLatched()
+                                    currentCallbacks.onPasteClipboard()
+                                    keyboardSinkView?.resetComposingState(keepKeyboardOpen = typing)
+                                }
+                            },
                             onSymbol = { sendText(it.toString(), resetIme = true) },
                             onText = { pasted ->
                                 callbacks.onSendText(pasted)

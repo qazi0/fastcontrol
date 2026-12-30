@@ -269,5 +269,6 @@ interface ScreenOverlayCallbacks {
     fun onWakeDisplay()
     fun onRequestKeyframe()
     fun onSyncClipboard()
+    fun onPasteClipboard() = Unit
     fun onResetZoom()
 }

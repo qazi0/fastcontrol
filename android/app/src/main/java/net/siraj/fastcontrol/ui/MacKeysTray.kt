@@ -51,6 +51,13 @@ private class ChordKey(
     val modifierLabel: String? = null,
     val letter: String? = null,
     val icon: ImageVector? = null,
+    val isPasteAction: Boolean = false,
+)
+
+internal data class TrayChordSpec(
+    val name: String,
+    val keyCode: Int,
+    val modifiers: Int,
 )
 
 private val MacLatchKeys = listOf(
@@ -67,7 +74,7 @@ private val WinLatchKeys = listOf(
 )
 private val MacCommandKeys = listOf(
     ChordKey("Copy", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CMD, letter = "C"),
-    ChordKey("Paste", MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CMD, letter = "V"),
+    ChordKey("Paste", MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CMD, letter = "V", isPasteAction = true),
     ChordKey("Undo", MacKeyMap.KVK_ANSI_Z, MdConstants.MOD_CMD, letter = "Z"),
     ChordKey("Command K", MacKeyMap.KVK_ANSI_K, MdConstants.MOD_CMD, letter = "K"),
     ChordKey("Spotlight", MacKeyMap.KVK_SPACE, MdConstants.MOD_CMD, icon = FcIcons.Space),
@@ -75,7 +82,7 @@ private val MacCommandKeys = listOf(
 )
 private val WinCommandKeys = listOf(
     ChordKey("Copy", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "C"),
-    ChordKey("Paste", MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "V"),
+    ChordKey("Paste", MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "V", isPasteAction = true),
     ChordKey("Undo", MacKeyMap.KVK_ANSI_Z, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "Z"),
     ChordKey("Control K", MacKeyMap.KVK_ANSI_K, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "K"),
     ChordKey("Start Menu", MacKeyMap.KVK_COMMAND, 0, letter = "Win"),
@@ -87,6 +94,14 @@ private val SymbolRows = listOf("/\\|{}[", "]`~-_=")
 internal fun modifierTrayLabels(hostPlatform: String): List<String> =
     if (hostPlatform == "windows") listOf("Ctrl", "Win", "Alt", "Shift")
     else listOf("Command", "Control", "Option", "Shift")
+
+/** Pure helper exposing Select All shortcut chord (Cmd+A on macOS, Ctrl+A on Windows). */
+internal fun selectAllChordSpec(hostPlatform: String): TrayChordSpec =
+    if (hostPlatform == "windows") {
+        TrayChordSpec("Select All", MacKeyMap.KVK_ANSI_A, MdConstants.MOD_CTRL)
+    } else {
+        TrayChordSpec("Select All", MacKeyMap.KVK_ANSI_A, MdConstants.MOD_CMD)
+    }
 
 /**
  * Six columns by four rows. Modifiers latch for one key and fill with ink while latched.
@@ -100,12 +115,21 @@ internal fun MacKeysTray(
     hostPlatform: String = "darwin",
     onLatch: (Int) -> Unit,
     onKey: (code: Int, modifiers: Int) -> Unit,
+    onPaste: () -> Unit,
     onSymbol: (Char) -> Unit,
     onText: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val isWindows = hostPlatform == "windows"
     val latchKeys = if (isWindows) WinLatchKeys else MacLatchKeys
+    val selectAllSpec = selectAllChordSpec(hostPlatform)
+    val selectAllChord = ChordKey(
+        name = selectAllSpec.name,
+        code = selectAllSpec.keyCode,
+        modifier = selectAllSpec.modifiers,
+        modifierLabel = if (isWindows) "Ctrl" else null,
+        letter = "A",
+    )
     var symbols by remember { mutableStateOf(false) }
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
@@ -137,7 +161,7 @@ internal fun MacKeysTray(
                 SymbolKey('<', onSymbol)
                 SymbolKey('>', onSymbol)
                 KeyCap("Space", { onKey(MacKeyMap.KVK_SPACE, 0) }) { KeyGlyph(FcIcons.Space) }
-                KeyCap("Delete", { onKey(MacKeyMap.KVK_DELETE, 0) }, repeats = true) { KeyGlyph(FcIcons.Delete) }
+                SelectAllCap(isWindows, selectAllChord, onKey)
                 KeyCap("Return", { onKey(MacKeyMap.KVK_RETURN, 0) }) { KeyGlyph(FcIcons.Return) }
                 SymbolToggle(true) { symbols = false }
             }
@@ -147,15 +171,16 @@ internal fun MacKeysTray(
                 KeyCap("Down Arrow", { onKey(MacKeyMap.KVK_DOWN_ARROW, 0) }, repeats = true) { KeyGlyph(FcIcons.ArrowDown) }
                 KeyCap("Up Arrow", { onKey(MacKeyMap.KVK_UP_ARROW, 0) }, repeats = true) { KeyGlyph(FcIcons.ArrowUp) }
                 KeyCap("Right Arrow", { onKey(MacKeyMap.KVK_RIGHT_ARROW, 0) }, repeats = true) { KeyGlyph(FcIcons.Right) }
-                KeyCap("Delete", { onKey(MacKeyMap.KVK_DELETE, 0) }, repeats = true) { KeyGlyph(FcIcons.Delete) }
+                SelectAllCap(isWindows, selectAllChord, onKey)
                 KeyCap("Return", { onKey(MacKeyMap.KVK_RETURN, 0) }) { KeyGlyph(FcIcons.Return) }
             }
             if (isWindows) {
-                KeyRow { WinCommandKeys.forEach { TextChordCap(it, onKey) } }
+                KeyRow { WinCommandKeys.forEach { TextChordCap(it, onKey, onPaste) } }
                 KeyRow {
                     TextChordCap(
-                        ChordKey("Select All", MacKeyMap.KVK_ANSI_A, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "A"),
+                        ChordKey("Find", MacKeyMap.KVK_ANSI_F, MdConstants.MOD_CTRL, modifierLabel = "Ctrl", letter = "F"),
                         onKey,
+                        onPaste,
                     )
                     KeyCap("Type Phone Clipboard", {
                         clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let(onText)
@@ -172,9 +197,14 @@ internal fun MacKeysTray(
                     SymbolToggle(false) { symbols = true }
                 }
             } else {
-                KeyRow { MacCommandKeys.forEach { ChordCap(it, FcIcons.Command, onKey) } }
+                KeyRow { MacCommandKeys.forEach { ChordCap(it, FcIcons.Command, onKey, onPaste) } }
                 KeyRow {
-                    ChordCap(ChordKey("Control C", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CTRL, letter = "C"), FcIcons.Control, onKey)
+                    ChordCap(
+                        ChordKey("Control C", MacKeyMap.KVK_ANSI_C, MdConstants.MOD_CTRL, letter = "C"),
+                        FcIcons.Control,
+                        onKey,
+                        onPaste,
+                    )
                     KeyCap("Type Phone Clipboard", {
                         clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let(onText)
                     }) { KeyGlyph(FcIcons.Paste) }
@@ -194,13 +224,37 @@ private fun KeyRow(content: @Composable RowScope.() -> Unit) {
 }
 
 @Composable
-private fun RowScope.ChordCap(key: ChordKey, modifierIcon: ImageVector, onKey: (Int, Int) -> Unit) {
-    KeyCap(key.name, { onKey(key.code, key.modifier) }) { ChordGlyph(modifierIcon, key.letter, key.icon) }
+private fun RowScope.SelectAllCap(
+    isWindows: Boolean,
+    chord: ChordKey,
+    onKey: (Int, Int) -> Unit,
+) {
+    if (isWindows) {
+        ChordCap(chord, FcIcons.Control, onKey, onPaste = {})
+    } else {
+        ChordCap(chord, FcIcons.Command, onKey, onPaste = {})
+    }
 }
 
 @Composable
-private fun RowScope.TextChordCap(key: ChordKey, onKey: (Int, Int) -> Unit) {
-    KeyCap(key.name, { onKey(key.code, key.modifier) }) {
+private fun RowScope.ChordCap(
+    key: ChordKey,
+    modifierIcon: ImageVector,
+    onKey: (Int, Int) -> Unit,
+    onPaste: () -> Unit,
+) {
+    val action = if (key.isPasteAction) onPaste else { { onKey(key.code, key.modifier) } }
+    KeyCap(key.name, action) { ChordGlyph(modifierIcon, key.letter, key.icon) }
+}
+
+@Composable
+private fun RowScope.TextChordCap(
+    key: ChordKey,
+    onKey: (Int, Int) -> Unit,
+    onPaste: () -> Unit,
+) {
+    val action = if (key.isPasteAction) onPaste else { { onKey(key.code, key.modifier) } }
+    KeyCap(key.name, action) {
         if (key.modifierLabel != null) {
             TextChordGlyph(key.modifierLabel, key.letter, key.icon)
         } else if (key.letter != null) {

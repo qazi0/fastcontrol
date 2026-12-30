@@ -1,7 +1,9 @@
 package net.siraj.fastcontrol.ui
 
 import android.view.MotionEvent
+import net.siraj.fastcontrol.bridge.MdConstants
 import net.siraj.fastcontrol.input.LoupeIndicator
+import net.siraj.fastcontrol.input.MacKeyMap
 import net.siraj.fastcontrol.input.TouchEventData
 import net.siraj.fastcontrol.input.TouchInputCallbacks
 import net.siraj.fastcontrol.input.TouchPointer
@@ -178,5 +180,18 @@ class LiveScreenFixesTest {
         assertEquals(DictationToggleAction.START, nextDictationActionOnToggle(DictationPhase.IDLE))
         assertEquals(DictationToggleAction.STOP_TO_TRANSCRIBING, nextDictationActionOnToggle(DictationPhase.RECORDING))
         assertEquals(DictationToggleAction.IGNORE, nextDictationActionOnToggle(DictationPhase.TRANSCRIBING))
+    }
+
+    @Test
+    fun selectAllShortcutMatchesCmdAOnMacAndCtrlAOnWindows() {
+        val macSelectAll = selectAllChordSpec("darwin")
+        assertEquals("Select All", macSelectAll.name)
+        assertEquals(MacKeyMap.KVK_ANSI_A, macSelectAll.keyCode)
+        assertEquals(MdConstants.MOD_CMD, macSelectAll.modifiers)
+
+        val winSelectAll = selectAllChordSpec("windows")
+        assertEquals("Select All", winSelectAll.name)
+        assertEquals(MacKeyMap.KVK_ANSI_A, winSelectAll.keyCode)
+        assertEquals(MdConstants.MOD_CTRL, winSelectAll.modifiers)
     }
 }

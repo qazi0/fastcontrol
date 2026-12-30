@@ -54,10 +54,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import net.siraj.fastcontrol.session.EXTRA_SHARE_CONSUMED
 import net.siraj.fastcontrol.session.KeepScreenOnOwner
 import net.siraj.fastcontrol.session.ScreenIdentityStore
 import net.siraj.fastcontrol.session.ScreenOrigin
 import net.siraj.fastcontrol.session.ScreenSessionController
+import net.siraj.fastcontrol.session.ShareIntentDeduplicator
+import net.siraj.fastcontrol.session.SharedPayload
+import net.siraj.fastcontrol.session.decideShareRoute
+import net.siraj.fastcontrol.session.extractSharedTextPayload
 import net.siraj.fastcontrol.ui.FastControlTheme
 import net.siraj.fastcontrol.ui.LiveScreenOverlay
 import net.siraj.fastcontrol.ui.QrScannerOverlay
@@ -314,6 +319,7 @@ class MainActivity : ComponentActivity() {
 
     @Volatile private var pendingLaunch = ""
     private val backExitTracker = BackExitTracker()
+    private val shareDeduplicator = ShareIntentDeduplicator()
     private var exitToast: Toast? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val backgroundPauseRunnable = Runnable { relayTransport.pauseAll() }
@@ -339,6 +345,7 @@ class MainActivity : ComponentActivity() {
         awaitingMic = savedInstanceState?.getBoolean("awaitingMic") ?: false
         awaitingCamera = savedInstanceState?.getBoolean("awaitingCamera") ?: false
         voiceCompressed = savedInstanceState?.getBoolean("voiceCompressed") ?: false
+        shareDeduplicator.restoreHandledKey(savedInstanceState?.getString("lastHandledShareKey"))
 
         val bg = getColor(R.color.bg)
         rootContainer = FrameLayout(this).apply { setBackgroundColor(bg) }
@@ -492,7 +499,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             ScreenShortcuts.syncDynamicShortcuts(applicationContext)
             val launchedScreen = handleScreenShortcutIntent(intent)
-            if (!launchedScreen && !handleShareIntent(intent)) {
+            if (!launchedScreen && !handleShareIntent(intent, fromSavedState = false)) {
                 pendingLaunch = describeIntent(intent)
             }
             webView.loadUrl(START_URL)
@@ -503,6 +510,7 @@ class MainActivity : ComponentActivity() {
             if (resumeScreenSid.isNotEmpty()) {
                 screenController.openScreen(serverId = resumeScreenSid)
             }
+            handleShareIntent(intent, fromSavedState = true)
         }
 
         networkMonitor = NetworkMonitor(
@@ -555,6 +563,7 @@ class MainActivity : ComponentActivity() {
         outState.putBoolean("awaitingCamera", awaitingCamera)
         outState.putBoolean("voiceCompressed", voiceCompressed)
         outState.putString("screenResumeServerId", screenController.activeScreenServerIdForRestore().orEmpty())
+        outState.putString("lastHandledShareKey", shareDeduplicator.currentHandledKey())
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -564,7 +573,7 @@ class MainActivity : ComponentActivity() {
         if (handleScreenShortcutIntent(intent)) {
             return
         }
-        if (handleShareIntent(intent)) {
+        if (handleShareIntent(intent, fromSavedState = false)) {
             return
         }
         val launch = describeIntent(intent)
@@ -786,45 +795,165 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleShareIntent(intent: Intent?): Boolean {
+    private fun handleShareIntent(intent: Intent?, fromSavedState: Boolean = false): Boolean {
         intent ?: return false
-        when (intent.action) {
-            Intent.ACTION_SEND -> {
-                val mime = intent.type.orEmpty()
-                if (mime == "text/plain") {
-                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-                    if (sharedText.isNotEmpty()) {
-                        screenController.sendClipboardText(null, sharedText, paste = false) { _, msg ->
-                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                        }
-                        return true
-                    }
-                } else if (mime.startsWith("image/")) {
-                    val uri = if (Build.VERSION.SDK_INT >= 33) {
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                    }
-                    if (uri != null) {
-                        screenController.sendClipboardImageUri(null, uri, paste = true) { _, msg ->
-                            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                        }
-                        return true
+        val action = intent.action
+        if (action != Intent.ACTION_SEND &&
+            action != Intent.ACTION_SEND_MULTIPLE &&
+            action != Intent.ACTION_PROCESS_TEXT
+        ) {
+            return false
+        }
+
+        val payload = extractSharedPayload(intent) ?: return false
+        val dedupKey = buildShareDedupKey(action, intent.type, payload)
+        val launchedFromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val alreadyConsumed = intent.getBooleanExtra(EXTRA_SHARE_CONSUMED, false)
+        if (!shareDeduplicator.tryClaim(
+                dedupKey = dedupKey,
+                launchedFromHistory = launchedFromHistory,
+                alreadyMarkedConsumed = alreadyConsumed,
+                fromSavedState = fromSavedState,
+                nowMs = SystemClock.elapsedRealtime(),
+            )
+        ) {
+            // Returning true prevents a re-delivered share intent from falling through into
+            // WebView launch routing or tearing down an active Live Screen session.
+            return true
+        }
+        intent.putExtra(EXTRA_SHARE_CONSUMED, true)
+
+        val route = decideShareRoute(
+            liveScreenActive = screenController.isScreenSessionActive(),
+            activeScreenServerId = screenController.activeScreenServerId(),
+            payload = payload,
+        )
+
+        when (payload) {
+            is SharedPayload.Text -> {
+                if (route.copyToPhoneClipboard) {
+                    screenController.copyTextToPhoneClipboard(payload.text)
+                }
+                screenController.sendClipboardText(
+                    serverId = route.targetServerId,
+                    text = payload.text,
+                    paste = payload.autoPaste,
+                    showInOverlayNotice = route.stayInLiveScreen,
+                ) { _, msg ->
+                    if (!route.stayInLiveScreen) {
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
             }
-            Intent.ACTION_PROCESS_TEXT -> {
-                val text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty()
-                if (text.isNotEmpty()) {
-                    screenController.sendClipboardText(null, text, paste = true) { _, msg ->
+            is SharedPayload.Images -> {
+                screenController.sendClipboardImageUris(
+                    serverId = route.targetServerId,
+                    uris = payload.uriStrings.mapNotNull { runCatching { Uri.parse(it) }.getOrNull() },
+                    paste = true,
+                ) { _, msg ->
+                    if (!route.stayInLiveScreen) {
                         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     }
-                    return true
                 }
             }
         }
-        return false
+        return true
+    }
+
+    private fun extractSharedPayload(intent: Intent): SharedPayload? {
+        val action = intent.action
+        val cleanMime = intent.type?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        val imageUris = extractSharedImageUris(intent, cleanMime)
+        if (imageUris.isNotEmpty() && cleanMime.startsWith("image/")) {
+            return SharedPayload.Images(imageUris.map { it.toString() })
+        }
+
+        val clipTexts = ArrayList<CharSequence>()
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                val item = clip.getItemAt(i)
+                val direct = item.text
+                if (!direct.isNullOrEmpty()) {
+                    clipTexts.add(direct)
+                } else if (item.uri == null || !isImageShareUri(item.uri, cleanMime)) {
+                    runCatching { item.coerceToText(this) }
+                        .getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { clipTexts.add(it) }
+                }
+            }
+        }
+
+        val textPayload = extractSharedTextPayload(
+            action = action,
+            mimeType = intent.type,
+            extraText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT),
+            extraTextList = intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT),
+            processText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT),
+            clipTexts = clipTexts,
+        )
+        if (textPayload != null) {
+            return textPayload
+        }
+        if (imageUris.isNotEmpty()) {
+            return SharedPayload.Images(imageUris.map { it.toString() })
+        }
+        return null
+    }
+
+    private fun extractSharedImageUris(intent: Intent, cleanMime: String): List<Uri> {
+        val out = LinkedHashSet<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val streamUri = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (streamUri != null && isImageShareUri(streamUri, cleanMime)) {
+                    out.add(streamUri)
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streams = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                streams?.forEach { uri ->
+                    if (isImageShareUri(uri, cleanMime)) {
+                        out.add(uri)
+                    }
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    val uri = clip.getItemAt(i).uri ?: continue
+                    if (isImageShareUri(uri, cleanMime)) {
+                        out.add(uri)
+                    }
+                }
+            }
+        }
+        return out.toList()
+    }
+
+    private fun isImageShareUri(uri: Uri, cleanMime: String): Boolean {
+        if (cleanMime.startsWith("image/")) return true
+        return runCatching {
+            contentResolver.getType(uri)?.startsWith("image/", ignoreCase = true) == true
+        }.getOrDefault(false)
+    }
+
+    private fun buildShareDedupKey(action: String?, mimeType: String?, payload: SharedPayload): String = when (payload) {
+        is SharedPayload.Text -> "$action|${mimeType.orEmpty()}|T|${payload.autoPaste}|${payload.text}"
+        is SharedPayload.Images -> "$action|${mimeType.orEmpty()}|I|${payload.uriStrings.joinToString(",")}"
     }
 
     private fun requestScreenMicPermission(onGranted: () -> Unit) {

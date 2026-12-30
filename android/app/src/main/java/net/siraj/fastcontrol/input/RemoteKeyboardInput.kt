@@ -13,6 +13,7 @@ import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import net.siraj.fastcontrol.bridge.MdConstants
+import net.siraj.fastcontrol.session.pasteModifierForPlatform
 
 internal const val BACKSPACE_REPEAT_INITIAL_DELAY_MS = 350L
 internal const val BACKSPACE_REPEAT_INTERVAL_MS = 55L
@@ -307,6 +308,7 @@ internal class RemoteInputDispatcher(
     private val hostPlatformProvider: () -> String,
     private val onSendKey: (code: Int, modifiers: Int) -> Unit,
     private val onSendText: (text: String) -> Unit,
+    private val onPasteShortcut: (() -> Unit)? = null,
 ) {
     var latchedModifiers: Int = 0
         private set
@@ -332,6 +334,11 @@ internal class RemoteInputDispatcher(
         if (latched != 0) {
             latchedModifiers = 0
             if (text.length == 1) {
+                val pasteMod = pasteModifierForPlatform(hostPlatformProvider())
+                if (latched == pasteMod && (text[0] == 'v' || text[0] == 'V') && onPasteShortcut != null) {
+                    onPasteShortcut.invoke()
+                    return
+                }
                 val mapped = MacKeyMap.charToMacKey(text[0])
                 if (mapped != null) {
                     onSendKey(mapped.first, mapped.second or latched)

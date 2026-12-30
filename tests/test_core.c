@@ -2066,6 +2066,338 @@ static void test_gui_ocr_core(void) {
     CHECK(ocr.lines == NULL && ocr.count == 0u, "fc_gui_ocr_result_free did not clear struct");
 }
 
+extern void agy_test_split_model_effort_slug(
+    const char *slug,
+    char *out_base,
+    size_t base_cap,
+    char *out_effort,
+    size_t effort_cap
+);
+extern void agy_test_parse_model_label(
+    const char *label,
+    const char *raw_model,
+    char *out_base_name,
+    size_t name_cap,
+    char *out_base_slug,
+    size_t slug_cap,
+    char *out_effort,
+    size_t effort_cap
+);
+extern bool agy_test_resolve_catalog_and_steps(
+    const char *catalog_json,
+    const char *const *step_jsons,
+    const int *step_indices,
+    size_t step_count,
+    const char *home_dir,
+    const char *conv_id,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap,
+    char *out_send_raw,
+    size_t send_raw_cap
+);
+
+extern bool agy_test_resolve_outbound(
+    const char *catalog_json,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    const char *watch_model,
+    const char *watch_effort,
+    char *out_raw,
+    size_t out_cap
+);
+extern bool agy_test_tx_neg_cache_retry(
+    const char *catalog_json,
+    const char *home_dir,
+    const char *conv_id,
+    int step_idx,
+    const char *exec_raw,
+    bool expired_neg,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap
+);
+
+static void test_antigravity_model_resolution(void) {
+    char base[128], eff[32], name[128], slug[128], model[128], send_raw[128];
+
+    /* 1. Slug/effort splitting including internal -tiered suffix */
+    agy_test_split_model_effort_slug("gemini-helium-tiered-xhigh", base, sizeof(base), eff, sizeof(eff));
+    CHECK(strcmp(base, "gemini-helium") == 0 && strcmp(eff, "xhigh") == 0,
+          "tiered helium xhigh split mismatch");
+
+    agy_test_split_model_effort_slug("gemini-4-hydrogen-tiered-high", base, sizeof(base), eff, sizeof(eff));
+    CHECK(strcmp(base, "gemini-4-hydrogen") == 0 && strcmp(eff, "high") == 0,
+          "tiered hydrogen high split mismatch");
+
+    agy_test_split_model_effort_slug("gemini-4-neon-xhigh", base, sizeof(base), eff, sizeof(eff));
+    CHECK(strcmp(base, "gemini-4-neon") == 0 && strcmp(eff, "xhigh") == 0,
+          "neon xhigh split mismatch");
+
+    agy_test_split_model_effort_slug("gemini-4-neon-tiered", base, sizeof(base), eff, sizeof(eff));
+    CHECK(strcmp(base, "gemini-4-neon") == 0 && eff[0] == '\0',
+          "tiered without effort split mismatch");
+
+    /* 2. Label parsing */
+    agy_test_parse_model_label("Gemini Neon (XHigh)", "MODEL_PLACEHOLDER_M535",
+                               name, sizeof(name), slug, sizeof(slug), eff, sizeof(eff));
+    CHECK(strcmp(name, "Gemini Neon") == 0 && strcmp(slug, "gemini-4-neon") == 0 &&
+          strcmp(eff, "xhigh") == 0,
+          "Gemini Neon (XHigh) label parse mismatch");
+
+    agy_test_parse_model_label("Gemini 4 Neon (High)", "MODEL_PLACEHOLDER_M532",
+                               name, sizeof(name), slug, sizeof(slug), eff, sizeof(eff));
+    CHECK(strcmp(name, "Gemini 4 Neon") == 0 && strcmp(slug, "gemini-4-neon") == 0 &&
+          strcmp(eff, "high") == 0,
+          "Gemini 4 Neon (High) label parse mismatch");
+
+    static const char *kCatalogJson =
+        "{"
+        "  \"defaultOverrideModelConfig\": {\"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M532\"}},"
+        "  \"groupedModels\": {"
+        "    \"gemini-4-neon\": {\"displayName\": \"Gemini Neon\"},"
+        "    \"gemini-helium\": {\"displayName\": \"Gemini Helium\"},"
+        "    \"gemini-4-hydrogen\": {\"displayName\": \"Gemini Hydrogen\"},"
+        "    \"gemini-4-argon\": {\"displayName\": \"Gemini Argon\"}"
+        "  },"
+        "  \"clientModelConfigs\": ["
+        "    {\"label\": \"Gemini Neon (High)\", \"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M532\"}},"
+        "    {\"label\": \"Gemini Neon (XHigh)\", \"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M535\"}},"
+        "    {\"label\": \"Gemini Helium (XHigh)\", \"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M559\"}},"
+        "    {\"label\": \"Gemini Hydrogen (High)\", \"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M525\"}},"
+        "    {\"label\": \"Gemini Argon (High)\", \"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M777\"}},"
+        "    {\"label\": \"Orchestrator (Carbon)\", \"modelOrAlias\": {\"model\": \"MODEL_PLACEHOLDER_M667\"}}"
+        "  ],"
+        "  \"deprecatedModelReplacements\": {"
+        "    \"gemini-pro-orchestrator-argon\": {"
+        "      \"newModelId\": \"gemini-pro-orchestrator\","
+        "      \"oldModelEnum\": \"MODEL_PLACEHOLDER_M681\","
+        "      \"newModelEnum\": \"MODEL_PLACEHOLDER_M667\""
+        "    }"
+        "  }"
+        "}";
+
+    /* 3. Live bug repro: userInput lastUserConfig.planModel = M535 (Neon XHigh), exec = unlisted M562 */
+    {
+        const char *steps[] = {
+            "{\"type\":\"CORTEX_STEP_TYPE_USER_INPUT\",\"userInput\":{\"lastUserConfig\":{\"plannerConfig\":{\"planModel\":\"MODEL_PLACEHOLDER_M535\"}}}}",
+            "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M562\"},\"generatorModel\":\"MODEL_PLACEHOLDER_M562\"}}"
+        };
+        const int idxs[] = {487, 520};
+        bool matched = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, steps, idxs, 2u, NULL, NULL, "", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(matched, "b83a7068 repro should match outbound catalog variant");
+        CHECK(strcmp(model, "gemini-4-neon") == 0, "b83a7068 repro model must resolve to gemini-4-neon");
+        CHECK(strcmp(eff, "xhigh") == 0, "b83a7068 repro effort must resolve to xhigh");
+        CHECK(strcmp(send_raw, "MODEL_PLACEHOLDER_M535") == 0,
+              "b83a7068 repro outbound send must preserve MODEL_PLACEHOLDER_M535");
+    }
+
+    /* 4. Unlisted M562 with NO userConfig/lastUserConfig -> resolve via transcript.jsonl + strip -tiered */
+    {
+        char tmp_home[256];
+        char *dir = test_make_tmpdir("fc_agy_tx", tmp_home);
+        CHECK(dir != NULL, "test_make_tmpdir failed for antigravity transcript test");
+        if (dir) {
+            const char *cid = "11111111-2222-3333-4444-555555555555";
+            char p1[512], p2[512], p3[512], p4[512], p5[512], p6[512], tfile[512];
+            snprintf(p1, sizeof(p1), "%s/.gemini", dir);
+            snprintf(p2, sizeof(p2), "%s/antigravity", p1);
+            snprintf(p3, sizeof(p3), "%s/brain", p2);
+            snprintf(p4, sizeof(p4), "%s/%s", p3, cid);
+            snprintf(p5, sizeof(p5), "%s/.system_generated", p4);
+            snprintf(p6, sizeof(p6), "%s/logs", p5);
+            snprintf(tfile, sizeof(tfile), "%s/transcript.jsonl", p6);
+            (void)mkdir(p1, 0700);
+            (void)mkdir(p2, 0700);
+            (void)mkdir(p3, 0700);
+            (void)mkdir(p4, 0700);
+            (void)mkdir(p5, 0700);
+            (void)mkdir(p6, 0700);
+            FILE *fp = fopen(tfile, "wb");
+            CHECK(fp != NULL, "fopen transcript.jsonl failed");
+            if (fp) {
+                fputs("{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-helium-tiered-xhigh\"}\n", fp);
+                fputs("{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-tiered-high\"}\n", fp);
+                fclose(fp);
+            }
+
+            const char *steps_h[] = {
+                "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M562\"}}}"
+            };
+            const int idxs_h[] = {1};
+            bool m_h = agy_test_resolve_catalog_and_steps(
+                kCatalogJson, steps_h, idxs_h, 1u, dir, cid, "", "", false,
+                model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+            );
+            CHECK(m_h, "transcript helium fallback should match outbound catalog variant");
+            CHECK(strcmp(model, "gemini-helium") == 0 && strcmp(eff, "xhigh") == 0,
+                  "transcript helium fallback slug/effort mismatch");
+            CHECK(strcmp(send_raw, "MODEL_PLACEHOLDER_M559") == 0,
+                  "transcript helium outbound send raw mismatch");
+
+            const char *steps_hy[] = {
+                "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M530\"}}}"
+            };
+            const int idxs_hy[] = {5};
+            bool m_hy = agy_test_resolve_catalog_and_steps(
+                kCatalogJson, steps_hy, idxs_hy, 1u, dir, cid, "", "", false,
+                model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+            );
+            CHECK(m_hy, "transcript hydrogen fallback should match outbound catalog variant");
+            CHECK(strcmp(model, "gemini-4-hydrogen") == 0 && strcmp(eff, "high") == 0,
+                  "transcript hydrogen fallback slug/effort mismatch");
+            CHECK(strcmp(send_raw, "MODEL_PLACEHOLDER_M525") == 0,
+                  "transcript hydrogen outbound send raw mismatch");
+
+            /* Negative cache throttles fresh misses (< 2 s) and retries once expired (>= 2 s) */
+            bool hit_fresh = agy_test_tx_neg_cache_retry(
+                kCatalogJson, dir, cid, 1, "MODEL_PLACEHOLDER_M562", false,
+                model, sizeof(model), eff, sizeof(eff)
+            );
+            CHECK(!hit_fresh && model[0] == '\0',
+                  "fresh negative tx cache must throttle repeated disk reads");
+            bool hit_expired = agy_test_tx_neg_cache_retry(
+                kCatalogJson, dir, cid, 1, "MODEL_PLACEHOLDER_M562", true,
+                model, sizeof(model), eff, sizeof(eff)
+            );
+            CHECK(hit_expired && strcmp(model, "gemini-helium") == 0 && strcmp(eff, "xhigh") == 0,
+                  "expired negative tx cache must retry and resolve flushed transcript");
+
+            (void)remove(tfile);
+            (void)rmdir(p6);
+            (void)rmdir(p5);
+            (void)rmdir(p4);
+            (void)rmdir(p3);
+            (void)rmdir(p2);
+            (void)rmdir(p1);
+            (void)rmdir(dir);
+        }
+    }
+
+    /* 5. deprecatedModelReplacements resolves inbound AND upgrades outbound away from old enum */
+    {
+        const char *steps[] = {
+            "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M681\"}}}"
+        };
+        const int idxs[] = {3};
+        bool matched = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, steps, idxs, 1u, NULL, NULL, "", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(matched, "deprecatedModelReplacements should match canonical outbound variant");
+        CHECK(strcmp(model, "gemini-pro-orchestrator") == 0,
+              "deprecated enum M681 must map to gemini-pro-orchestrator");
+        CHECK(strcmp(send_raw, "MODEL_PLACEHOLDER_M667") == 0,
+              "deprecated enum M681 must never be re-emitted outbound (expected M667)");
+    }
+
+    /* 6. Newer explicit userConfig.planModel overrides older exec_model */
+    {
+        const char *steps[] = {
+            "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M535\"}}}",
+            "{\"type\":\"CORTEX_STEP_TYPE_USER_INPUT\",\"userInput\":{\"userConfig\":{\"plannerConfig\":{\"planModel\":\"MODEL_PLACEHOLDER_M532\"}}}}"
+        };
+        const int idxs[] = {10, 11};
+        bool matched = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, steps, idxs, 2u, NULL, NULL, "", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(matched && strcmp(model, "gemini-4-neon") == 0 && strcmp(eff, "high") == 0 &&
+              strcmp(send_raw, "MODEL_PLACEHOLDER_M532") == 0,
+              "newer explicit userConfig.planModel must take precedence");
+    }
+
+    /* 7. Dynamic groupedModels lookup works for new non-hardcoded models */
+    {
+        const char *steps[] = {
+            "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M777\"}}}"
+        };
+        const int idxs[] = {2};
+        bool matched = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, steps, idxs, 1u, NULL, NULL, "", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(matched && strcmp(model, "gemini-4-argon") == 0 && strcmp(eff, "high") == 0 &&
+              strcmp(send_raw, "MODEL_PLACEHOLDER_M777") == 0,
+              "dynamic groupedModels mapping failed");
+    }
+
+    /* 8. Legacy raw placeholder pref is normalized; completely unknown placeholder never leaks */
+    {
+        bool matched = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, NULL, NULL, 0u, NULL, NULL, "MODEL_PLACEHOLDER_M532", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(matched && strcmp(model, "gemini-4-neon") == 0 && strcmp(eff, "high") == 0 &&
+              strcmp(send_raw, "MODEL_PLACEHOLDER_M532") == 0,
+              "legacy raw placeholder pref normalization failed");
+
+        const char *steps_unk[] = {
+            "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M999\"}}}"
+        };
+        const int idxs_unk[] = {1};
+        bool m_unk = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, steps_unk, idxs_unk, 1u, NULL, NULL, "", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(!m_unk && model[0] == '\0' && send_raw[0] == '\0',
+              "unmapped MODEL_PLACEHOLDER_M999 must never leak raw placeholder");
+    }
+
+    /* 9. Stale unlisted M562 pref falls back to watch_model; -tiered & combined slugs resolve outbound; unknown non-enum slugs never leak */
+    {
+        const char *steps[] = {
+            "{\"type\":\"CORTEX_STEP_TYPE_USER_INPUT\",\"userInput\":{\"lastUserConfig\":{\"plannerConfig\":{\"planModel\":\"MODEL_PLACEHOLDER_M535\"}}}}",
+            "{\"type\":\"CORTEX_STEP_TYPE_PLANNER_RESPONSE\",\"metadata\":{\"modelUsage\":{\"model\":\"MODEL_PLACEHOLDER_M562\"}}}"
+        };
+        const int idxs[] = {487, 520};
+        bool matched = agy_test_resolve_catalog_and_steps(
+            kCatalogJson, steps, idxs, 2u, NULL, NULL, "MODEL_PLACEHOLDER_M562", "", false,
+            model, sizeof(model), eff, sizeof(eff), send_raw, sizeof(send_raw)
+        );
+        CHECK(matched && strcmp(model, "gemini-4-neon") == 0 && strcmp(eff, "xhigh") == 0 &&
+              strcmp(send_raw, "MODEL_PLACEHOLDER_M535") == 0,
+              "stale M562 pref must fall back to watch_model M535 outbound");
+
+        bool tiered_ok = agy_test_resolve_outbound(
+            kCatalogJson, "gemini-helium-tiered-xhigh", "", false, "", "",
+            send_raw, sizeof(send_raw)
+        );
+        CHECK(tiered_ok && strcmp(send_raw, "MODEL_PLACEHOLDER_M559") == 0,
+              "tiered helium xhigh pref must resolve outbound to MODEL_PLACEHOLDER_M559");
+
+        bool combined_ok = agy_test_resolve_outbound(
+            kCatalogJson, "gemini-4-neon-xhigh", "high", true, "", "",
+            send_raw, sizeof(send_raw)
+        );
+        CHECK(combined_ok && strcmp(send_raw, "MODEL_PLACEHOLDER_M532") == 0,
+              "combined neon slug with explicit effort override must resolve to M532");
+
+        bool unknown_slug_ok = agy_test_resolve_outbound(
+            kCatalogJson, "unknown-non-enum-slug", "", false, "", "",
+            send_raw, sizeof(send_raw)
+        );
+        CHECK(!unknown_slug_ok && send_raw[0] == '\0',
+              "unmapped non-placeholder slug must clear outbound raw_model");
+
+        bool unknown_falls_back = agy_test_resolve_outbound(
+            kCatalogJson, "unknown-non-enum-slug", "", false, "gemini-4-neon", "xhigh",
+            send_raw, sizeof(send_raw)
+        );
+        CHECK(unknown_falls_back && strcmp(send_raw, "MODEL_PLACEHOLDER_M535") == 0,
+              "unmapped pref slug must fall back to watch_model outbound");
+    }
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -2138,6 +2470,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_gui_snapshots_and_compact_ax);
     RUN_TEST(test_gui_http_304_409_and_wire);
     RUN_TEST(test_gui_ocr_core);
+    RUN_TEST(test_antigravity_model_resolution);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

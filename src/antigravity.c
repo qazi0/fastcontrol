@@ -38,6 +38,9 @@
 #define AGY_POLL_INTERVAL_MS          3000
 #define AGY_FLUSH_THROTTLE_MS         60u
 #define AGY_MODELS_TTL_MS             60000u
+#define AGY_MODELS_UNKNOWN_REFRESH_MS 15000u
+#define AGY_TX_MODEL_TAIL_BYTES       (131072u)
+#define AGY_TX_MODEL_NEG_TTL_MS       2000u
 #define AGY_MAX_THREADS               400u
 #define AGY_MAX_CMD_TITLE             800u
 #define AGY_MAX_CMD_OUTPUT            1500u
@@ -474,7 +477,33 @@ typedef struct AgyModelVariant {
     char base_slug[128];
     char base_name[128];
     char effort[24];
+    bool is_alias;
 } AgyModelVariant;
+
+typedef struct AgyGroupedModel {
+    char slug[128];
+    char name[128];
+    char desc[256];
+    char efforts[8][24];
+    size_t effort_count;
+} AgyGroupedModel;
+
+typedef struct AgyModelHint {
+    char exec_model[128];
+    int exec_step;
+    char plan_model[128];
+    int plan_step;
+    bool plan_is_explicit;
+} AgyModelHint;
+
+typedef struct AgyTxModelCache {
+    char raw_model[128];
+    int step_index;
+    char slug[128];
+    char effort[32];
+    uint64_t attempted_ms;
+    bool attempted;
+} AgyTxModelCache;
 
 typedef struct AgyStoredStep {
     int index;
@@ -654,6 +683,7 @@ typedef struct AgyWatch {
     int64_t ctx_max;
     char stream_model[128];
     char stream_effort[32];
+    AgyTxModelCache tx_model_cache;
     bool swarm_db_checked;
     char swarm_parent_id[128];
 
@@ -773,6 +803,7 @@ struct AntigravityManager {
     char *models_json;
     size_t models_len;
     uint64_t models_fetched_ms;
+    uint64_t models_unknown_refresh_ms;
     AgyModelVariant *model_variants;
     size_t model_variant_count;
 
@@ -1334,6 +1365,10 @@ static RelayStatus agy_rpc_unary_retry(
 
 /* --- Model catalog grouping & effort mapping (base slug + effort <-> raw Hub LS model) --- */
 
+static bool agy_is_placeholder_model(const char *s) {
+    return s != NULL && strncmp(s, "MODEL_PLACEHOLDER_", 18u) == 0;
+}
+
 static int agy_effort_rank(const char *effort) {
     if (!effort || effort[0] == '\0') return 0;
     if (strcmp(effort, "minimal") == 0) return 1;
@@ -1349,19 +1384,19 @@ static void agy_slugify_model_name(const char *name, char *out_slug, size_t out_
     if (!out_slug || out_cap == 0u) return;
     out_slug[0] = '\0';
     if (!name || name[0] == '\0') return;
-    if (strcasecmp(name, "Gemini Neon") == 0) {
+    if (strcasecmp(name, "Gemini Neon") == 0 || strcasecmp(name, "Gemini 4 Neon") == 0) {
         (void)snprintf(out_slug, out_cap, "gemini-4-neon");
         return;
     }
-    if (strcasecmp(name, "Gemini Carbon") == 0) {
+    if (strcasecmp(name, "Gemini Carbon") == 0 || strcasecmp(name, "Gemini 4 Carbon") == 0) {
         (void)snprintf(out_slug, out_cap, "gemini-4-carbon");
         return;
     }
-    if (strcasecmp(name, "Gemini Helium") == 0) {
+    if (strcasecmp(name, "Gemini Helium") == 0 || strcasecmp(name, "Gemini 4 Helium") == 0) {
         (void)snprintf(out_slug, out_cap, "gemini-helium");
         return;
     }
-    if (strcasecmp(name, "Gemini Hydrogen") == 0) {
+    if (strcasecmp(name, "Gemini Hydrogen") == 0 || strcasecmp(name, "Gemini 4 Hydrogen") == 0) {
         (void)snprintf(out_slug, out_cap, "gemini-4-hydrogen");
         return;
     }
@@ -1388,6 +1423,44 @@ static void agy_slugify_model_name(const char *name, char *out_slug, size_t out_
         o--;
     }
     out_slug[o] = '\0';
+}
+
+static void agy_split_model_effort_slug(
+    const char *slug,
+    char *out_base,
+    size_t base_cap,
+    char *out_effort,
+    size_t effort_cap
+) {
+    if (out_base && base_cap > 0u) out_base[0] = '\0';
+    if (out_effort && effort_cap > 0u) out_effort[0] = '\0';
+    if (!slug || slug[0] == '\0') {
+        return;
+    }
+    static const char *const kSuffixes[] = {
+        "-persistent", "-minimal", "-medium", "-xhigh", "-ultra", "-high", "-low", "-max"
+    };
+    size_t slen = strlen(slug);
+    size_t blen = slen;
+    for (size_t i = 0u; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); i++) {
+        size_t suflen = strlen(kSuffixes[i]);
+        if (slen > suflen && strcasecmp(slug + slen - suflen, kSuffixes[i]) == 0) {
+            blen = slen - suflen;
+            if (out_effort && effort_cap > 0u) {
+                (void)snprintf(out_effort, effort_cap, "%s", kSuffixes[i] + 1);
+            }
+            break;
+        }
+    }
+    /* Strip internal "-tiered" routing suffix (e.g. gemini-helium-tiered-xhigh -> gemini-helium) */
+    if (blen > 7u && strncasecmp(slug + blen - 7u, "-tiered", 7u) == 0) {
+        blen -= 7u;
+    }
+    if (out_base && base_cap > 0u) {
+        if (blen >= base_cap) blen = base_cap - 1u;
+        memcpy(out_base, slug, blen);
+        out_base[blen] = '\0';
+    }
 }
 
 static void agy_parse_model_label(
@@ -1455,9 +1528,290 @@ static void agy_parse_model_label(
     }
 }
 
+typedef struct AgyGroupedAlias {
+    char slug[128];
+    char display_name[128];
+} AgyGroupedAlias;
+
+static void agy_parse_model_catalog_doc(
+    yyjson_val *root,
+    AgyModelVariant **out_variants,
+    size_t *out_vcount,
+    AgyGroupedModel **out_groups,
+    size_t *out_gcount,
+    char *out_def_slug,
+    size_t def_slug_cap,
+    char *out_def_effort,
+    size_t def_effort_cap
+) {
+    if (out_variants) *out_variants = NULL;
+    if (out_vcount) *out_vcount = 0u;
+    if (out_groups) *out_groups = NULL;
+    if (out_gcount) *out_gcount = 0u;
+    if (out_def_slug && def_slug_cap > 0u) out_def_slug[0] = '\0';
+    if (out_def_effort && def_effort_cap > 0u) out_def_effort[0] = '\0';
+    if (!yyjson_is_obj(root)) {
+        return;
+    }
+
+    AgyModelVariant *variants = NULL;
+    size_t vcount = 0u;
+    size_t vcap = 0u;
+
+    AgyGroupedModel *groups = NULL;
+    size_t gcount = 0u;
+    size_t gcap = 0u;
+
+    /* Parse authoritative groupedModels (slug -> displayName) so new models map without hardcoding */
+    AgyGroupedAlias *galiases = NULL;
+    size_t gacount = 0u;
+    size_t gacap = 0u;
+    yyjson_val *gmodels = yyjson_obj_get(root, "groupedModels");
+    if (yyjson_is_obj(gmodels)) {
+        size_t gi = 0u, gmax = 0u;
+        yyjson_val *gk = NULL, *gv = NULL;
+        yyjson_obj_foreach(gmodels, gi, gmax, gk, gv) {
+            const char *gslug = yyjson_get_str(gk);
+            const char *gname = yyjson_is_obj(gv) ? agy_jstr(gv, "displayName") : "";
+            if (!gslug || gslug[0] == '\0' || gname[0] == '\0') {
+                continue;
+            }
+            if (gacount == gacap) {
+                size_t ncap = gacap > 0u ? gacap * 2u : 16u;
+                AgyGroupedAlias *ga = (AgyGroupedAlias *)realloc(galiases, ncap * sizeof(*galiases));
+                if (ga) {
+                    galiases = ga;
+                    gacap = ncap;
+                }
+            }
+            if (gacount < gacap) {
+                AgyGroupedAlias *a = &galiases[gacount++];
+                memset(a, 0, sizeof(*a));
+                (void)snprintf(a->slug, sizeof(a->slug), "%s", gslug);
+                (void)snprintf(a->display_name, sizeof(a->display_name), "%s", gname);
+            }
+        }
+    }
+
+    char def_raw[128] = "";
+    yyjson_val *def_cfg = yyjson_obj_get(root, "defaultOverrideModelConfig");
+    yyjson_val *def_moa = yyjson_obj_get(def_cfg, "modelOrAlias");
+    const char *dm = agy_jstr(def_moa, "model");
+    if (dm[0] != '\0') {
+        (void)snprintf(def_raw, sizeof(def_raw), "%s", dm);
+    }
+
+    yyjson_val *cfgs = yyjson_obj_get(root, "clientModelConfigs");
+    if (yyjson_is_arr(cfgs)) {
+        size_t i = 0u;
+        size_t max = 0u;
+        yyjson_val *mv = NULL;
+        yyjson_arr_foreach(cfgs, i, max, mv) {
+            const char *label = agy_jstr(mv, "label");
+            yyjson_val *moa = yyjson_obj_get(mv, "modelOrAlias");
+            const char *raw_id = agy_jstr(moa, "model");
+            if (raw_id[0] == '\0') {
+                raw_id = agy_jstr(moa, "alias");
+            }
+            if (raw_id[0] == '\0' || label[0] == '\0') {
+                continue;
+            }
+
+            char base_name[128];
+            char base_slug[128];
+            char eff[24];
+            agy_parse_model_label(
+                label, raw_id,
+                base_name, sizeof(base_name),
+                base_slug, sizeof(base_slug),
+                eff, sizeof(eff)
+            );
+            for (size_t ai = 0u; ai < gacount; ai++) {
+                if (strcasecmp(galiases[ai].display_name, base_name) == 0) {
+                    (void)snprintf(base_slug, sizeof(base_slug), "%s", galiases[ai].slug);
+                    break;
+                }
+            }
+
+            if (vcount == vcap) {
+                size_t ncap = vcap > 0u ? vcap * 2u : 32u;
+                AgyModelVariant *gv = (AgyModelVariant *)realloc(variants, ncap * sizeof(*variants));
+                if (gv) {
+                    variants = gv;
+                    vcap = ncap;
+                }
+            }
+            if (vcount < vcap) {
+                AgyModelVariant *v = &variants[vcount++];
+                memset(v, 0, sizeof(*v));
+                (void)snprintf(v->raw_model, sizeof(v->raw_model), "%s", raw_id);
+                (void)snprintf(v->base_slug, sizeof(v->base_slug), "%s", base_slug);
+                (void)snprintf(v->base_name, sizeof(v->base_name), "%s", base_name);
+                (void)snprintf(v->effort, sizeof(v->effort), "%s", eff);
+                v->is_alias = false;
+            }
+
+            if (out_groups) {
+                AgyGroupedModel *gm = NULL;
+                for (size_t gi = 0u; gi < gcount; gi++) {
+                    if (strcmp(groups[gi].slug, base_slug) == 0) {
+                        gm = &groups[gi];
+                        break;
+                    }
+                }
+                if (!gm) {
+                    if (gcount == gcap) {
+                        size_t ncap = gcap > 0u ? gcap * 2u : 16u;
+                        AgyGroupedModel *gg = (AgyGroupedModel *)realloc(groups, ncap * sizeof(*groups));
+                        if (gg) {
+                            groups = gg;
+                            gcap = ncap;
+                        }
+                    }
+                    if (gcount < gcap) {
+                        gm = &groups[gcount++];
+                        memset(gm, 0, sizeof(*gm));
+                        (void)snprintf(gm->slug, sizeof(gm->slug), "%s", base_slug);
+                        (void)snprintf(gm->name, sizeof(gm->name), "%s", base_name);
+                        const char *desc = agy_jstr(mv, "tagDescription");
+                        if (desc[0] != '\0') {
+                            (void)snprintf(gm->desc, sizeof(gm->desc), "%s", desc);
+                        }
+                    }
+                }
+                if (gm && eff[0] != '\0') {
+                    bool dup = false;
+                    for (size_t ei = 0u; ei < gm->effort_count; ei++) {
+                        if (strcmp(gm->efforts[ei], eff) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup && gm->effort_count < 8u) {
+                        (void)snprintf(gm->efforts[gm->effort_count++], 24u, "%s", eff);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Parse deprecatedModelReplacements (oldModelEnum -> newModelEnum / newModelId) as inbound aliases */
+    yyjson_val *depreps = yyjson_obj_get(root, "deprecatedModelReplacements");
+    if (yyjson_is_obj(depreps)) {
+        size_t di = 0u, dmax = 0u;
+        yyjson_val *dk = NULL, *dv = NULL;
+        yyjson_obj_foreach(depreps, di, dmax, dk, dv) {
+            (void)dk;
+            if (!yyjson_is_obj(dv)) {
+                continue;
+            }
+            const char *old_enum = agy_jstr(dv, "oldModelEnum");
+            const char *new_enum = agy_jstr(dv, "newModelEnum");
+            const char *new_id = agy_jstr(dv, "newModelId");
+            if (old_enum[0] == '\0') {
+                continue;
+            }
+
+            bool exists = false;
+            for (size_t vi = 0u; vi < vcount; vi++) {
+                if (strcmp(variants[vi].raw_model, old_enum) == 0) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (exists) {
+                continue;
+            }
+
+            char rep_slug[128] = "";
+            char rep_name[128] = "";
+            char rep_eff[24] = "";
+            if (new_enum[0] != '\0') {
+                for (size_t vi = 0u; vi < vcount; vi++) {
+                    if (!variants[vi].is_alias && strcmp(variants[vi].raw_model, new_enum) == 0) {
+                        (void)snprintf(rep_slug, sizeof(rep_slug), "%s", variants[vi].base_slug);
+                        (void)snprintf(rep_name, sizeof(rep_name), "%s", variants[vi].base_name);
+                        (void)snprintf(rep_eff, sizeof(rep_eff), "%s", variants[vi].effort);
+                        break;
+                    }
+                }
+            }
+            if (rep_slug[0] == '\0' && new_id[0] != '\0') {
+                agy_split_model_effort_slug(new_id, rep_slug, sizeof(rep_slug), rep_eff, sizeof(rep_eff));
+                for (size_t vi = 0u; vi < vcount; vi++) {
+                    if (!variants[vi].is_alias && strcmp(variants[vi].base_slug, rep_slug) == 0) {
+                        (void)snprintf(rep_name, sizeof(rep_name), "%s", variants[vi].base_name);
+                        break;
+                    }
+                }
+                if (rep_name[0] == '\0') {
+                    for (size_t ai = 0u; ai < gacount; ai++) {
+                        if (strcmp(galiases[ai].slug, rep_slug) == 0) {
+                            (void)snprintf(rep_name, sizeof(rep_name), "%s", galiases[ai].display_name);
+                            break;
+                        }
+                    }
+                }
+                if (rep_name[0] == '\0') {
+                    (void)snprintf(rep_name, sizeof(rep_name), "%s", rep_slug);
+                }
+            }
+            if (rep_slug[0] == '\0') {
+                continue;
+            }
+
+            if (vcount == vcap) {
+                size_t ncap = vcap > 0u ? vcap * 2u : 32u;
+                AgyModelVariant *gv = (AgyModelVariant *)realloc(variants, ncap * sizeof(*variants));
+                if (gv) {
+                    variants = gv;
+                    vcap = ncap;
+                }
+            }
+            if (vcount < vcap) {
+                AgyModelVariant *v = &variants[vcount++];
+                memset(v, 0, sizeof(*v));
+                (void)snprintf(v->raw_model, sizeof(v->raw_model), "%s", old_enum);
+                (void)snprintf(v->base_slug, sizeof(v->base_slug), "%s", rep_slug);
+                (void)snprintf(v->base_name, sizeof(v->base_name), "%s", rep_name);
+                (void)snprintf(v->effort, sizeof(v->effort), "%s", rep_eff);
+                v->is_alias = true;
+            }
+        }
+    }
+
+    if (def_raw[0] != '\0') {
+        for (size_t vi = 0u; vi < vcount; vi++) {
+            if (strcmp(variants[vi].raw_model, def_raw) == 0) {
+                if (out_def_slug && def_slug_cap > 0u) {
+                    (void)snprintf(out_def_slug, def_slug_cap, "%s", variants[vi].base_slug);
+                }
+                if (out_def_effort && def_effort_cap > 0u) {
+                    (void)snprintf(out_def_effort, def_effort_cap, "%s", variants[vi].effort);
+                }
+                break;
+            }
+        }
+    }
+
+    free(galiases);
+    if (out_variants) {
+        *out_variants = variants;
+        if (out_vcount) *out_vcount = vcount;
+    } else {
+        free(variants);
+    }
+    if (out_groups) {
+        *out_groups = groups;
+        if (out_gcount) *out_gcount = gcount;
+    } else {
+        free(groups);
+    }
+}
+
 static bool agy_refresh_model_catalog_sync(AntigravityManager *ag, char **out_json_copy, size_t *out_len_copy);
 
-static void agy_resolve_raw_to_canonical_locked(
+static bool agy_resolve_raw_to_canonical_locked(
     const AntigravityManager *ag,
     const char *raw_model,
     char *out_slug,
@@ -1466,78 +1820,233 @@ static void agy_resolve_raw_to_canonical_locked(
     size_t effort_cap
 ) {
     if (!raw_model || raw_model[0] == '\0') {
-        return;
+        return false;
     }
     for (size_t i = 0u; i < ag->model_variant_count; i++) {
         if (strcmp(ag->model_variants[i].raw_model, raw_model) == 0) {
             if (out_slug && slug_cap > 0u) {
                 (void)snprintf(out_slug, slug_cap, "%s", ag->model_variants[i].base_slug);
             }
-            if (out_effort && effort_cap > 0u) {
+            if (out_effort && effort_cap > 0u && ag->model_variants[i].effort[0] != '\0') {
                 (void)snprintf(out_effort, effort_cap, "%s", ag->model_variants[i].effort);
             }
-            return;
+            return true;
+        }
+    }
+    if (agy_is_placeholder_model(raw_model)) {
+        if (out_slug && slug_cap > 0u) {
+            (void)snprintf(out_slug, slug_cap, "%s", raw_model);
+        }
+        return false;
+    }
+
+    /* Non-placeholder slug or label: check direct catalog match, then split effort / -tiered suffix */
+    for (size_t i = 0u; i < ag->model_variant_count; i++) {
+        if (strcasecmp(ag->model_variants[i].base_slug, raw_model) == 0 ||
+            strcasecmp(ag->model_variants[i].base_name, raw_model) == 0) {
+            if (out_slug && slug_cap > 0u) {
+                (void)snprintf(out_slug, slug_cap, "%s", ag->model_variants[i].base_slug);
+            }
+            return true;
+        }
+    }
+
+    char base[128];
+    char split_eff[32];
+    agy_split_model_effort_slug(raw_model, base, sizeof(base), split_eff, sizeof(split_eff));
+    for (size_t i = 0u; i < ag->model_variant_count; i++) {
+        if (strcasecmp(ag->model_variants[i].base_slug, base) == 0 ||
+            strcasecmp(ag->model_variants[i].base_name, base) == 0) {
+            (void)snprintf(base, sizeof(base), "%s", ag->model_variants[i].base_slug);
+            break;
         }
     }
     if (out_slug && slug_cap > 0u) {
-        (void)snprintf(out_slug, slug_cap, "%s", raw_model);
+        (void)snprintf(out_slug, slug_cap, "%s", base);
+    }
+    if (out_effort && effort_cap > 0u && out_effort[0] == '\0' && split_eff[0] != '\0') {
+        (void)snprintf(out_effort, effort_cap, "%s", split_eff);
+    }
+    return true;
+}
+
+static bool agy_has_variant_locked(const AntigravityManager *ag, const char *raw_model) {
+    if (!ag || !raw_model || raw_model[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0u; i < ag->model_variant_count; i++) {
+        if (strcmp(ag->model_variants[i].raw_model, raw_model) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool agy_claim_catalog_refresh_locked(AntigravityManager *ag, bool when_empty_only) {
+    uint64_t now = monotonic_ms();
+    bool empty_cat = (ag->model_variant_count == 0u);
+    bool unknown_stale = (ag->models_unknown_refresh_ms == 0u ||
+                          (now >= ag->models_unknown_refresh_ms &&
+                           now - ag->models_unknown_refresh_ms >= AGY_MODELS_UNKNOWN_REFRESH_MS));
+    if (!unknown_stale) {
+        return false;
+    }
+    if (when_empty_only) {
+        if (!empty_cat) {
+            return false;
+        }
+        ag->models_unknown_refresh_ms = now;
+        return true;
+    }
+    bool fetched_stale = (ag->models_fetched_ms == 0u ||
+                          (now >= ag->models_fetched_ms &&
+                           now - ag->models_fetched_ms >= AGY_MODELS_UNKNOWN_REFRESH_MS));
+    if (empty_cat || fetched_stale) {
+        ag->models_unknown_refresh_ms = now;
+        return true;
+    }
+    return false;
+}
+
+static void agy_maybe_refresh_catalog_for_unknown(
+    AntigravityManager *ag,
+    const char *cand1,
+    const char *cand2,
+    bool allow_hub_refresh
+) {
+    if (!ag || !allow_hub_refresh) {
+        return;
+    }
+    bool need_refresh = false;
+    pthread_mutex_lock(&ag->mu);
+    bool unknown1 = agy_is_placeholder_model(cand1) && !agy_has_variant_locked(ag, cand1);
+    bool unknown2 = agy_is_placeholder_model(cand2) && !agy_has_variant_locked(ag, cand2);
+    if (unknown1 || unknown2) {
+        need_refresh = agy_claim_catalog_refresh_locked(ag, false);
+    }
+    pthread_mutex_unlock(&ag->mu);
+    if (need_refresh) {
+        (void)agy_refresh_model_catalog_sync(ag, NULL, NULL);
     }
 }
 
-static void agy_resolve_canonical_to_raw(
+static bool agy_match_non_alias_locked(
+    const AntigravityManager *ag,
+    const char *lookup,
+    const char *want_effort,
+    char *out_raw,
+    size_t out_cap
+) {
+    const char *fallback_match = NULL;
+    for (size_t i = 0u; i < ag->model_variant_count; i++) {
+        const AgyModelVariant *v = &ag->model_variants[i];
+        if (v->is_alias) {
+            continue;
+        }
+        if (strcmp(v->base_slug, lookup) == 0 || strcasecmp(v->base_name, lookup) == 0) {
+            if (!fallback_match) {
+                fallback_match = v->raw_model;
+            }
+            if (v->effort[0] == '\0' || strcasecmp(v->effort, want_effort) == 0) {
+                (void)snprintf(out_raw, out_cap, "%s", v->raw_model);
+                return true;
+            }
+        }
+    }
+    if (fallback_match) {
+        (void)snprintf(out_raw, out_cap, "%s", fallback_match);
+        return true;
+    }
+    return false;
+}
+
+static bool agy_resolve_canonical_to_raw(
     AntigravityManager *ag,
     const char *model_or_slug,
     const char *effort,
     char *out_raw,
     size_t out_cap
 ) {
-    if (!out_raw || out_cap == 0u) return;
+    if (!out_raw || out_cap == 0u) return false;
     out_raw[0] = '\0';
-    if (!ag || !model_or_slug || model_or_slug[0] == '\0') return;
+    if (!ag || !model_or_slug || model_or_slug[0] == '\0') return false;
 
     bool need_load = false;
-    pthread_mutex_lock(&ag->mu);
-    need_load = (ag->model_variant_count == 0u);
-    pthread_mutex_unlock(&ag->mu);
+    if (agy_hub_is_live(ag, false)) {
+        pthread_mutex_lock(&ag->mu);
+        need_load = agy_claim_catalog_refresh_locked(ag, true);
+        pthread_mutex_unlock(&ag->mu);
+    }
     if (need_load) {
         (void)agy_refresh_model_catalog_sync(ag, NULL, NULL);
     }
 
     const char *want_effort = (effort && effort[0] != '\0') ? effort : "high";
     pthread_mutex_lock(&ag->mu);
-    const char *fallback_match = NULL;
+    const char *lookup = model_or_slug;
     for (size_t i = 0u; i < ag->model_variant_count; i++) {
         const AgyModelVariant *v = &ag->model_variants[i];
-        if (strcmp(v->raw_model, model_or_slug) == 0) {
-            if (!effort || effort[0] == '\0' || strcmp(v->effort, effort) == 0) {
+        if (strcmp(v->raw_model, lookup) == 0) {
+            if (!v->is_alias && (!effort || effort[0] == '\0' || strcmp(v->effort, effort) == 0)) {
                 (void)snprintf(out_raw, out_cap, "%s", v->raw_model);
                 pthread_mutex_unlock(&ag->mu);
-                return;
+                return true;
             }
-            /* User slid effort while raw model was stored; match sibling in same base_slug. */
-            model_or_slug = v->base_slug;
+            /* Rewrite deprecated alias or effort-shifted raw model to its canonical base_slug */
+            if ((!effort || effort[0] == '\0') && v->effort[0] != '\0') {
+                want_effort = v->effort;
+            }
+            lookup = v->base_slug;
             break;
         }
     }
-    for (size_t i = 0u; i < ag->model_variant_count; i++) {
-        const AgyModelVariant *v = &ag->model_variants[i];
-        if (strcmp(v->base_slug, model_or_slug) == 0 || strcasecmp(v->base_name, model_or_slug) == 0) {
-            if (!fallback_match) {
-                fallback_match = v->raw_model;
-            }
-            if (v->effort[0] == '\0' || strcasecmp(v->effort, want_effort) == 0) {
-                (void)snprintf(out_raw, out_cap, "%s", v->raw_model);
+    if (agy_match_non_alias_locked(ag, lookup, want_effort, out_raw, out_cap)) {
+        pthread_mutex_unlock(&ag->mu);
+        return true;
+    }
+    if (!agy_is_placeholder_model(lookup)) {
+        char split_base[128];
+        char split_eff[32];
+        agy_split_model_effort_slug(lookup, split_base, sizeof(split_base), split_eff, sizeof(split_eff));
+        if (split_base[0] != '\0' && strcmp(split_base, lookup) != 0) {
+            const char *eff_use = (effort && effort[0] != '\0') ? effort :
+                                  (split_eff[0] != '\0' ? split_eff : "high");
+            if (agy_match_non_alias_locked(ag, split_base, eff_use, out_raw, out_cap)) {
                 pthread_mutex_unlock(&ag->mu);
-                return;
+                return true;
             }
         }
     }
-    if (fallback_match) {
-        (void)snprintf(out_raw, out_cap, "%s", fallback_match);
-    } else {
-        (void)snprintf(out_raw, out_cap, "%s", model_or_slug);
-    }
+    (void)snprintf(out_raw, out_cap, "%s", model_or_slug);
     pthread_mutex_unlock(&ag->mu);
+    return false;
+}
+
+static bool agy_resolve_outbound_model(
+    AntigravityManager *ag,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    const char *watch_model,
+    const char *watch_effort,
+    char *out_raw,
+    size_t out_cap
+) {
+    if (!out_raw || out_cap == 0u) return false;
+    out_raw[0] = '\0';
+    if (pref_model && pref_model[0] != '\0') {
+        if (!agy_resolve_canonical_to_raw(ag, pref_model, pref_effort, out_raw, out_cap)) {
+            out_raw[0] = '\0';
+        }
+    }
+    if (out_raw[0] == '\0' && watch_model && watch_model[0] != '\0' &&
+        !agy_is_placeholder_model(watch_model)) {
+        const char *eff_use = pref_has_effort ? pref_effort : watch_effort;
+        if (!agy_resolve_canonical_to_raw(ag, watch_model, eff_use, out_raw, out_cap)) {
+            out_raw[0] = '\0';
+        }
+    }
+    return out_raw[0] != '\0';
 }
 
 /* --- Persisted preferences (~/.fastcontrol/antigravity-state.json) --- */
@@ -1735,9 +2244,16 @@ static void agy_pref_update(
         (void)snprintf(p->id, sizeof(p->id), "%s", id);
         dirty = true;
     }
-    if (model && model[0] != '\0' && strcmp(p->model, model) != 0) {
-        (void)snprintf(p->model, sizeof(p->model), "%s", model);
-        dirty = true;
+    if (model && model[0] != '\0') {
+        char norm_model[128] = "";
+        char norm_eff[32] = "";
+        bool ok_m = agy_resolve_raw_to_canonical_locked(
+            ag, model, norm_model, sizeof(norm_model), norm_eff, sizeof(norm_eff)
+        );
+        if (ok_m && norm_model[0] != '\0' && strcmp(p->model, norm_model) != 0) {
+            (void)snprintf(p->model, sizeof(p->model), "%s", norm_model);
+            dirty = true;
+        }
     }
     if (has_effort) {
         const char *eff_val = effort ? effort : "";
@@ -1764,11 +2280,13 @@ static void agy_pref_get(
     size_t model_cap,
     char *out_effort,
     size_t effort_cap,
+    bool *out_has_effort,
     char *out_perm,
     size_t perm_cap
 ) {
     if (out_model && model_cap > 0u) out_model[0] = '\0';
     if (out_effort && effort_cap > 0u) out_effort[0] = '\0';
+    if (out_has_effort) *out_has_effort = false;
     if (out_perm && perm_cap > 0u) out_perm[0] = '\0';
     if (!ag || !id || id[0] == '\0') {
         return;
@@ -1781,6 +2299,9 @@ static void agy_pref_get(
             }
             if (out_effort && effort_cap > 0u) {
                 (void)snprintf(out_effort, effort_cap, "%s", ag->prefs[i].effort);
+            }
+            if (out_has_effort) {
+                *out_has_effort = ag->prefs[i].has_effort;
             }
             if (out_perm && perm_cap > 0u) {
                 (void)snprintf(out_perm, perm_cap, "%s", ag->prefs[i].permission_mode);
@@ -3075,11 +3596,17 @@ static void agy_convert_steps_to_view(
     char *out_req_method,
     size_t req_method_cap,
     char *out_req_cmd,
-    size_t req_cmd_cap
+    size_t req_cmd_cap,
+    AgyModelHint *out_model_hint
 ) {
     memset(out_meta, 0, sizeof(*out_meta));
     *out_turns = NULL;
     *out_turn_count = 0u;
+    if (out_model_hint) {
+        memset(out_model_hint, 0, sizeof(*out_model_hint));
+        out_model_hint->exec_step = -1;
+        out_model_hint->plan_step = -1;
+    }
     if (out_last_msg && last_msg_cap > 0u) {
         out_last_msg[0] = '\0';
     }
@@ -3145,15 +3672,21 @@ static void agy_convert_steps_to_view(
             completed_ms = created_ms;
         }
 
-        /* Track latest non-empty model in the step window when user has not overridden pref_model */
-        if ((!pref_model || pref_model[0] == '\0') && yyjson_is_obj(smeta)) {
+        /* Track latest non-empty model in the step window */
+        if (yyjson_is_obj(smeta)) {
             yyjson_val *mu = yyjson_obj_get(smeta, "modelUsage");
             const char *mname = agy_jstr(mu, "model");
             if (mname[0] == '\0') {
                 mname = agy_jstr(smeta, "generatorModel");
             }
             if (mname[0] != '\0') {
-                (void)snprintf(out_meta->model, sizeof(out_meta->model), "%s", mname);
+                if (!pref_model || pref_model[0] == '\0') {
+                    (void)snprintf(out_meta->model, sizeof(out_meta->model), "%s", mname);
+                }
+                if (out_model_hint) {
+                    (void)snprintf(out_model_hint->exec_model, sizeof(out_model_hint->exec_model), "%s", mname);
+                    out_model_hint->exec_step = ss->index;
+                }
             }
         }
 
@@ -3167,6 +3700,32 @@ static void agy_convert_steps_to_view(
         (void)snprintf(key_buf, sizeof(key_buf), "step-%d", ss->index);
 
         if (strcmp(stype, "CORTEX_STEP_TYPE_USER_INPUT") == 0) {
+            yyjson_val *ui_step = yyjson_obj_get(step, "userInput");
+            if (out_model_hint && yyjson_is_obj(ui_step)) {
+                yyjson_val *uc = yyjson_obj_get(ui_step, "userConfig");
+                yyjson_val *upc = yyjson_obj_get(uc, "plannerConfig");
+                const char *pm = agy_jstr(upc, "planModel");
+                if (pm[0] == '\0') {
+                    pm = agy_jstr(yyjson_obj_get(upc, "requestedModel"), "model");
+                }
+                if (pm[0] != '\0') {
+                    (void)snprintf(out_model_hint->plan_model, sizeof(out_model_hint->plan_model), "%s", pm);
+                    out_model_hint->plan_step = ss->index;
+                    out_model_hint->plan_is_explicit = true;
+                } else {
+                    yyjson_val *luc = yyjson_obj_get(ui_step, "lastUserConfig");
+                    yyjson_val *lpc = yyjson_obj_get(luc, "plannerConfig");
+                    const char *lpm = agy_jstr(lpc, "planModel");
+                    if (lpm[0] == '\0') {
+                        lpm = agy_jstr(yyjson_obj_get(lpc, "requestedModel"), "model");
+                    }
+                    if (lpm[0] != '\0') {
+                        (void)snprintf(out_model_hint->plan_model, sizeof(out_model_hint->plan_model), "%s", lpm);
+                        out_model_hint->plan_step = ss->index;
+                        out_model_hint->plan_is_explicit = false;
+                    }
+                }
+            }
             if (cur && cur->started_at > 0 && cur_last_ts >= cur->started_at) {
                 cur->duration_ms = cur_last_ts - cur->started_at;
             }
@@ -4128,42 +4687,6 @@ static bool agy_resolve_swarm_coord(
     return false;
 }
 
-static void agy_split_model_effort_slug(
-    const char *slug,
-    char *out_base,
-    size_t base_cap,
-    char *out_effort,
-    size_t effort_cap
-) {
-    if (out_base && base_cap > 0u) out_base[0] = '\0';
-    if (out_effort && effort_cap > 0u) out_effort[0] = '\0';
-    if (!slug || slug[0] == '\0') {
-        return;
-    }
-    static const char *const kSuffixes[] = {
-        "-persistent", "-minimal", "-medium", "-xhigh", "-ultra", "-high", "-low", "-max"
-    };
-    size_t slen = strlen(slug);
-    for (size_t i = 0u; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); i++) {
-        size_t suflen = strlen(kSuffixes[i]);
-        if (slen > suflen && strcasecmp(slug + slen - suflen, kSuffixes[i]) == 0) {
-            if (out_base && base_cap > 0u) {
-                size_t blen = slen - suflen;
-                if (blen >= base_cap) blen = base_cap - 1u;
-                memcpy(out_base, slug, blen);
-                out_base[blen] = '\0';
-            }
-            if (out_effort && effort_cap > 0u) {
-                (void)snprintf(out_effort, effort_cap, "%s", kSuffixes[i] + 1);
-            }
-            return;
-        }
-    }
-    if (out_base && base_cap > 0u) {
-        (void)snprintf(out_base, base_cap, "%s", slug);
-    }
-}
-
 static bool agy_is_drop_block_tag(const char *tag_upper) {
     static const char *const kDrop[] = {
         "ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE", "SYSTEM_MESSAGE",
@@ -5107,6 +5630,280 @@ static void agy_expand_truncated_jsonl(
     fclose(fp);
 }
 
+static bool agy_lookup_transcript_model(
+    const char *home_dir,
+    const char *id,
+    const char *app_dir_hint,
+    int target_step,
+    char *out_model,
+    size_t out_cap
+) {
+    if (out_model && out_cap > 0u) out_model[0] = '\0';
+    if (!home_dir || home_dir[0] == '\0' || !agy_valid_conv_id(id) || !out_model || out_cap == 0u) {
+        return false;
+    }
+    char tpath[PATH_MAX] = "";
+    char resolved_app[64] = "";
+    if (!agy_resolve_transcript_path(home_dir, id, app_dir_hint, tpath, sizeof(tpath),
+                                     resolved_app, sizeof(resolved_app))) {
+        return false;
+    }
+    struct stat st;
+    if (stat(tpath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        return false;
+    }
+    FILE *fp = fopen(tpath, "rb");
+    if (!fp) {
+        return false;
+    }
+    int64_t start_off = (int64_t)st.st_size - (int64_t)AGY_TX_MODEL_TAIL_BYTES;
+    if (start_off < 0) start_off = 0;
+    if (start_off > 0) {
+#ifdef _WIN32
+        if (_fseeki64(fp, start_off, SEEK_SET) != 0) {
+#else
+        if (fseeko(fp, (off_t)start_off, SEEK_SET) != 0) {
+#endif
+            fclose(fp);
+            return false;
+        }
+    }
+
+    char *lbuf = NULL;
+    size_t lcap = 0u;
+    if (start_off > 0 && getline(&lbuf, &lcap, fp) <= 0) {
+        free(lbuf);
+        fclose(fp);
+        return false;
+    }
+
+    char exact_model[128] = "";
+    char last_model[128] = "";
+    ssize_t rn = 0;
+    while ((rn = getline(&lbuf, &lcap, fp)) > 0) {
+        if ((size_t)rn > AGY_OFFLINE_MAX_LINE_BYTES) {
+            continue;
+        }
+        if (strstr(lbuf, "\"PLANNER_RESPONSE\"") == NULL || strstr(lbuf, "\"model\"") == NULL) {
+            continue;
+        }
+        const char *p = lbuf;
+        size_t len = (size_t)rn;
+        while (len > 0u && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; len--; }
+        while (len > 0u && (p[len - 1u] == ' ' || p[len - 1u] == '\t' || p[len - 1u] == '\r' || p[len - 1u] == '\n')) len--;
+        if (len < 2u || p[0] != '{') {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(p, len, 0);
+        if (!doc) {
+            continue;
+        }
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        if (strcmp(agy_jstr(root, "type"), "PLANNER_RESPONSE") == 0) {
+            const char *m = agy_jstr(root, "model");
+            if (m[0] != '\0') {
+                if (!agy_is_placeholder_model(m) || last_model[0] == '\0') {
+                    (void)snprintf(last_model, sizeof(last_model), "%s", m);
+                }
+                yyjson_val *siv = yyjson_obj_get(root, "step_index");
+                if (target_step >= 0 && yyjson_is_int(siv) && (int)yyjson_get_sint(siv) == target_step) {
+                    if (!agy_is_placeholder_model(m) || exact_model[0] == '\0') {
+                        (void)snprintf(exact_model, sizeof(exact_model), "%s", m);
+                    }
+                }
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    free(lbuf);
+    fclose(fp);
+
+    const char *pick = exact_model[0] != '\0' ? exact_model : last_model;
+    if (pick[0] != '\0') {
+        (void)snprintf(out_model, out_cap, "%s", pick);
+        return true;
+    }
+    return false;
+}
+
+static bool agy_normalize_model_for_publish(
+    AntigravityManager *ag,
+    const char *raw_model,
+    const char *raw_effort,
+    bool allow_hub_refresh,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap
+) {
+    if (out_model && model_cap > 0u) out_model[0] = '\0';
+    if (out_effort && effort_cap > 0u) {
+        (void)snprintf(out_effort, effort_cap, "%s", raw_effort ? raw_effort : "");
+    }
+    if (!ag || !raw_model || raw_model[0] == '\0') {
+        return false;
+    }
+    agy_maybe_refresh_catalog_for_unknown(ag, raw_model, NULL, allow_hub_refresh);
+
+    char slug[128] = "";
+    char eff[32] = "";
+    if (raw_effort && raw_effort[0] != '\0') {
+        (void)snprintf(eff, sizeof(eff), "%s", raw_effort);
+    }
+    pthread_mutex_lock(&ag->mu);
+    bool ok = agy_resolve_raw_to_canonical_locked(
+        ag, raw_model, slug, sizeof(slug), eff, sizeof(eff)
+    );
+    pthread_mutex_unlock(&ag->mu);
+    if (!ok || agy_is_placeholder_model(slug)) {
+        if (out_model && model_cap > 0u) out_model[0] = '\0';
+        return false;
+    }
+    if (out_model && model_cap > 0u) {
+        (void)snprintf(out_model, model_cap, "%s", slug);
+    }
+    if (out_effort && effort_cap > 0u && eff[0] != '\0') {
+        (void)snprintf(out_effort, effort_cap, "%s", eff);
+    }
+    return true;
+}
+
+static void agy_resolve_watch_model(
+    AntigravityManager *ag,
+    const char *home_dir,
+    const char *app_dir_hint,
+    const char *conv_id,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    const char *prev_stream_model,
+    const char *prev_stream_effort,
+    const AgyModelHint *hint,
+    bool allow_hub_refresh,
+    AgyTxModelCache *tx_cache,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap
+) {
+    if (out_model && model_cap > 0u) out_model[0] = '\0';
+    if (out_effort && effort_cap > 0u) out_effort[0] = '\0';
+    if (!ag || !out_model || model_cap == 0u) {
+        return;
+    }
+
+    /* 1. Explicit user preference override (normalized; skip if stale unmapped placeholder) */
+    if (pref_model && pref_model[0] != '\0') {
+        char pm_slug[128] = "";
+        char pm_eff[32] = "";
+        if (agy_normalize_model_for_publish(
+                ag, pref_model, "", allow_hub_refresh,
+                pm_slug, sizeof(pm_slug), pm_eff, sizeof(pm_eff))) {
+            (void)snprintf(out_model, model_cap, "%s", pm_slug);
+            if (out_effort && effort_cap > 0u) {
+                (void)snprintf(out_effort, effort_cap, "%s",
+                               pref_has_effort ? (pref_effort ? pref_effort : "") : pm_eff);
+            }
+            return;
+        }
+    }
+
+    const char *exec_raw = (hint && hint->exec_model[0] != '\0') ? hint->exec_model : "";
+    const char *plan_raw = (hint && hint->plan_model[0] != '\0') ? hint->plan_model : "";
+    int exec_step = hint ? hint->exec_step : -1;
+    int plan_step = hint ? hint->plan_step : -1;
+    bool plan_is_explicit = hint ? hint->plan_is_explicit : false;
+
+    agy_maybe_refresh_catalog_for_unknown(ag, exec_raw, plan_raw, allow_hub_refresh);
+
+    char exec_slug[128] = "";
+    char exec_eff[32] = "";
+    char plan_slug[128] = "";
+    char plan_eff[32] = "";
+    bool exec_ok = false;
+    bool plan_ok = false;
+
+    pthread_mutex_lock(&ag->mu);
+    if (exec_raw[0] != '\0') {
+        exec_ok = agy_resolve_raw_to_canonical_locked(
+            ag, exec_raw, exec_slug, sizeof(exec_slug), exec_eff, sizeof(exec_eff)
+        );
+    }
+    if (plan_raw[0] != '\0') {
+        plan_ok = agy_resolve_raw_to_canonical_locked(
+            ag, plan_raw, plan_slug, sizeof(plan_slug), plan_eff, sizeof(plan_eff)
+        );
+    }
+    pthread_mutex_unlock(&ag->mu);
+
+    char picked_slug[128] = "";
+    char picked_eff[32] = "";
+
+    if (plan_ok && plan_is_explicit && plan_step > exec_step) {
+        (void)snprintf(picked_slug, sizeof(picked_slug), "%s", plan_slug);
+        (void)snprintf(picked_eff, sizeof(picked_eff), "%s", plan_eff);
+    } else if (exec_ok) {
+        (void)snprintf(picked_slug, sizeof(picked_slug), "%s", exec_slug);
+        (void)snprintf(picked_eff, sizeof(picked_eff), "%s", exec_eff);
+    } else if (plan_ok) {
+        /* Unlisted internal execution enum (e.g. builtinAgent fallback M562): honor user's planModel */
+        (void)snprintf(picked_slug, sizeof(picked_slug), "%s", plan_slug);
+        (void)snprintf(picked_eff, sizeof(picked_eff), "%s", plan_eff);
+    } else if (exec_raw[0] != '\0') {
+        /* Unlisted enum with no planModel in step window: resolve via conversation transcript.jsonl */
+        uint64_t now_tx = monotonic_ms();
+        bool cache_same = (tx_cache != NULL &&
+                           tx_cache->attempted &&
+                           tx_cache->step_index == exec_step &&
+                           strcmp(tx_cache->raw_model, exec_raw) == 0);
+        bool cache_hit = cache_same &&
+                         (tx_cache->slug[0] != '\0' ||
+                          (now_tx >= tx_cache->attempted_ms &&
+                           now_tx - tx_cache->attempted_ms < AGY_TX_MODEL_NEG_TTL_MS));
+        if (cache_hit) {
+            (void)snprintf(picked_slug, sizeof(picked_slug), "%s", tx_cache->slug);
+            (void)snprintf(picked_eff, sizeof(picked_eff), "%s", tx_cache->effort);
+        } else {
+            char tx_raw[128] = "";
+            if (agy_lookup_transcript_model(home_dir, conv_id, app_dir_hint, exec_step,
+                                            tx_raw, sizeof(tx_raw))) {
+                (void)agy_normalize_model_for_publish(
+                    ag, tx_raw, "", false,
+                    picked_slug, sizeof(picked_slug), picked_eff, sizeof(picked_eff)
+                );
+            }
+            if (tx_cache != NULL) {
+                memset(tx_cache, 0, sizeof(*tx_cache));
+                (void)snprintf(tx_cache->raw_model, sizeof(tx_cache->raw_model), "%s", exec_raw);
+                tx_cache->step_index = exec_step;
+                (void)snprintf(tx_cache->slug, sizeof(tx_cache->slug), "%s", picked_slug);
+                (void)snprintf(tx_cache->effort, sizeof(tx_cache->effort), "%s", picked_eff);
+                tx_cache->attempted_ms = monotonic_ms();
+                tx_cache->attempted = true;
+            }
+        }
+    }
+
+    if (picked_slug[0] == '\0' && prev_stream_model && prev_stream_model[0] != '\0' &&
+        !agy_is_placeholder_model(prev_stream_model)) {
+        (void)agy_normalize_model_for_publish(
+            ag, prev_stream_model, prev_stream_effort ? prev_stream_effort : "", false,
+            picked_slug, sizeof(picked_slug), picked_eff, sizeof(picked_eff)
+        );
+    }
+
+    if (!agy_is_placeholder_model(picked_slug)) {
+        (void)snprintf(out_model, model_cap, "%s", picked_slug);
+    }
+    if (out_effort && effort_cap > 0u) {
+        if (pref_has_effort) {
+            (void)snprintf(out_effort, effort_cap, "%s", pref_effort ? pref_effort : "");
+        } else {
+            (void)snprintf(out_effort, effort_cap, "%s", picked_eff);
+        }
+    }
+}
+
 static bool agy_read_offline_transcript(
     AntigravityManager *ag,
     const char *id,
@@ -5153,7 +5950,9 @@ static bool agy_read_offline_transcript(
     }
 
     char pref_model[128], pref_effort[32], pref_perm[32];
-    agy_pref_get(ag, id, pref_model, sizeof(pref_model), pref_effort, sizeof(pref_effort), pref_perm, sizeof(pref_perm));
+    bool pref_has_effort = false;
+    agy_pref_get(ag, id, pref_model, sizeof(pref_model), pref_effort, sizeof(pref_effort),
+                 &pref_has_effort, pref_perm, sizeof(pref_perm));
     (void)snprintf(out_meta->permission_mode, sizeof(out_meta->permission_mode), "%s",
                    pref_perm[0] ? pref_perm : "default");
 
@@ -5623,10 +6422,28 @@ static bool agy_read_offline_transcript(
         (void)snprintf(out_meta->title, sizeof(out_meta->title), "Antigravity Conversation");
     }
 
+    bool hub_live_model = agy_hub_is_live(ag, false);
+    char tx_model[128];
+    char tx_effort[32];
+    (void)snprintf(tx_model, sizeof(tx_model), "%s", out_meta->model);
+    (void)snprintf(tx_effort, sizeof(tx_effort), "%s", out_meta->effort);
+
+    bool model_resolved = false;
     if (pref_model[0] != '\0') {
-        (void)snprintf(out_meta->model, sizeof(out_meta->model), "%s", pref_model);
+        model_resolved = agy_normalize_model_for_publish(
+            ag, pref_model, pref_has_effort ? pref_effort : "", hub_live_model,
+            out_meta->model, sizeof(out_meta->model),
+            out_meta->effort, sizeof(out_meta->effort)
+        );
     }
-    if (pref_effort[0] != '\0') {
+    if (!model_resolved) {
+        (void)agy_normalize_model_for_publish(
+            ag, tx_model, tx_effort, hub_live_model,
+            out_meta->model, sizeof(out_meta->model),
+            out_meta->effort, sizeof(out_meta->effort)
+        );
+    }
+    if (pref_has_effort) {
         (void)snprintf(out_meta->effort, sizeof(out_meta->effort), "%s", pref_effort);
     }
     out_meta->has_older = has_older;
@@ -5705,7 +6522,7 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
     /* Snapshot thread metadata outside w->mu to obey strict lock order ag->mu -> w->mu */
     pthread_mutex_lock(&ag->mu);
     (void)snprintf(home_copy, sizeof(home_copy), "%s", ag->home_dir);
-    need_catalog = (ag->model_variant_count == 0u);
+    need_catalog = agy_claim_catalog_refresh_locked(ag, true);
     for (size_t i = 0u; i < ag->thread_count; i++) {
         if (strcmp(ag->threads[i].id, w->id) == 0) {
             (void)snprintf(title_hint, sizeof(title_hint), "%s", ag->threads[i].title);
@@ -5800,32 +6617,41 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
     char req_method[64];
     char req_cmd[512];
 
+    AgyModelHint model_hint;
     agy_convert_steps_to_view(
         w, title_hint, cwd_hint, pref_model,
         &meta, &turns, &turn_count,
         last_msg, sizeof(last_msg),
         last_err, sizeof(last_err),
         &req_step, req_method, sizeof(req_method),
-        req_cmd, sizeof(req_cmd)
+        req_cmd, sizeof(req_cmd),
+        &model_hint
     );
 
-    /* Normalize raw Hub LS model enum (e.g. MODEL_PLACEHOLDER_M535) -> canonical slug + effort */
-    char raw_m[128];
-    (void)snprintf(raw_m, sizeof(raw_m), "%s", meta.model);
+    /* Normalize raw Hub LS model enum (e.g. MODEL_PLACEHOLDER_M535 / unlisted M562) -> canonical slug + effort */
+    char prev_stream_model[128];
+    char prev_stream_effort[32];
+    char app_dir_copy[64];
+    AgyTxModelCache tx_cache = w->tx_model_cache;
+    (void)snprintf(prev_stream_model, sizeof(prev_stream_model), "%s", w->stream_model);
+    (void)snprintf(prev_stream_effort, sizeof(prev_stream_effort), "%s", w->stream_effort);
+    (void)snprintf(app_dir_copy, sizeof(app_dir_copy), "%s", w->app_data_dir);
     pthread_mutex_unlock(&w->mu);
-    pthread_mutex_lock(&ag->mu);
-    if (raw_m[0] != '\0') {
-        agy_resolve_raw_to_canonical_locked(
-            ag, raw_m, meta.model, sizeof(meta.model), meta.effort, sizeof(meta.effort)
-        );
-    }
-    pthread_mutex_unlock(&ag->mu);
+
+    agy_resolve_watch_model(
+        ag, home_copy, app_dir_copy, w->id,
+        pref_model, pref_effort, pref_has_effort,
+        prev_stream_model, prev_stream_effort,
+        &model_hint, true, &tx_cache,
+        meta.model, sizeof(meta.model),
+        meta.effort, sizeof(meta.effort)
+    );
+
     pthread_mutex_lock(&w->mu);
-    if (pref_has_effort) {
-        (void)snprintf(meta.effort, sizeof(meta.effort), "%s", pref_effort);
-    }
+    w->tx_model_cache = tx_cache;
     if (meta.model[0] != '\0') {
         (void)snprintf(w->stream_model, sizeof(w->stream_model), "%s", meta.model);
+        (void)snprintf(w->stream_effort, sizeof(w->stream_effort), "%s", meta.effort);
     }
     (void)snprintf(meta.permission_mode, sizeof(meta.permission_mode), "%s",
                    pref_perm[0] ? pref_perm : "default");
@@ -7568,7 +8394,7 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
         if (w->attention) {
             t->attention = true;
         }
-        if (w->stream_model[0] != '\0' && t->model[0] == '\0') {
+        if (w->stream_model[0] != '\0' && !agy_is_placeholder_model(w->stream_model) && t->model[0] == '\0') {
             (void)snprintf(t->model, sizeof(t->model), "%s", w->stream_model);
         }
         pthread_mutex_unlock(&w->mu);
@@ -8988,6 +9814,7 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
     char cwd_hint[PATH_MAX] = "";
     char pref_model[128] = "";
     char pref_effort[32] = "";
+    bool pref_has_effort = false;
     char pref_perm[32] = "";
 
     pthread_mutex_lock(&ag->mu);
@@ -9003,6 +9830,7 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
         if (strcmp(ag->prefs[i].id, w->id) == 0) {
             (void)snprintf(pref_model, sizeof(pref_model), "%s", ag->prefs[i].model);
             (void)snprintf(pref_effort, sizeof(pref_effort), "%s", ag->prefs[i].effort);
+            pref_has_effort = ag->prefs[i].has_effort;
             (void)snprintf(pref_perm, sizeof(pref_perm), "%s", ag->prefs[i].permission_mode);
             break;
         }
@@ -9011,6 +9839,8 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
 
     char effective_cwd[PATH_MAX] = "";
     char cached_swarm_parent[128] = "";
+    char acp_stream_model[128] = "";
+    char acp_stream_effort[32] = "";
     bool need_db_swarm = false;
     AgyCommand *acp_cmds_copy = NULL;
     size_t acp_cmds_n = 0u;
@@ -9019,6 +9849,8 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
     (void)snprintf(effective_cwd, sizeof(effective_cwd), "%s",
                    w->cwd_hint[0] ? w->cwd_hint : cwd_hint);
     (void)snprintf(cached_swarm_parent, sizeof(cached_swarm_parent), "%s", w->swarm_parent_id);
+    (void)snprintf(acp_stream_model, sizeof(acp_stream_model), "%s", w->stream_model);
+    (void)snprintf(acp_stream_effort, sizeof(acp_stream_effort), "%s", w->stream_effort);
     need_db_swarm = (w->is_subagent && !w->swarm_db_checked);
     if (w->acp_command_count > 0u && w->acp_commands) {
         acp_cmds_copy = (AgyCommand *)calloc(w->acp_command_count, sizeof(AgyCommand));
@@ -9062,6 +9894,29 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
     char ev_text[320] = "";
     char ev_cwd[PATH_MAX] = "";
 
+    char resolved_acp_model[128] = "";
+    char resolved_acp_effort[32] = "";
+    {
+        bool hub_live_acp = agy_hub_is_live(ag, false);
+        const char *cand_m = acp_stream_model[0] ? acp_stream_model : pref_model;
+        const char *cand_e = acp_stream_effort[0] ? acp_stream_effort : pref_effort;
+        bool ok_m = agy_normalize_model_for_publish(
+            ag, cand_m, cand_e, hub_live_acp,
+            resolved_acp_model, sizeof(resolved_acp_model),
+            resolved_acp_effort, sizeof(resolved_acp_effort)
+        );
+        if (!ok_m && acp_stream_model[0] != '\0' && pref_model[0] != '\0') {
+            (void)agy_normalize_model_for_publish(
+                ag, pref_model, pref_has_effort ? pref_effort : cand_e, hub_live_acp,
+                resolved_acp_model, sizeof(resolved_acp_model),
+                resolved_acp_effort, sizeof(resolved_acp_effort)
+            );
+        }
+        if (pref_has_effort && acp_stream_effort[0] == '\0') {
+            (void)snprintf(resolved_acp_effort, sizeof(resolved_acp_effort), "%s", pref_effort);
+        }
+    }
+
     pthread_mutex_lock(&w->mu);
     bool prev_running = w->pub_running;
     bool prev_attention = w->attention;
@@ -9073,10 +9928,12 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
     (void)snprintf(meta.title, sizeof(meta.title), "%s",
                    w->title_hint[0] ? w->title_hint : (title_hint[0] ? title_hint : "Antigravity Conversation"));
     (void)snprintf(meta.cwd, sizeof(meta.cwd), "%s", effective_cwd);
-    (void)snprintf(meta.model, sizeof(meta.model), "%s",
-                   w->stream_model[0] ? w->stream_model : pref_model);
-    (void)snprintf(meta.effort, sizeof(meta.effort), "%s",
-                   w->stream_effort[0] ? w->stream_effort : pref_effort);
+    (void)snprintf(meta.model, sizeof(meta.model), "%s", resolved_acp_model);
+    (void)snprintf(meta.effort, sizeof(meta.effort), "%s", resolved_acp_effort);
+    if (resolved_acp_model[0] != '\0') {
+        (void)snprintf(w->stream_model, sizeof(w->stream_model), "%s", resolved_acp_model);
+        (void)snprintf(w->stream_effort, sizeof(w->stream_effort), "%s", resolved_acp_effort);
+    }
     (void)snprintf(meta.permission_mode, sizeof(meta.permission_mode), "%s",
                    w->acp_permission_mode[0] ? w->acp_permission_mode : (pref_perm[0] ? pref_perm : "default"));
     (void)snprintf(meta.mode, sizeof(meta.mode), "%s",
@@ -10327,7 +11184,8 @@ static bool agy_acp_ensure_session(
     }
 
     char pref_model[128], pref_effort[32], pref_perm[32];
-    agy_pref_get(ag, id, pref_model, sizeof(pref_model), pref_effort, sizeof(pref_effort), pref_perm, sizeof(pref_perm));
+    agy_pref_get(ag, id, pref_model, sizeof(pref_model), pref_effort, sizeof(pref_effort),
+                 NULL, pref_perm, sizeof(pref_perm));
     bool skip_perm = (strcmp(pref_perm, "full-access") == 0);
 
     AgyWatch *w = agy_watch_get_or_create_mode(
@@ -11240,14 +12098,6 @@ typedef struct AgyAsyncOp {
     size_t raw_len;
 } AgyAsyncOp;
 
-typedef struct AgyGroupedModel {
-    char slug[128];
-    char name[128];
-    char desc[256];
-    char efforts[8][24];
-    size_t effort_count;
-} AgyGroupedModel;
-
 static bool agy_refresh_model_catalog_sync(AntigravityManager *ag, char **out_json_copy, size_t *out_len_copy) {
     if (out_json_copy) *out_json_copy = NULL;
     if (out_len_copy) *out_len_copy = 0u;
@@ -11271,115 +12121,23 @@ static bool agy_refresh_model_catalog_sync(AntigravityManager *ag, char **out_js
 
     AgyModelVariant *variants = NULL;
     size_t vcount = 0u;
-    size_t vcap = 0u;
 
     AgyGroupedModel *groups = NULL;
     size_t gcount = 0u;
-    size_t gcap = 0u;
 
-    char def_raw[128] = "";
     char def_slug[128] = "";
     char def_effort[24] = "";
 
     if (st == STATUS_OK && resp.body && resp.body_len > 0u) {
         yyjson_doc *doc = yyjson_read(resp.body, resp.body_len, 0);
         if (doc) {
-            yyjson_val *root = yyjson_doc_get_root(doc);
-            yyjson_val *def_cfg = yyjson_obj_get(root, "defaultOverrideModelConfig");
-            yyjson_val *def_moa = yyjson_obj_get(def_cfg, "modelOrAlias");
-            const char *dm = agy_jstr(def_moa, "model");
-            if (dm[0] != '\0') {
-                (void)snprintf(def_raw, sizeof(def_raw), "%s", dm);
-            }
-
-            yyjson_val *cfgs = yyjson_obj_get(root, "clientModelConfigs");
-            if (yyjson_is_arr(cfgs)) {
-                size_t i = 0u;
-                size_t max = 0u;
-                yyjson_val *mv = NULL;
-                yyjson_arr_foreach(cfgs, i, max, mv) {
-                    const char *label = agy_jstr(mv, "label");
-                    yyjson_val *moa = yyjson_obj_get(mv, "modelOrAlias");
-                    const char *raw_id = agy_jstr(moa, "model");
-                    if (raw_id[0] == '\0') {
-                        raw_id = agy_jstr(moa, "alias");
-                    }
-                    if (raw_id[0] == '\0' || label[0] == '\0') {
-                        continue;
-                    }
-
-                    char base_name[128];
-                    char base_slug[128];
-                    char eff[24];
-                    agy_parse_model_label(
-                        label, raw_id,
-                        base_name, sizeof(base_name),
-                        base_slug, sizeof(base_slug),
-                        eff, sizeof(eff)
-                    );
-
-                    if (vcount == vcap) {
-                        size_t ncap = vcap > 0u ? vcap * 2u : 32u;
-                        AgyModelVariant *gv = (AgyModelVariant *)realloc(variants, ncap * sizeof(*variants));
-                        if (gv) {
-                            variants = gv;
-                            vcap = ncap;
-                        }
-                    }
-                    if (vcount < vcap) {
-                        AgyModelVariant *v = &variants[vcount++];
-                        memset(v, 0, sizeof(*v));
-                        (void)snprintf(v->raw_model, sizeof(v->raw_model), "%s", raw_id);
-                        (void)snprintf(v->base_slug, sizeof(v->base_slug), "%s", base_slug);
-                        (void)snprintf(v->base_name, sizeof(v->base_name), "%s", base_name);
-                        (void)snprintf(v->effort, sizeof(v->effort), "%s", eff);
-                    }
-                    if (def_raw[0] != '\0' && strcmp(raw_id, def_raw) == 0) {
-                        (void)snprintf(def_slug, sizeof(def_slug), "%s", base_slug);
-                        (void)snprintf(def_effort, sizeof(def_effort), "%s", eff);
-                    }
-
-                    AgyGroupedModel *gm = NULL;
-                    for (size_t gi = 0u; gi < gcount; gi++) {
-                        if (strcmp(groups[gi].slug, base_slug) == 0) {
-                            gm = &groups[gi];
-                            break;
-                        }
-                    }
-                    if (!gm) {
-                        if (gcount == gcap) {
-                            size_t ncap = gcap > 0u ? gcap * 2u : 16u;
-                            AgyGroupedModel *gg = (AgyGroupedModel *)realloc(groups, ncap * sizeof(*groups));
-                            if (gg) {
-                                groups = gg;
-                                gcap = ncap;
-                            }
-                        }
-                        if (gcount < gcap) {
-                            gm = &groups[gcount++];
-                            memset(gm, 0, sizeof(*gm));
-                            (void)snprintf(gm->slug, sizeof(gm->slug), "%s", base_slug);
-                            (void)snprintf(gm->name, sizeof(gm->name), "%s", base_name);
-                            const char *desc = agy_jstr(mv, "tagDescription");
-                            if (desc[0] != '\0') {
-                                (void)snprintf(gm->desc, sizeof(gm->desc), "%s", desc);
-                            }
-                        }
-                    }
-                    if (gm && eff[0] != '\0') {
-                        bool dup = false;
-                        for (size_t ei = 0u; ei < gm->effort_count; ei++) {
-                            if (strcmp(gm->efforts[ei], eff) == 0) {
-                                dup = true;
-                                break;
-                            }
-                        }
-                        if (!dup && gm->effort_count < 8u) {
-                            (void)snprintf(gm->efforts[gm->effort_count++], 24u, "%s", eff);
-                        }
-                    }
-                }
-            }
+            agy_parse_model_catalog_doc(
+                yyjson_doc_get_root(doc),
+                &variants, &vcount,
+                &groups, &gcount,
+                def_slug, sizeof(def_slug),
+                def_effort, sizeof(def_effort)
+            );
             yyjson_doc_free(doc);
         }
     } else if (resp.err_msg[0] != '\0') {
@@ -13706,10 +14464,17 @@ static void agy_handle_send_op(AntigravityManager *ag, Client *client, yyjson_va
 
     /* Route to lazy agy ACP fallback ONLY if Desktop Hub LS is closed (or session is already ACP) */
     bool is_acp_watch = false;
+    char watch_model[128] = "";
+    char watch_effort[32] = "";
     pthread_mutex_lock(&ag->mu);
     for (size_t i = 0u; i < ag->watch_count; i++) {
-        if (strcmp(ag->watches[i]->id, id) == 0 && ag->watches[i]->watch_mode == AGY_WATCH_ACP) {
-            is_acp_watch = true;
+        if (strcmp(ag->watches[i]->id, id) == 0) {
+            AgyWatch *ww = ag->watches[i];
+            pthread_mutex_lock(&ww->mu);
+            is_acp_watch = (ww->watch_mode == AGY_WATCH_ACP);
+            (void)snprintf(watch_model, sizeof(watch_model), "%s", ww->stream_model);
+            (void)snprintf(watch_effort, sizeof(watch_effort), "%s", ww->stream_effort);
+            pthread_mutex_unlock(&ww->mu);
             break;
         }
     }
@@ -13722,12 +14487,16 @@ static void agy_handle_send_op(AntigravityManager *ag, Client *client, yyjson_va
 
     char model[128];
     char effort[32];
+    bool pref_has_effort = false;
     char perm_mode[32];
-    agy_pref_get(ag, id, model, sizeof(model), effort, sizeof(effort), perm_mode, sizeof(perm_mode));
+    agy_pref_get(ag, id, model, sizeof(model), effort, sizeof(effort),
+                 &pref_has_effort, perm_mode, sizeof(perm_mode));
     char raw_model[128] = "";
-    if (model[0] != '\0') {
-        agy_resolve_canonical_to_raw(ag, model, effort, raw_model, sizeof(raw_model));
-    }
+    (void)agy_resolve_outbound_model(
+        ag, model, effort, pref_has_effort,
+        watch_model, watch_effort,
+        raw_model, sizeof(raw_model)
+    );
 
     size_t plen = 0u;
     char *payload = agy_build_send_payload(
@@ -13851,8 +14620,9 @@ static void agy_handle_new_op(AntigravityManager *ag, Client *client, yyjson_val
     const char *perm_mode = agy_jstr(root, "permissionMode");
     const char *title = agy_jstr(root, "title");
     char raw_model[128] = "";
-    if (model[0] != '\0') {
-        agy_resolve_canonical_to_raw(ag, model, effort, raw_model, sizeof(raw_model));
+    if (model[0] != '\0' &&
+        !agy_resolve_canonical_to_raw(ag, model, effort, raw_model, sizeof(raw_model))) {
+        raw_model[0] = '\0';
     }
     const char *img_ptrs[12];
     const char *file_ptrs[12];
@@ -14353,10 +15123,17 @@ static void agy_handle_compact_op(AntigravityManager *ag, Client *client, const 
         return;
     }
     bool is_acp_watch = false;
+    char watch_model[128] = "";
+    char watch_effort[32] = "";
     pthread_mutex_lock(&ag->mu);
     for (size_t i = 0u; i < ag->watch_count; i++) {
-        if (strcmp(ag->watches[i]->id, id) == 0 && ag->watches[i]->watch_mode == AGY_WATCH_ACP) {
-            is_acp_watch = true;
+        if (strcmp(ag->watches[i]->id, id) == 0) {
+            AgyWatch *ww = ag->watches[i];
+            pthread_mutex_lock(&ww->mu);
+            is_acp_watch = (ww->watch_mode == AGY_WATCH_ACP);
+            (void)snprintf(watch_model, sizeof(watch_model), "%s", ww->stream_model);
+            (void)snprintf(watch_effort, sizeof(watch_effort), "%s", ww->stream_effort);
+            pthread_mutex_unlock(&ww->mu);
             break;
         }
     }
@@ -14367,12 +15144,16 @@ static void agy_handle_compact_op(AntigravityManager *ag, Client *client, const 
     }
     char model[128];
     char effort[32];
+    bool pref_has_effort = false;
     char perm_mode[32];
-    agy_pref_get(ag, id, model, sizeof(model), effort, sizeof(effort), perm_mode, sizeof(perm_mode));
+    agy_pref_get(ag, id, model, sizeof(model), effort, sizeof(effort),
+                 &pref_has_effort, perm_mode, sizeof(perm_mode));
     char raw_model[128] = "";
-    if (model[0] != '\0') {
-        agy_resolve_canonical_to_raw(ag, model, effort, raw_model, sizeof(raw_model));
-    }
+    (void)agy_resolve_outbound_model(
+        ag, model, effort, pref_has_effort,
+        watch_model, watch_effort,
+        raw_model, sizeof(raw_model)
+    );
 
     size_t plen = 0u;
     char *payload = agy_build_send_payload(
@@ -14535,7 +15316,7 @@ static void agy_handle_diff_unwatched_op(AntigravityManager *ag, Client *client,
                         AgyTurn *turns = NULL;
                         size_t tcount = 0u;
                         agy_convert_steps_to_view(&tmp_w, NULL, NULL, NULL, &meta, &turns, &tcount,
-                                                  NULL, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u);
+                                                  NULL, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, NULL);
                         agy_extract_turns_diff(turns, tcount, key, &diff_all);
                         agy_meta_free(&meta);
                         for (size_t ti = 0u; ti < tcount; ti++) {
@@ -15769,7 +16550,7 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
             if (target) {
                 pthread_mutex_lock(&target->mu);
                 tmode = target->watch_mode;
-                if (model[0] == '\0' && has_effort) {
+                if (model[0] == '\0' && has_effort && !agy_is_placeholder_model(target->stream_model)) {
                     (void)snprintf(inherited_model, sizeof(inherited_model), "%s", target->stream_model);
                 }
                 pthread_mutex_unlock(&target->mu);
@@ -15817,7 +16598,7 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
                 AgyTurn *turns = NULL;
                 size_t tcount = 0u;
                 agy_convert_steps_to_view(target, NULL, NULL, NULL, &meta, &turns, &tcount,
-                                          NULL, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u);
+                                          NULL, 0u, NULL, 0u, NULL, NULL, 0u, NULL, 0u, NULL);
                 pthread_mutex_unlock(&target->mu);
                 agy_extract_turns_diff(turns, tcount, key, &diff_all);
                 agy_meta_free(&meta);
@@ -15859,4 +16640,302 @@ bool antigravity_handle_ws(AntigravityManager *ag, Client *client, const char *o
     }
 
     return false;
+}
+
+/* --- Test hooks (unit tests only; no network calls) --- */
+
+void agy_test_split_model_effort_slug(
+    const char *slug,
+    char *out_base,
+    size_t base_cap,
+    char *out_effort,
+    size_t effort_cap
+);
+void agy_test_parse_model_label(
+    const char *label,
+    const char *raw_model,
+    char *out_base_name,
+    size_t name_cap,
+    char *out_base_slug,
+    size_t slug_cap,
+    char *out_effort,
+    size_t effort_cap
+);
+bool agy_test_resolve_catalog_and_steps(
+    const char *catalog_json,
+    const char *const *step_jsons,
+    const int *step_indices,
+    size_t step_count,
+    const char *home_dir,
+    const char *conv_id,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap,
+    char *out_send_raw,
+    size_t send_raw_cap
+);
+
+void agy_test_split_model_effort_slug(
+    const char *slug,
+    char *out_base,
+    size_t base_cap,
+    char *out_effort,
+    size_t effort_cap
+) {
+    agy_split_model_effort_slug(slug, out_base, base_cap, out_effort, effort_cap);
+}
+
+void agy_test_parse_model_label(
+    const char *label,
+    const char *raw_model,
+    char *out_base_name,
+    size_t name_cap,
+    char *out_base_slug,
+    size_t slug_cap,
+    char *out_effort,
+    size_t effort_cap
+) {
+    agy_parse_model_label(
+        label, raw_model,
+        out_base_name, name_cap,
+        out_base_slug, slug_cap,
+        out_effort, effort_cap
+    );
+}
+
+bool agy_test_resolve_catalog_and_steps(
+    const char *catalog_json,
+    const char *const *step_jsons,
+    const int *step_indices,
+    size_t step_count,
+    const char *home_dir,
+    const char *conv_id,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap,
+    char *out_send_raw,
+    size_t send_raw_cap
+) {
+    if (out_model && model_cap > 0u) out_model[0] = '\0';
+    if (out_effort && effort_cap > 0u) out_effort[0] = '\0';
+    if (out_send_raw && send_raw_cap > 0u) out_send_raw[0] = '\0';
+
+    AntigravityManager *ag = (AntigravityManager *)calloc(1u, sizeof(*ag));
+    if (!ag) {
+        return false;
+    }
+    pthread_mutex_init(&ag->mu, NULL);
+    if (home_dir) {
+        (void)snprintf(ag->home_dir, sizeof(ag->home_dir), "%s", home_dir);
+    }
+
+    if (catalog_json && catalog_json[0] != '\0') {
+        yyjson_doc *cdoc = yyjson_read(catalog_json, strlen(catalog_json), 0);
+        if (cdoc) {
+            agy_parse_model_catalog_doc(
+                yyjson_doc_get_root(cdoc),
+                &ag->model_variants, &ag->model_variant_count,
+                NULL, NULL,
+                NULL, 0u,
+                NULL, 0u
+            );
+            yyjson_doc_free(cdoc);
+        }
+    }
+
+    AgyWatch tmp_w;
+    memset(&tmp_w, 0, sizeof(tmp_w));
+    tmp_w.ag = ag;
+    if (conv_id) {
+        (void)snprintf(tmp_w.id, sizeof(tmp_w.id), "%s", conv_id);
+    }
+    for (size_t i = 0u; i < step_count; i++) {
+        if (!step_jsons || !step_jsons[i]) {
+            continue;
+        }
+        yyjson_doc *sdoc = yyjson_read(step_jsons[i], strlen(step_jsons[i]), 0);
+        if (sdoc) {
+            int idx = step_indices ? step_indices[i] : (int)i;
+            agy_watch_upsert_step_locked(&tmp_w, idx, yyjson_doc_get_root(sdoc));
+            yyjson_doc_free(sdoc);
+        }
+    }
+
+    AgyMeta meta;
+    AgyTurn *turns = NULL;
+    size_t tcount = 0u;
+    AgyModelHint hint;
+    agy_convert_steps_to_view(
+        &tmp_w, NULL, NULL, pref_model,
+        &meta, &turns, &tcount,
+        NULL, 0u, NULL, 0u,
+        NULL, NULL, 0u, NULL, 0u,
+        &hint
+    );
+
+    AgyTxModelCache tx_cache;
+    memset(&tx_cache, 0, sizeof(tx_cache));
+    agy_resolve_watch_model(
+        ag, home_dir ? home_dir : "", "antigravity", conv_id ? conv_id : "",
+        pref_model ? pref_model : "", pref_effort ? pref_effort : "", pref_has_effort,
+        "", "", &hint, false, &tx_cache,
+        meta.model, sizeof(meta.model),
+        meta.effort, sizeof(meta.effort)
+    );
+
+    if (out_model && model_cap > 0u) {
+        (void)snprintf(out_model, model_cap, "%s", meta.model);
+    }
+    if (out_effort && effort_cap > 0u) {
+        (void)snprintf(out_effort, effort_cap, "%s", meta.effort);
+    }
+    bool send_matched = false;
+    if (out_send_raw && send_raw_cap > 0u) {
+        send_matched = agy_resolve_outbound_model(
+            ag,
+            pref_model ? pref_model : "",
+            pref_effort ? pref_effort : "",
+            pref_has_effort,
+            meta.model,
+            meta.effort,
+            out_send_raw,
+            send_raw_cap
+        );
+    }
+
+    agy_meta_free(&meta);
+    for (size_t i = 0u; i < tcount; i++) {
+        agy_turn_free(&turns[i]);
+    }
+    free(turns);
+    agy_watch_free_steps(&tmp_w);
+    free(ag->model_variants);
+    pthread_mutex_destroy(&ag->mu);
+    free(ag);
+    return send_matched;
+}
+
+bool agy_test_resolve_outbound(
+    const char *catalog_json,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    const char *watch_model,
+    const char *watch_effort,
+    char *out_raw,
+    size_t out_cap
+);
+
+bool agy_test_resolve_outbound(
+    const char *catalog_json,
+    const char *pref_model,
+    const char *pref_effort,
+    bool pref_has_effort,
+    const char *watch_model,
+    const char *watch_effort,
+    char *out_raw,
+    size_t out_cap
+) {
+    if (out_raw && out_cap > 0u) out_raw[0] = '\0';
+    AntigravityManager *ag = (AntigravityManager *)calloc(1u, sizeof(*ag));
+    if (!ag) {
+        return false;
+    }
+    pthread_mutex_init(&ag->mu, NULL);
+    if (catalog_json && catalog_json[0] != '\0') {
+        yyjson_doc *cdoc = yyjson_read(catalog_json, strlen(catalog_json), 0);
+        if (cdoc) {
+            agy_parse_model_catalog_doc(
+                yyjson_doc_get_root(cdoc),
+                &ag->model_variants, &ag->model_variant_count,
+                NULL, NULL, NULL, 0u, NULL, 0u
+            );
+            yyjson_doc_free(cdoc);
+        }
+    }
+    bool ok = agy_resolve_outbound_model(
+        ag, pref_model, pref_effort, pref_has_effort,
+        watch_model, watch_effort, out_raw, out_cap
+    );
+    free(ag->model_variants);
+    pthread_mutex_destroy(&ag->mu);
+    free(ag);
+    return ok;
+}
+
+bool agy_test_tx_neg_cache_retry(
+    const char *catalog_json,
+    const char *home_dir,
+    const char *conv_id,
+    int step_idx,
+    const char *exec_raw,
+    bool expired_neg,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap
+);
+
+bool agy_test_tx_neg_cache_retry(
+    const char *catalog_json,
+    const char *home_dir,
+    const char *conv_id,
+    int step_idx,
+    const char *exec_raw,
+    bool expired_neg,
+    char *out_model,
+    size_t model_cap,
+    char *out_effort,
+    size_t effort_cap
+) {
+    if (out_model && model_cap > 0u) out_model[0] = '\0';
+    if (out_effort && effort_cap > 0u) out_effort[0] = '\0';
+    AntigravityManager *ag = (AntigravityManager *)calloc(1u, sizeof(*ag));
+    if (!ag) {
+        return false;
+    }
+    pthread_mutex_init(&ag->mu, NULL);
+    if (catalog_json && catalog_json[0] != '\0') {
+        yyjson_doc *cdoc = yyjson_read(catalog_json, strlen(catalog_json), 0);
+        if (cdoc) {
+            agy_parse_model_catalog_doc(
+                yyjson_doc_get_root(cdoc),
+                &ag->model_variants, &ag->model_variant_count,
+                NULL, NULL, NULL, 0u, NULL, 0u
+            );
+            yyjson_doc_free(cdoc);
+        }
+    }
+    AgyModelHint hint;
+    memset(&hint, 0, sizeof(hint));
+    (void)snprintf(hint.exec_model, sizeof(hint.exec_model), "%s", exec_raw ? exec_raw : "");
+    hint.exec_step = step_idx;
+    hint.plan_step = -1;
+
+    AgyTxModelCache cache;
+    memset(&cache, 0, sizeof(cache));
+    (void)snprintf(cache.raw_model, sizeof(cache.raw_model), "%s", exec_raw ? exec_raw : "");
+    cache.step_index = step_idx;
+    cache.attempted = true;
+    uint64_t now = monotonic_ms();
+    cache.attempted_ms = expired_neg ? (now > AGY_TX_MODEL_NEG_TTL_MS ? now - AGY_TX_MODEL_NEG_TTL_MS - 1u : 0u) : now;
+
+    agy_resolve_watch_model(
+        ag, home_dir ? home_dir : "", "antigravity", conv_id ? conv_id : "",
+        "", "", false, "", "", &hint, false, &cache,
+        out_model, model_cap, out_effort, effort_cap
+    );
+    bool resolved = (out_model && out_model[0] != '\0');
+    free(ag->model_variants);
+    pthread_mutex_destroy(&ag->mu);
+    free(ag);
+    return resolved;
 }

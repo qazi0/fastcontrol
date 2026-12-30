@@ -289,4 +289,45 @@ class RemoteKeyboardInputTest {
         assertEquals(350L, BACKSPACE_REPEAT_INITIAL_DELAY_MS)
         assertEquals(55L, BACKSPACE_REPEAT_INTERVAL_MS)
     }
+
+    @Test
+    fun latchedPasteChordRoutesToAndroidClipboardPasteAndClearsLatch() {
+        val macEvents = ArrayList<Emitted>()
+        var macPasteCount = 0
+        val macDispatcher = RemoteInputDispatcher(
+            hostPlatformProvider = { "darwin" },
+            onSendKey = { code, mods -> macEvents.add(Emitted.Key(code, mods)) },
+            onSendText = { text -> macEvents.add(Emitted.Text(text)) },
+            onPasteShortcut = { macPasteCount++ },
+        )
+
+        macDispatcher.toggleLatch(MdConstants.MOD_CMD)
+        macDispatcher.dispatchText("v")
+        assertEquals(1, macPasteCount)
+        assertEquals(0, macDispatcher.latchedModifiers)
+        assertTrue(macEvents.isEmpty())
+
+        // Cmd+Shift+V preserves the shift-modified key chord without hijacking Paste Without Formatting.
+        macDispatcher.toggleLatch(MdConstants.MOD_CMD)
+        macDispatcher.toggleLatch(MdConstants.MOD_SHIFT)
+        macDispatcher.dispatchText("v")
+        assertEquals(1, macPasteCount)
+        assertEquals(0, macDispatcher.latchedModifiers)
+        assertEquals(
+            listOf(Emitted.Key(MacKeyMap.KVK_ANSI_V, MdConstants.MOD_CMD or MdConstants.MOD_SHIFT)),
+            macEvents,
+        )
+
+        var winPasteCount = 0
+        val winDispatcher = RemoteInputDispatcher(
+            hostPlatformProvider = { "windows" },
+            onSendKey = { _, _ -> },
+            onSendText = { _ -> },
+            onPasteShortcut = { winPasteCount++ },
+        )
+        winDispatcher.toggleLatch(MdConstants.MOD_CTRL)
+        winDispatcher.dispatchText("V")
+        assertEquals(1, winPasteCount)
+        assertEquals(0, winDispatcher.latchedModifiers)
+    }
 }
