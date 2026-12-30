@@ -11,9 +11,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MD_FEC_TX_RING_SHARDS    4096u
+#define MD_FEC_TX_RING_SHARDS    8192u
 #define MD_FEC_RX_SLOTS          8u
-#define MD_FEC_RX_MAX_PARITY     900u
+#define MD_FEC_RX_MAX_PARITY     2400u
 #define MD_FEC_DISCARD_HIST      16u
 
 #define MD_REL_WINDOW            32u

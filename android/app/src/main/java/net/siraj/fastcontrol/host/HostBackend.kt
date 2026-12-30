@@ -9,10 +9,10 @@ internal enum class HostCaptureMode(val wireCode: Int, val jsonValue: String) {
 }
 
 internal data class HostStreamRequest(
-    val maxWidth: Int = 1080,
-    val maxHeight: Int = 2400,
+    val maxWidth: Int = 0,
+    val maxHeight: Int = 0,
     val targetFps: Int = 120,
-    val bitrateBps: Int = 16_000_000,
+    val bitrateBps: Int = 40_000_000,
     val codec: Int = MdConstants.CODEC_H264,
     val streamAudio: Boolean = false,
 )

@@ -16,6 +16,7 @@ import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -132,23 +133,48 @@ internal class Tier2MediaProjectionBackend(
             mainHandler,
         )
 
-        val (encW, encH) = fitAspectBoundingBox(displayWidth, displayHeight, request.maxWidth, request.maxHeight)
         val wantHevc = request.codec == MdConstants.CODEC_HEVC
-        val configured: Pair<MediaCodec, Int>? = if (wantHevc) {
-            configureEncoder(MediaFormat.MIMETYPE_VIDEO_HEVC, encW, encH, request.targetFps, request.bitrateBps)
-                ?.let { it to MdConstants.CODEC_HEVC }
-                ?: configureEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH, request.targetFps, request.bitrateBps)
-                    ?.let { it to MdConstants.CODEC_H264 }
+        val configured: ConfiguredEncoder? = if (wantHevc) {
+            configureEncoderForDisplay(
+                MediaFormat.MIMETYPE_VIDEO_HEVC,
+                MdConstants.CODEC_HEVC,
+                displayWidth,
+                displayHeight,
+                request.maxWidth,
+                request.maxHeight,
+                request.targetFps,
+                request.bitrateBps,
+            ) ?: configureEncoderForDisplay(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                MdConstants.CODEC_H264,
+                displayWidth,
+                displayHeight,
+                request.maxWidth,
+                request.maxHeight,
+                request.targetFps,
+                request.bitrateBps,
+            )
         } else {
-            configureEncoder(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH, request.targetFps, request.bitrateBps)
-                ?.let { it to MdConstants.CODEC_H264 }
+            configureEncoderForDisplay(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                MdConstants.CODEC_H264,
+                displayWidth,
+                displayHeight,
+                request.maxWidth,
+                request.maxHeight,
+                request.targetFps,
+                request.bitrateBps,
+            )
         }
         if (configured == null) {
             runCatching { projection.stop() }
             onRequireMediaProjectionFgs(false)
             return false
         }
-        val (encoder, actualCodecId) = configured
+        val encoder = configured.codec
+        val actualCodecId = configured.codecId
+        val encW = configured.width
+        val encH = configured.height
         activeCodec = actualCodecId
 
         val surface = encoder.createInputSurface()
@@ -251,7 +277,7 @@ internal class Tier2MediaProjectionBackend(
         val enc = codec ?: return
         if (!running.get()) return
         val params = Bundle().apply {
-            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrateBps.coerceIn(500_000, 50_000_000))
+            putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrateBps.coerceIn(500_000, 65_000_000))
         }
         runCatching { enc.setParameters(params) }
     }
@@ -391,9 +417,114 @@ internal class Tier2MediaProjectionBackend(
         }
     }
 
+    private data class ConfiguredEncoder(
+        val codec: MediaCodec,
+        val codecId: Int,
+        val width: Int,
+        val height: Int,
+    )
+
+    private fun queryHardwareEncoderCaps(mime: String): MediaCodecInfo.VideoCapabilities? {
+        return runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            var bestCaps: MediaCodecInfo.VideoCapabilities? = null
+            var bestScore = -1
+            for (info in list) {
+                if (!info.isEncoder) continue
+                if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated && !info.isSoftwareOnly
+                } else {
+                    val n = info.name.lowercase()
+                    !n.startsWith("omx.google.") && !n.startsWith("c2.android.")
+                }
+                val caps = runCatching { info.getCapabilitiesForType(mime).videoCapabilities }.getOrNull() ?: continue
+                val score = if (isHw) 100 else 10
+                if (score > bestScore) {
+                    bestScore = score
+                    bestCaps = caps
+                }
+            }
+            bestCaps
+        }.getOrNull()
+    }
+
+    private fun configureEncoderForDisplay(
+        mime: String,
+        codecId: Int,
+        srcW: Int,
+        srcH: Int,
+        reqMaxW: Int,
+        reqMaxH: Int,
+        fps: Int,
+        bitrateBps: Int,
+    ): ConfiguredEncoder? {
+        val caps = queryHardwareEncoderCaps(mime)
+        val alignW = (caps?.widthAlignment ?: 2).coerceIn(2, 64)
+        val alignH = (caps?.heightAlignment ?: 2).coerceIn(2, 64)
+        val capUpperW = caps?.supportedWidths?.upper ?: 0
+        val capUpperH = caps?.supportedHeights?.upper ?: 0
+        val (hwMaxW, hwMaxH) = if (caps != null && capUpperW > 0 && capUpperH > 0) {
+            if (srcH > srcW) {
+                val alignedSrcW = alignDown(srcW, alignW)
+                val alignedSrcH = alignDown(srcH, alignH)
+                if (runCatching { caps.isSizeSupported(alignedSrcW, alignedSrcH) }.getOrDefault(false)) {
+                    alignedSrcW to alignedSrcH
+                } else {
+                    val hCap = capUpperH
+                    val wCap = runCatching { caps.getSupportedWidthsFor(hCap).upper }
+                        .getOrNull()
+                        ?.coerceIn(alignW, capUpperW)
+                        ?: capUpperW
+                    wCap to hCap
+                }
+            } else {
+                val wCap = capUpperW
+                val hCap = if (runCatching { caps.isSizeSupported(wCap, capUpperH) }.getOrDefault(false)) {
+                    capUpperH
+                } else {
+                    runCatching { caps.getSupportedHeightsFor(wCap).upper }
+                        .getOrNull()
+                        ?.coerceIn(alignH, capUpperH)
+                        ?: capUpperH
+                }
+                wCap to hCap
+            }
+        } else {
+            capUpperW to capUpperH
+        }
+        val (baseW, baseH) = fitAspectBoundingBox(
+            srcW = srcW,
+            srcH = srcH,
+            maxW = reqMaxW,
+            maxH = reqMaxH,
+            hwMaxW = hwMaxW,
+            hwMaxH = hwMaxH,
+            widthAlign = alignW,
+            heightAlign = alignH,
+        )
+        val maxBitrate = caps?.bitrateRange?.upper?.coerceIn(1_000_000, 65_000_000) ?: 65_000_000
+        val clampedBitrate = bitrateBps.coerceIn(500_000, maxBitrate)
+        val scales = doubleArrayOf(1.0, 0.85, 0.75, 0.625, 0.5)
+        for (scale in scales) {
+            val tryW = alignDown((baseW * scale).toInt(), alignW).coerceAtLeast(256)
+            val tryH = alignDown((baseH * scale).toInt(), alignH).coerceAtLeast(256)
+            if (caps != null && scale < 1.0 &&
+                !runCatching { caps.isSizeSupported(tryW, tryH) }.getOrDefault(true)
+            ) {
+                continue
+            }
+            val enc = configureEncoder(mime, tryW, tryH, fps, clampedBitrate)
+            if (enc != null) {
+                return ConfiguredEncoder(enc, codecId, tryW, tryH)
+            }
+        }
+        return null
+    }
+
     private fun configureEncoder(mime: String, width: Int, height: Int, fps: Int, bitrateBps: Int): MediaCodec? {
         val safeFps = fps.coerceIn(15, 120)
-        val safeBitrate = bitrateBps.coerceIn(1_000_000, 35_000_000)
+        val safeBitrate = bitrateBps.coerceIn(500_000, 65_000_000)
         for (tryLowLatency in listOf(true, false)) {
             val enc = runCatching { MediaCodec.createEncoderByType(mime) }.getOrNull() ?: return null
             try {
@@ -599,18 +730,59 @@ internal class Tier2MediaProjectionBackend(
     companion object {
         private const val TAG = "FastControlTier2"
 
+        internal fun alignDown(value: Int, align: Int): Int {
+            val a = align.coerceAtLeast(2)
+            return (value / a) * a
+        }
+
         /**
-         * Preserves native portrait/landscape orientation inside [maxWidth] x [maxHeight],
-         * aligned to 8-pixel encoder boundaries (keeps native 1080x2400 exact).
+         * Preserves native portrait/landscape orientation.
+         * - When [maxW] <= 0 && [maxH] <= 0 ("Native"), captures full native physical display
+         *   pixels bounded ONLY by hardware encoder capabilities ([hwMaxW], [hwMaxH]) when > 0.
+         * - When [maxW] > 0 or [maxH] > 0, fits cleanly inside the requested bounding box
+         *   (and hardware bounds when > 0) without upscaling past native pixels.
          */
-        internal fun fitAspectBoundingBox(srcW: Int, srcH: Int, maxW: Int, maxH: Int): Pair<Int, Int> {
-            val sw = srcW.coerceAtLeast(256)
-            val sh = srcH.coerceAtLeast(256)
-            val maxEdge = maxOf(maxW, maxH).coerceIn(640, 2560)
-            val srcMax = maxOf(sw, sh)
-            val scale = if (srcMax > maxEdge) maxEdge.toDouble() / srcMax.toDouble() else 1.0
-            val outW = (((sw * scale).toInt() + 4) / 8 * 8).coerceIn(256, 2560)
-            val outH = (((sh * scale).toInt() + 4) / 8 * 8).coerceIn(256, 2560)
+        internal fun fitAspectBoundingBox(
+            srcW: Int,
+            srcH: Int,
+            maxW: Int,
+            maxH: Int,
+            hwMaxW: Int = 0,
+            hwMaxH: Int = 0,
+            widthAlign: Int = 2,
+            heightAlign: Int = 2,
+        ): Pair<Int, Int> {
+            val sw = srcW.coerceAtLeast(64)
+            val sh = srcH.coerceAtLeast(64)
+            val aW = widthAlign.coerceAtLeast(2)
+            val aH = heightAlign.coerceAtLeast(2)
+
+            var scale = 1.0
+            if (maxW > 0 && maxH > 0) {
+                // Orientation-aware requested bounding box (matches ShellVideoEncoder):
+                // e.g. landscape 1920x1080 cap on portrait 1080x2400 -> 864x1920 (not 486x1080).
+                val reqW = if (sw >= sh) maxOf(maxW, maxH) else minOf(maxW, maxH)
+                val reqH = if (sw >= sh) minOf(maxW, maxH) else maxOf(maxW, maxH)
+                if (sw > reqW) scale = minOf(scale, reqW.toDouble() / sw.toDouble())
+                if (sh > reqH) scale = minOf(scale, reqH.toDouble() / sh.toDouble())
+            } else {
+                if (maxW > 0 && sw > maxW) {
+                    scale = minOf(scale, maxW.toDouble() / sw.toDouble())
+                }
+                if (maxH > 0 && sh > maxH) {
+                    scale = minOf(scale, maxH.toDouble() / sh.toDouble())
+                }
+            }
+            if (hwMaxW > 0 && sw * scale > hwMaxW) {
+                scale = minOf(scale, hwMaxW.toDouble() / sw.toDouble())
+            }
+            if (hwMaxH > 0 && sh * scale > hwMaxH) {
+                scale = minOf(scale, hwMaxH.toDouble() / sh.toDouble())
+            }
+            val rawW = (sw * scale).toInt()
+            val rawH = (sh * scale).toInt()
+            val outW = alignDown(rawW, aW).coerceAtLeast(aW)
+            val outH = alignDown(rawH, aH).coerceAtLeast(aH)
             return outW to outH
         }
     }

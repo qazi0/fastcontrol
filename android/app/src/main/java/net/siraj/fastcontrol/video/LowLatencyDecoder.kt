@@ -722,7 +722,10 @@ private class AndroidMediaCodecBackend(
             // high KEY_OPERATING_RATE (240) so Qualcomm CCodec accepts and keeps Venus clocks high.
             if (includeLowLatencyKeys) {
                 setInteger(MediaFormat.KEY_OPERATING_RATE, 240)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(width * height * 3 / 2, 2 * 1024 * 1024))
+                val maxInput = (width.toLong() * height.toLong() * 3L / 2L)
+                    .coerceIn(4L * 1024L * 1024L, 32L * 1024L * 1024L)
+                    .toInt()
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInput)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
@@ -945,6 +948,81 @@ class LowLatencyDecoder(
 
     companion object {
         private const val TARGET_FRAME_BUDGET_NS = 8_333_333L
+
+        /**
+         * Resolves a real supported landscape upper bound from VideoCapabilities.
+         * Dual-orientation 4K decoders (such as Qualcomm Snapdragon) report supportedWidths.upper == 4096
+         * AND supportedHeights.upper == 4096 even though 4096x4096 is unsupported and the real
+         * paired landscape ceiling via getSupportedHeightsFor(4096).upper is 2160.
+         */
+        internal fun resolveSupportedDecoderUpperBound(
+            rawMaxW: Int,
+            rawMaxH: Int,
+            isRawPairSupported: Boolean,
+            supportedMaxHeightForMaxW: Int?,
+        ): Pair<Int, Int>? {
+            if (rawMaxW <= 0 || rawMaxH <= 0) return null
+            val resolvedH = if (isRawPairSupported) {
+                rawMaxH
+            } else {
+                supportedMaxHeightForMaxW?.coerceIn(1, rawMaxH) ?: rawMaxH
+            }
+            return rawMaxW to resolvedH
+        }
+
+        /**
+         * Queries the best hardware MediaCodec decoder's real supported landscape width/height
+         * VideoCapabilities upper bound for [codecType], or returns null when unavailable.
+         */
+        fun queryMaxHardwareDecoderSize(codecType: Int): Pair<Int, Int>? {
+            val mime = if (codecType == MdConstants.CODEC_H264) {
+                MediaFormat.MIMETYPE_VIDEO_AVC
+            } else {
+                MediaFormat.MIMETYPE_VIDEO_HEVC
+            }
+            return runCatching {
+                val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                var bestSize: Pair<Int, Int>? = null
+                var bestScore = -1
+                for (info in list) {
+                    if (info.isEncoder) continue
+                    if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+                    val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        info.isHardwareAccelerated && !info.isSoftwareOnly
+                    } else {
+                        val n = info.name.lowercase()
+                        !n.startsWith("omx.google.") && !n.startsWith("c2.android.")
+                    }
+                    val vcaps = runCatching { info.getCapabilitiesForType(mime).videoCapabilities }.getOrNull()
+                        ?: continue
+                    val rawMaxW = vcaps.supportedWidths?.upper ?: continue
+                    val rawMaxH = vcaps.supportedHeights?.upper ?: continue
+                    val rawSupported = runCatching { vcaps.isSizeSupported(rawMaxW, rawMaxH) }.getOrDefault(false)
+                    val pairedMaxH = if (rawSupported) {
+                        rawMaxH
+                    } else {
+                        runCatching { vcaps.getSupportedHeightsFor(rawMaxW).upper }.getOrNull()
+                    }
+                    val resolved = resolveSupportedDecoderUpperBound(rawMaxW, rawMaxH, rawSupported, pairedMaxH)
+                        ?: continue
+                    var score = if (isHw) 100 else 10
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        runCatching {
+                            if (info.getCapabilitiesForType(mime)
+                                    .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                            ) {
+                                score += 50
+                            }
+                        }
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestSize = resolved
+                    }
+                }
+                bestSize
+            }.getOrNull()
+        }
     }
 
     private fun runOnOwnerSyncUnconditional(action: () -> Unit) {

@@ -2837,10 +2837,10 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         std::snprintf(vcfg.host_platform, sizeof(vcfg.host_platform), "%s", platform.lowercaseString.UTF8String);
     }
     std::snprintf(vcfg.data_dir, sizeof(vcfg.data_dir), "%s", _dataDir);
-    vcfg.target_width = isAndroid ? 2400u : 2560u;
-    vcfg.target_height = isAndroid ? 2400u : 1440u;
+    vcfg.target_width = 0u;
+    vcfg.target_height = 0u;
     vcfg.target_fps = 120u;
-    vcfg.max_bitrate_kbps = isAndroid ? 40000u : 50000u;
+    vcfg.max_bitrate_kbps = isAndroid ? 40000u : 65000u;
     vcfg.codec = MD_CODEC_HEVC;
     vcfg.preset = MD_QUALITY_CRISP_TEXT;
     vcfg.open_fullscreen = isAndroid ? false : ((_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue]);

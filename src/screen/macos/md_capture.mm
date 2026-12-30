@@ -484,22 +484,49 @@ static uint32_t alloc_next_frame_id(MdCapturePipeline *pipe) {
     return id;
 }
 
+static const uint16_t kMacCaptureMaxW = 8192u;
+static const uint16_t kMacCaptureMaxH = 4320u;
+
 static uint16_t even_clamp(double value, uint16_t min_v, uint16_t max_v) {
-    if (value < (double)min_v) {
-        return min_v;
+    uint16_t min_even = (uint16_t)((min_v + 1u) & ~1u);
+    uint16_t max_even = (uint16_t)(max_v & ~1u);
+    if (value <= (double)min_even) {
+        return min_even;
     }
-    if (value > (double)max_v) {
-        return max_v;
+    if (value >= (double)max_even) {
+        return max_even;
     }
-    uint16_t u = (uint16_t)(value + 8.0);
-    u = (uint16_t)(u & ~15u);
-    if (u < min_v) {
-        u = (uint16_t)((min_v + 15u) & ~15u);
+    uint16_t u = (uint16_t)std::llround(value);
+    u = (uint16_t)(u & ~1u);
+    if (u < min_even) {
+        u = min_even;
     }
-    if (u > max_v) {
-        u = (uint16_t)(max_v & ~15u);
+    if (u > max_even) {
+        u = max_even;
     }
     return u;
+}
+
+static double display_scale_for_rect(CGRect rect) {
+    CGDirectDisplayID disp_id = CGMainDisplayID();
+    uint32_t cnt = 0u;
+    if (CGGetDisplaysWithRect(rect, 1u, &disp_id, &cnt) != kCGErrorSuccess || cnt == 0u) {
+        disp_id = CGMainDisplayID();
+    }
+    CGRect bounds = CGDisplayBounds(disp_id);
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(disp_id);
+    double scale = 2.0;
+    if (mode) {
+        size_t pw = CGDisplayModeGetPixelWidth(mode);
+        if (pw > 0u && bounds.size.width > 0.0) {
+            double ratio = (double)pw / bounds.size.width;
+            if (ratio >= 1.0 && ratio <= 4.0) {
+                scale = ratio;
+            }
+        }
+        CGDisplayModeRelease(mode);
+    }
+    return scale;
 }
 
 static void publish_effective_state_locked(MdCapturePipeline *pipe) {
@@ -574,21 +601,30 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
         filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:matched];
         CGRect frame = matched.frame;
         if (frame.size.width >= 64.0 && frame.size.height >= 64.0) {
-            double scale = 2.0;
+            double scale = display_scale_for_rect(frame);
             double desired_w = frame.size.width * scale;
             double desired_h = frame.size.height * scale;
-            if (desired_w > (double)snap.target_width) {
-                double r = (double)snap.target_width / desired_w;
+            double bound_w = (snap.target_width > 0u)
+                                 ? std::min<double>((double)snap.target_width, (double)kMacCaptureMaxW)
+                                 : (double)kMacCaptureMaxW;
+            double bound_h = (snap.target_height > 0u)
+                                 ? std::min<double>((double)snap.target_height, (double)kMacCaptureMaxH)
+                                 : (double)kMacCaptureMaxH;
+            if (desired_w > bound_w && desired_w > 0.0) {
+                double r = bound_w / desired_w;
                 desired_w *= r;
                 desired_h *= r;
             }
-            if (desired_h > (double)snap.target_height) {
-                double r = (double)snap.target_height / desired_h;
+            if (desired_h > bound_h && desired_h > 0.0) {
+                double r = bound_h / desired_h;
                 desired_w *= r;
                 desired_h *= r;
             }
-            out_w = even_clamp(desired_w, 320u, 3840u);
-            out_h = even_clamp(desired_h, 240u, 2160u);
+            out_w = even_clamp(desired_w, 320u, kMacCaptureMaxW);
+            out_h = even_clamp(desired_h, 240u, kMacCaptureMaxH);
+        } else {
+            out_w = even_clamp((snap.target_width > 0u) ? (double)snap.target_width : 1920.0, 320u, kMacCaptureMaxW);
+            out_h = even_clamp((snap.target_height > 0u) ? (double)snap.target_height : 1080.0, 240u, kMacCaptureMaxH);
         }
     } else {
         CGDirectDisplayID main_id = CGMainDisplayID();
@@ -618,22 +654,31 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
             }
             CGDisplayModeRelease(dmode);
         }
-        /* Cap full-display macOS capture to 2560x1600 max so M1/M2 Retina Macs stay at
-         * 60-90 FPS (~13 ms encode) instead of saturating VideoToolbox and Wi-Fi at 3.5K. */
-        double max_disp_w = 2560.0;
-        double max_disp_h = 1600.0;
-        double disp_aspect = (phys_h > 0.0) ? (phys_w / phys_h) : (16.0 / 10.0);
-        double req_w = (snap.target_width == 0u) ? phys_w : std::min(phys_w, (double)snap.target_width);
-        double req_h = (snap.target_height == 0u) ? phys_h : std::min(phys_h, (double)snap.target_height);
-        double desired_w = std::min(req_w, max_disp_w);
-        double desired_h = desired_w / disp_aspect;
-        double cap_h = std::min(req_h, max_disp_h);
-        if (desired_h > cap_h) {
-            desired_h = cap_h;
-            desired_w = desired_h * disp_aspect;
+        /* Native (0x0) captures the exact physical display resolution (e.g. 3456x2234, 5120x2880,
+         * 6016x3384), bounded only by hardware VideoToolbox limits (8192x4320) and even alignment.
+         * Non-zero target_width/target_height acts as an aspect-preserving bounding box. */
+        double desired_w = phys_w;
+        double desired_h = phys_h;
+        double bound_w = (snap.target_width > 0u)
+                             ? std::min<double>(phys_w, (double)snap.target_width)
+                             : phys_w;
+        double bound_h = (snap.target_height > 0u)
+                             ? std::min<double>(phys_h, (double)snap.target_height)
+                             : phys_h;
+        bound_w = std::min<double>(bound_w, (double)kMacCaptureMaxW);
+        bound_h = std::min<double>(bound_h, (double)kMacCaptureMaxH);
+        if (desired_w > bound_w && desired_w > 0.0) {
+            double r = bound_w / desired_w;
+            desired_w *= r;
+            desired_h *= r;
         }
-        out_w = even_clamp(desired_w, 320u, 2560u);
-        out_h = even_clamp(desired_h, 240u, 1600u);
+        if (desired_h > bound_h && desired_h > 0.0) {
+            double r = bound_h / desired_h;
+            desired_w *= r;
+            desired_h *= r;
+        }
+        out_w = even_clamp(desired_w, 320u, kMacCaptureMaxW);
+        out_h = even_clamp(desired_h, 240u, kMacCaptureMaxH);
     }
 
     SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
@@ -923,8 +968,8 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
             }
         }
 
-        uint16_t pb_w = even_clamp((double)CVPixelBufferGetWidth(img_buf), 64u, 3840u);
-        uint16_t pb_h = even_clamp((double)CVPixelBufferGetHeight(img_buf), 64u, 2160u);
+        uint16_t pb_w = even_clamp((double)CVPixelBufferGetWidth(img_buf), 64u, kMacCaptureMaxW);
+        uint16_t pb_h = even_clamp((double)CVPixelBufferGetHeight(img_buf), 64u, kMacCaptureMaxH);
 
         MdCaptureCallbackContext *ctx = _ctx;
         if (!ctx) {
@@ -990,11 +1035,14 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
                 if (pipe->running.load(std::memory_order_acquire) && !pipe->reconfiguring) {
                     discard_enc = pipe->encoder;
                     pipe->encoder = next_enc;
-                    pipe->enc_codec = req_codec;
-                    pipe->enc_chroma_444 = req_444;
+                    MdVideoCodec actual_codec = md_hw_encoder_get_codec(next_enc);
+                    pipe->enc_codec = actual_codec;
+                    pipe->codec = actual_codec;
+                    pipe->enc_chroma_444 = (actual_codec == MD_CODEC_HEVC) ? req_444 : false;
                     pipe->enc_width = pb_w;
                     pipe->enc_height = pb_h;
                     pipe->force_next_idr = true;
+                    publish_effective_state_locked(pipe);
                     next_enc = NULL;
                 }
                 pthread_mutex_unlock(&pipe->lock);
@@ -1357,11 +1405,11 @@ MdStatus md_capture_create(MdVideoCodec codec,
     @autoreleasepool {
         MdCapturePipeline *pipe = new MdCapturePipeline();
         pipe->codec = codec;
-        pipe->target_width = (width >= 320u) ? width : 1920u;
-        pipe->target_height = (height >= 240u) ? height : 1080u;
+        pipe->target_width = (width == 0u || width >= 320u) ? width : 320u;
+        pipe->target_height = (height == 0u || height >= 240u) ? height : 240u;
         pipe->fps = (fps >= 10u && fps <= 120u) ? fps : 60u;
         pipe->desired_fps = pipe->fps;
-        pipe->bitrate_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : 14000u;
+        pipe->bitrate_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : 65000u;
         pipe->focus_window_id = 0u;
         pipe->crop_to_window = false;
         pipe->chroma_444 = false;
@@ -1656,8 +1704,8 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 uint32_t new_kbps = 0u;
 
                 pthread_mutex_lock(&pipe->lock);
-                new_w = (width >= 320u) ? width : pipe->target_width;
-                new_h = (height >= 240u) ? height : pipe->target_height;
+                new_w = (width == 0u || width >= 320u) ? width : pipe->target_width;
+                new_h = (height == 0u || height >= 240u) ? height : pipe->target_height;
                 new_fps = (fps >= 10u && fps <= 120u) ? fps : pipe->fps;
                 new_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : pipe->bitrate_kbps;
 
@@ -1672,10 +1720,10 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                                      (pipe->applied_capture_audio != req_capture_audio);
                 val_w = (pipe->encoder != NULL && pipe->enc_width >= 64u && !dims_changed)
                             ? pipe->enc_width
-                            : new_w;
+                            : (new_w >= 64u ? new_w : (pipe->enc_width >= 64u ? pipe->enc_width : 1920u));
                 val_h = (pipe->encoder != NULL && pipe->enc_height >= 64u && !dims_changed)
                             ? pipe->enc_height
-                            : new_h;
+                            : (new_h >= 64u ? new_h : (pipe->enc_height >= 64u ? pipe->enc_height : 1080u));
 
                 candidate.target_width = new_w;
                 candidate.target_height = new_h;
@@ -1765,8 +1813,9 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                         md_hw_encoder_destroy(enc_to_destroy);
                     }
 
+                    MdVideoCodec actual_codec = md_hw_encoder_get_codec(validated_enc);
                     pthread_mutex_lock(&pipe->lock);
-                    pipe->codec = codec;
+                    pipe->codec = actual_codec;
                     pipe->target_width = new_w;
                     pipe->target_height = new_h;
                     pipe->fps = new_fps;
@@ -1783,8 +1832,8 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
 
                     if (install_validated && pipe->running.load(std::memory_order_acquire)) {
                         pipe->encoder = validated_enc;
-                        pipe->enc_codec = codec;
-                        pipe->enc_chroma_444 = req_444;
+                        pipe->enc_codec = actual_codec;
+                        pipe->enc_chroma_444 = (actual_codec == MD_CODEC_HEVC) ? req_444 : false;
                         pipe->enc_width = val_w;
                         pipe->enc_height = val_h;
                         pipe->force_next_idr = true;
@@ -1887,8 +1936,8 @@ MdStatus md_capture_force_keyframe(MdCapturePipeline *pipe) {
                             p->force_next_idr &&
                             p->sample_seq == req_sample_seq &&
                             p->focus_epoch == req_focus_epoch) {
-                            uint16_t pb_w = even_clamp((double)CVPixelBufferGetWidth(p->last_pixel_buffer), 64u, 3840u);
-                            uint16_t pb_h = even_clamp((double)CVPixelBufferGetHeight(p->last_pixel_buffer), 64u, 2160u);
+                            uint16_t pb_w = even_clamp((double)CVPixelBufferGetWidth(p->last_pixel_buffer), 64u, kMacCaptureMaxW);
+                            uint16_t pb_h = even_clamp((double)CVPixelBufferGetHeight(p->last_pixel_buffer), 64u, kMacCaptureMaxH);
                             if (pb_w == p->enc_width && pb_h == p->enc_height) {
                                 uint64_t now_us = md_now_us();
                                 uint32_t frame_id = alloc_next_frame_id(p);

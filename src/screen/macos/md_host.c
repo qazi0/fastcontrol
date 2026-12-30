@@ -340,7 +340,7 @@ static void host_on_session_state(void *user_ctx,
         md_macos_wake_display();
         uint32_t init_abr_kbps = (telemetry != NULL && telemetry->bitrate_kbps >= 500u)
                                      ? telemetry->bitrate_kbps
-                                     : 10000u;
+                                     : 32000u;
         atomic_store_explicit(&sh->abr_active_kbps, init_abr_kbps, memory_order_release);
         atomic_store_explicit(&sh->abr_active_fps, 0u, memory_order_release);
         atomic_store_explicit(&sh->last_cursor_packed, UINT64_MAX, memory_order_release);
@@ -719,14 +719,7 @@ static bool host_should_use_macos_444(const MdStreamConfig *cfg) {
     if (!cfg || cfg->codec != MD_CODEC_HEVC) {
         return false;
     }
-    if ((cfg->hi_dpi & MD_STREAM_FLAG_CHROMA_444) == 0u) {
-        return false;
-    }
-    /* Keep Retina displays (>1920x1200) on zero-copy 4:2:0 hardware encode so M1/M2 Macs
-     * stay at 60-90 FPS without VideoToolbox 4:4:4 software/hybrid stalls. */
-    uint32_t w = cfg->target_width ? cfg->target_width : 1920u;
-    uint32_t h = cfg->target_height ? cfg->target_height : 1080u;
-    return ((uint64_t)w * (uint64_t)h) <= (1920ULL * 1200ULL);
+    return (cfg->hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u;
 }
 
 static void host_on_captured_audio(void *ctx,
@@ -813,8 +806,11 @@ static void *host_bg_thread_main(void *arg) {
                     atomic_store_explicit(&sh->pending_reconfig, false, memory_order_release);
                     atomic_store_explicit(&sh->pending_idr, false, memory_order_release);
                     uint32_t init_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                    if (init_kbps == 0u) {
+                        init_kbps = 65000u;
+                    }
                     uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
-                    if (abr_kbps >= 500u && (init_kbps == 0u || abr_kbps < init_kbps)) {
+                    if (abr_kbps >= 500u && abr_kbps < init_kbps) {
                         init_kbps = abr_kbps;
                     }
                     MdCapturePipeline *new_cap = NULL;
@@ -869,8 +865,11 @@ static void *host_bg_thread_main(void *arg) {
             /* Drain pending reconfigure, focus, bitrate, and IDR requests without holding sh->lock. */
             if (atomic_exchange_explicit(&sh->pending_reconfig, false, memory_order_acq_rel)) {
                 uint32_t eff_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                if (eff_kbps == 0u) {
+                    eff_kbps = 65000u;
+                }
                 uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
-                if (abr_kbps >= 500u && (eff_kbps == 0u || abr_kbps < eff_kbps)) {
+                if (abr_kbps >= 500u && abr_kbps < eff_kbps) {
                     eff_kbps = abr_kbps;
                 }
                 uint16_t eff_fps = cfg_snap.target_fps;
@@ -1165,13 +1164,13 @@ ScreenHost *screen_host_create(
 
     pthread_mutex_init(&sh->lock, NULL);
     pthread_mutex_init(&sh->perf_mu, NULL);
-    sh->stream_cfg.target_width = 1920u;
-    sh->stream_cfg.target_height = 1080u;
+    sh->stream_cfg.target_width = 0u;
+    sh->stream_cfg.target_height = 0u;
     sh->stream_cfg.target_fps = 60u;
-    sh->stream_cfg.max_bitrate_kbps = 16000u;
+    sh->stream_cfg.max_bitrate_kbps = 65000u;
     sh->stream_cfg.codec = MD_CODEC_HEVC;
     sh->stream_cfg.preset = MD_QUALITY_CRISP_TEXT;
-    sh->stream_cfg.hi_dpi = 1u;
+    sh->stream_cfg.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CHROMA_444;
 
     MdHostTransportConfig tcfg;
     memset(&tcfg, 0, sizeof(tcfg));

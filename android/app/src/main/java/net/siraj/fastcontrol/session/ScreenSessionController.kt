@@ -1376,7 +1376,8 @@ class ScreenSessionController(
         } else {
             MdConstants.CODEC_HEVC
         }
-        val (w, h, bitrate) = streamProfileFor(safePreset, safeFps)
+        val (hwW, hwH) = decoderMaxSizeForCodec(codecId)
+        val (w, h, bitrate) = streamProfileFor(safePreset, safeFps, hwW, hwH)
         _state.update {
             it.copy(
                 qualityPreset = safePreset,
@@ -1536,7 +1537,8 @@ class ScreenSessionController(
             } else {
                 MdConstants.CODEC_HEVC
             }
-            val (targetW, targetH, maxBitrate) = streamProfileFor(params.qualityPreset, params.targetFps)
+            val (hwW, hwH) = decoderMaxSizeForCodec(codecId)
+            val (targetW, targetH, maxBitrate) = streamProfileFor(params.qualityPreset, params.targetFps, hwW, hwH)
             val deviceName = Build.MODEL?.ifBlank { "Android" } ?: "Android"
 
             // Fast Path: dial UDP immediately at t=0ms using cached host public key and known numeric
@@ -2446,7 +2448,8 @@ class ScreenSessionController(
                 } else {
                     MdConstants.CODEC_HEVC
                 }
-                val (w, h, bitrate) = streamProfileFor(curPreset, curFps)
+                val (hwW, hwH) = decoderMaxSizeForCodec(curCodec)
+                val (w, h, bitrate) = streamProfileFor(curPreset, curFps, hwW, hwH)
                 val wantAudio = streamAudio
                 submitNative {
                     val cur = nativeHandle
@@ -2833,6 +2836,19 @@ class ScreenSessionController(
         }
     }
 
+    private val hwDecoderCapCache = HashMap<Int, Pair<Int, Int>>()
+
+    private fun decoderMaxSizeForCodec(codecId: Int): Pair<Int, Int> {
+        synchronized(hwDecoderCapCache) {
+            hwDecoderCapCache[codecId]?.let { return it }
+        }
+        val queried = LowLatencyDecoder.queryMaxHardwareDecoderSize(codecId) ?: (0 to 0)
+        synchronized(hwDecoderCapCache) {
+            hwDecoderCapCache[codecId] = queried
+        }
+        return queried
+    }
+
     companion object {
         private const val TAG = "FastControlScreen"
         private const val HOST_CAPS_PREFS_FILE = "fastcontrol_host_caps_v1"
@@ -2843,14 +2859,39 @@ class ScreenSessionController(
         private const val POSTER_CLEAR_DELAY_MS = 380L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+        private fun align16Down(value: Int): Int = (value / 16) * 16
+
+        /**
+         * Resolves requested (targetWidth, targetHeight, maxBitrateKbps) for the Android viewer.
+         * - Crisp Text: Native (0, 0) or hardware decoder VideoCapabilities upper bound, 65000 kbps.
+         * - Balanced: 2560 x 1600 (clamped only if hardware decoder upper bound is smaller), 25000 kbps.
+         * - Low Bandwidth: 1280 x 800, 6000 kbps.
+         */
         internal fun streamProfileFor(
             preset: Int,
             @Suppress("UNUSED_PARAMETER") targetFps: Int = 60,
-        ): Triple<Int, Int, Int> = when (preset) {
-            // Exact 16-aligned LightDesk profiles proven for sustained 60 to 120 FPS on Apple Silicon + Snapdragon.
-            MdConstants.QUALITY_CRISP_TEXT -> Triple(2048, 1328, 25_000)
-            MdConstants.QUALITY_LOW_BANDWIDTH -> Triple(1280, 800, 6_000)
-            else -> Triple(1664, 1072, 14_000)
+            hwMaxWidth: Int = 0,
+            hwMaxHeight: Int = 0,
+        ): Triple<Int, Int, Int> {
+            val hwW = if (hwMaxWidth > 0) align16Down(hwMaxWidth).coerceAtLeast(256) else 0
+            val hwH = if (hwMaxHeight > 0) align16Down(hwMaxHeight).coerceAtLeast(256) else 0
+            return when (preset) {
+                MdConstants.QUALITY_CRISP_TEXT -> {
+                    val w = if (hwW > 0 && hwH > 0) hwW else 0
+                    val h = if (hwW > 0 && hwH > 0) hwH else 0
+                    Triple(w, h, 65_000)
+                }
+                MdConstants.QUALITY_LOW_BANDWIDTH -> {
+                    val w = if (hwW > 0) minOf(1280, hwW) else 1280
+                    val h = if (hwH > 0) minOf(800, hwH) else 800
+                    Triple(w, h, 6_000)
+                }
+                else -> {
+                    val w = if (hwW > 0) minOf(2560, hwW) else 2560
+                    val h = if (hwH > 0) minOf(1600, hwH) else 1600
+                    Triple(w, h, 25_000)
+                }
+            }
         }
     }
 }

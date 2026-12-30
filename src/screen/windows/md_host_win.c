@@ -750,6 +750,7 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
         /* 1. Strict lazy DXGI + NVENC lifecycle: bg_thread is sole owner of md_capture_*. */
         if (want_cap && !is_running) {
             if (now_us >= next_retry_us) {
+                uint32_t start_kbps = cfg_snap.max_bitrate_kbps ? (uint32_t)cfg_snap.max_bitrate_kbps : 65000u;
                 if (!has_cap) {
                     /* Snapshot latest stream_cfg atomically while clearing pending_reconfig
                      * so a concurrent MD_CTRL_STREAM_CONFIG is never lost. */
@@ -759,17 +760,17 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                     cfg_snap = sh->stream_cfg;
                     LeaveCriticalSection(&sh->lock);
 
-                    uint32_t init_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                    start_kbps = cfg_snap.max_bitrate_kbps ? (uint32_t)cfg_snap.max_bitrate_kbps : 65000u;
                     uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
-                    if (abr_kbps >= 500u && (init_kbps == 0u || abr_kbps < init_kbps)) {
-                        init_kbps = abr_kbps;
+                    if (abr_kbps >= 500u && abr_kbps < start_kbps) {
+                        start_kbps = abr_kbps;
                     }
                     MdCapturePipeline *new_cap = NULL;
                     if (md_capture_create(cfg_snap.codec,
                                           cfg_snap.target_width,
                                           cfg_snap.target_height,
                                           cfg_snap.target_fps,
-                                          init_kbps,
+                                          start_kbps,
                                           host_on_encoded_frame,
                                           sh,
                                           &new_cap) == MD_OK) {
@@ -809,7 +810,7 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                     applied_w = cfg_snap.target_width;
                     applied_h = cfg_snap.target_height;
                     applied_fps = cfg_snap.target_fps;
-                    applied_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                    applied_kbps = start_kbps;
                     applied_c444 = ((cfg_snap.hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u &&
                                     cfg_snap.codec == MD_CODEC_HEVC);
                     /* Encoder emits a single clean initial IDR on frame 1; no double IDR. */
@@ -831,8 +832,11 @@ static unsigned __stdcall host_bg_thread_main(void *arg) {
                 LeaveCriticalSection(&sh->lock);
 
                 uint32_t eff_kbps = (uint32_t)cfg_snap.max_bitrate_kbps;
+                if (eff_kbps == 0u) {
+                    eff_kbps = 65000u;
+                }
                 uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
-                if (abr_kbps >= 500u && (eff_kbps == 0u || abr_kbps < eff_kbps)) {
+                if (abr_kbps >= 500u && abr_kbps < eff_kbps) {
                     eff_kbps = abr_kbps;
                 }
                 uint16_t eff_fps = cfg_snap.target_fps;
@@ -1112,10 +1116,10 @@ ScreenHost *screen_host_create(
 
     InitializeCriticalSection(&sh->lock);
     InitializeCriticalSection(&sh->perf_mu);
-    sh->stream_cfg.target_width = 1920u;
-    sh->stream_cfg.target_height = 1080u;
+    sh->stream_cfg.target_width = 0u;
+    sh->stream_cfg.target_height = 0u;
     sh->stream_cfg.target_fps = 60u;
-    sh->stream_cfg.max_bitrate_kbps = 16000u;
+    sh->stream_cfg.max_bitrate_kbps = 65000u;
     sh->stream_cfg.codec = MD_CODEC_HEVC;
     sh->stream_cfg.preset = MD_QUALITY_CRISP_TEXT;
     sh->stream_cfg.hi_dpi = 1u;

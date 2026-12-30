@@ -278,7 +278,7 @@ MdStatus md_fec_sender_send_frame(MdFecSender *sender,
         phdr.flags = (uint8_t)(base_flags | MD_VIDEO_FLAG_PARITY);
         phdr.fec_group_id = g;
 
-        md_fec_ring_store(sender, &phdr, parity_buf);
+        /* Parity shards are never retransmitted via NACK; reserve TX ring strictly for data shards. */
         MdStatus st = emit_fn(emit_ctx, &phdr, parity_buf);
         if (st != MD_OK) {
             return st;

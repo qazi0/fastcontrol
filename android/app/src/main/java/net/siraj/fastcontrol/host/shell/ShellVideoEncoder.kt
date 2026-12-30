@@ -120,7 +120,7 @@ internal class ShellVideoEncoder(
     }
 
     fun setBitrate(bitrateBps: Int) {
-        val clamped = bitrateBps.coerceIn(500_000, 60_000_000)
+        val clamped = bitrateBps.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
         val prev = activeConfig.get()
         if (prev != null) {
             activeConfig.set(prev.copy(bitrateBps = clamped))
@@ -177,11 +177,16 @@ internal class ShellVideoEncoder(
         }
 
         var maxSizeCapOverride = 0
+        var lastAttemptEdge = 0
         var consecutiveErrors = 0
 
         try {
             while (running.get()) {
-                resetPending.set(false)
+                val wasReset = resetPending.getAndSet(false)
+                if (wasReset) {
+                    maxSizeCapOverride = 0
+                    consecutiveErrors = 0
+                }
                 val cfg = activeConfig.get() ?: break
                 val dispInfo = ShellDisplayControl.getDisplayInfo(0)
                 lastDispW = dispInfo.width
@@ -195,7 +200,8 @@ internal class ShellVideoEncoder(
                 }
                 val mime = if (codecType == ShellProtocol.CODEC_HEVC) MIME_HEVC else MIME_AVC
                 val targetFps = (if (cfg.targetFps > 0) cfg.targetFps else dispInfo.maxRefreshHz).coerceIn(15, 120)
-                val bitrate = (if (cfg.bitrateBps > 0) cfg.bitrateBps else 8_000_000).coerceIn(500_000, 60_000_000)
+                val requestedBitrate = (if (cfg.bitrateBps > 0) cfg.bitrateBps else 8_000_000)
+                    .coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
                 val lowLatency = (cfg.flags and ShellProtocol.VIDEO_START_FLAG_LOW_LATENCY) != 0
 
                 if (pendingScreenOffOnStart.compareAndSet(true, false) &&
@@ -216,13 +222,39 @@ internal class ShellVideoEncoder(
                     val caps = runCatching {
                         codec.codecInfo.getCapabilitiesForType(mime).videoCapabilities
                     }.getOrNull()
-                    val alignment = max(
-                        8,
-                        max(caps?.widthAlignment ?: 8, caps?.heightAlignment ?: 8),
-                    )
+                    val widthAlignment = max(2, caps?.widthAlignment ?: 2)
+                    val heightAlignment = max(2, caps?.heightAlignment ?: 2)
                     val reqMaxW = if (maxSizeCapOverride > 0) maxSizeCapOverride else cfg.maxWidth
                     val reqMaxH = if (maxSizeCapOverride > 0) maxSizeCapOverride else cfg.maxHeight
-                    val (encW, encH) = computeEncodeSize(dispInfo.width, dispInfo.height, reqMaxW, reqMaxH, alignment)
+
+                    var (encW, encH) = computeEncodeSize(
+                        dispW = dispInfo.width,
+                        dispH = dispInfo.height,
+                        maxW = reqMaxW,
+                        maxH = reqMaxH,
+                        widthAlignment = widthAlignment,
+                        heightAlignment = heightAlignment,
+                    )
+                    if (caps != null && !runCatching { caps.isSizeSupported(encW, encH) }.getOrDefault(true)) {
+                        val hwMaxW = runCatching { caps.supportedWidths.upper }.getOrDefault(0)
+                        val hwMaxH = runCatching { caps.supportedHeights.upper }.getOrDefault(0)
+                        val clamped = clampToHardwareLimits(
+                            width = encW,
+                            height = encH,
+                            hwMaxW = hwMaxW,
+                            hwMaxH = hwMaxH,
+                            widthAlignment = widthAlignment,
+                            heightAlignment = heightAlignment,
+                        )
+                        encW = clamped.first
+                        encH = clamped.second
+                    }
+                    lastAttemptEdge = max(encW, encH)
+
+                    val bitrate = runCatching {
+                        val maxHwBps = caps?.bitrateRange?.upper ?: MAX_BITRATE_BPS
+                        requestedBitrate.coerceAtMost(max(MIN_BITRATE_BPS, maxHwBps))
+                    }.getOrDefault(requestedBitrate)
 
                     configureEncoderWithFallbacks(codec, mime, encW, encH, bitrate, targetFps, lowLatency)
                     inputSurface = codec.createInputSurface()
@@ -254,7 +286,8 @@ internal class ShellVideoEncoder(
                     if (!running.get()) break
                     consecutiveErrors++
                     ShellLog.e("Video encode error (attempt=$consecutiveErrors)", t)
-                    val nextCap = pickSmallerSizeCap(dispInfo.width, dispInfo.height, maxSizeCapOverride)
+                    val currentEdge = if (lastAttemptEdge > 0) lastAttemptEdge else max(dispInfo.width, dispInfo.height)
+                    val nextCap = pickSmallerSizeCap(dispInfo.width, dispInfo.height, maxSizeCapOverride, currentEdge)
                     if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS && nextCap > 0) {
                         maxSizeCapOverride = nextCap
                         SystemClock.sleep(50L)
@@ -435,12 +468,14 @@ internal class ShellVideoEncoder(
     companion object {
         const val MIME_AVC = "video/avc"
         const val MIME_HEVC = "video/hevc"
+        const val MIN_BITRATE_BPS = 500_000
+        const val MAX_BITRATE_BPS = 65_000_000
         private const val KEY_MAX_FPS_TO_ENCODER = "max-fps-to-encoder"
         private const val DEFAULT_I_FRAME_INTERVAL_SEC = 10
         private const val REPEAT_FRAME_DELAY_US = 100_000L
         private const val DEQUEUE_TIMEOUT_US = 25_000L
         private const val MAX_CONSECUTIVE_ERRORS = 4
-        private val SIZE_FALLBACKS = intArrayOf(2560, 1920, 1600, 1280, 1024, 800)
+        private val SIZE_FALLBACKS = intArrayOf(7680, 5120, 3840, 2560, 1920, 1600, 1280, 1024, 800)
 
         fun hasHardwareEncoder(mime: String): Boolean = findBestEncoderName(mime, requireHardware = true) != null
 
@@ -492,7 +527,8 @@ internal class ShellVideoEncoder(
 
         /**
          * Preserves native portrait/landscape orientation inside an optional max bounding box
-         * and aligns both dimensions to the encoder alignment requirement.
+         * (with `0, 0` meaning full native physical resolution) and aligns both dimensions to
+         * the encoder alignment requirements with no arbitrary ceiling.
          */
         internal fun computeEncodeSize(
             dispW: Int,
@@ -500,8 +536,18 @@ internal class ShellVideoEncoder(
             maxW: Int,
             maxH: Int,
             alignment: Int,
+        ): Pair<Int, Int> = computeEncodeSize(dispW, dispH, maxW, maxH, alignment, alignment)
+
+        internal fun computeEncodeSize(
+            dispW: Int,
+            dispH: Int,
+            maxW: Int,
+            maxH: Int,
+            widthAlignment: Int,
+            heightAlignment: Int,
         ): Pair<Int, Int> {
-            val safeAlign = max(2, alignment)
+            val safeAlignW = max(2, widthAlignment)
+            val safeAlignH = max(2, heightAlignment)
             var outW = dispW.toDouble()
             var outH = dispH.toDouble()
 
@@ -522,13 +568,47 @@ internal class ShellVideoEncoder(
                 outH *= scale
             }
 
-            val alignedW = max(safeAlign, (outW.roundToInt() / safeAlign) * safeAlign)
-            val alignedH = max(safeAlign, (outH.roundToInt() / safeAlign) * safeAlign)
+            val alignedW = max(safeAlignW, (outW.roundToInt() / safeAlignW) * safeAlignW)
+            val alignedH = max(safeAlignH, (outH.roundToInt() / safeAlignH) * safeAlignH)
             return alignedW to alignedH
         }
 
-        private fun pickSmallerSizeCap(dispW: Int, dispH: Int, currentCap: Int): Int {
-            val ref = if (currentCap > 0) currentCap else max(dispW, dispH)
+        /**
+         * Clamps an encode size strictly to a hardware encoder's reported VideoCapabilities
+         * upper bounds while preserving aspect ratio and alignment.
+         */
+        internal fun clampToHardwareLimits(
+            width: Int,
+            height: Int,
+            hwMaxW: Int,
+            hwMaxH: Int,
+            widthAlignment: Int,
+            heightAlignment: Int,
+        ): Pair<Int, Int> {
+            val safeAlignW = max(2, widthAlignment)
+            val safeAlignH = max(2, heightAlignment)
+            if (hwMaxW <= 0 || hwMaxH <= 0 || (width <= hwMaxW && height <= hwMaxH)) {
+                return width to height
+            }
+            val scale = min(hwMaxW.toDouble() / width.toDouble(), hwMaxH.toDouble() / height.toDouble())
+            val clampedW = max(safeAlignW, ((width * scale).roundToInt() / safeAlignW) * safeAlignW)
+                .coerceAtMost((hwMaxW / safeAlignW) * safeAlignW)
+            val clampedH = max(safeAlignH, ((height * scale).roundToInt() / safeAlignH) * safeAlignH)
+                .coerceAtMost((hwMaxH / safeAlignH) * safeAlignH)
+            return clampedW to clampedH
+        }
+
+        internal fun pickSmallerSizeCap(
+            dispW: Int,
+            dispH: Int,
+            currentCap: Int,
+            attemptedEdge: Int = 0,
+        ): Int {
+            val ref = when {
+                currentCap > 0 -> currentCap
+                attemptedEdge > 0 -> attemptedEdge
+                else -> max(dispW, dispH)
+            }
             for (v in SIZE_FALLBACKS) {
                 if (v < ref) return v
             }

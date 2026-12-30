@@ -16,14 +16,16 @@ static void md_abr_apply_bounds(MdAbrController *abr, uint16_t cfg_max_kbps) {
             floor_kbps = 800u;
         }
     } else {
-        /* LAN or Direct path: allow full crisp Retina and 4:4:4 text up to 55 Mbps (clamped
-         * by client cfg_max_kbps so mobile clients keep their exact ceiling). */
-        ceil_kbps = 55000u;
+        /* LAN or Direct path: allow full crisp native Retina/5K/6K HEVC 4:4:4 text up to 65 Mbps
+         * (full uint16_t range), clamped by client cfg_max_kbps when explicitly set lower. */
         if (abr->preset == MD_QUALITY_CRISP_TEXT) {
+            ceil_kbps = 65000u;
             floor_kbps = 2500u;
         } else if (abr->preset == MD_QUALITY_BALANCED) {
+            ceil_kbps = 55000u;
             floor_kbps = 1500u;
         } else {
+            ceil_kbps = 25000u;
             floor_kbps = 1000u;
         }
     }
@@ -61,9 +63,11 @@ void md_abr_init(MdAbrController *abr,
     abr->target_fps = abr->base_fps;
     if (path_kind == MD_PATH_TAILSCALE || path_kind == MD_PATH_UNKNOWN) {
         abr->target_kbps = 6000u;
+    } else if (preset == MD_QUALITY_CRISP_TEXT) {
+        /* Start Crisp Text LAN at 24 Mbps so native 3.5K/5K/6K HEVC 4:4:4 opens sharp
+         * and ramps smoothly up to 65 Mbps without starving initial keyframes. */
+        abr->target_kbps = 24000u;
     } else {
-        /* Start LAN at 14 Mbps so Wi-Fi-to-Wi-Fi paths never cold-start into AP bufferbloat;
-         * wired sub-2.5 ms Ethernet ramps up quickly to 50-55 Mbps. */
         abr->target_kbps = 14000u;
     }
     md_abr_apply_bounds(abr, abr->configured_max_kbps);
@@ -129,14 +133,19 @@ bool md_abr_on_feedback(MdAbrController *abr,
     }
     abr->loss_permille = loss_permille;
 
-    /* Distinguish clean wired Ethernet (<2.5 ms baseline RTT) from shared Wi-Fi LAN (>=2.5 ms):
-     * Wi-Fi-to-Wi-Fi shares half-duplex airtime and fills AP queues rapidly above ~22 Mbps,
-     * whereas wired Ethernet safely sustains 50-55 Mbps crisp text. */
+    /* Classify LAN paths by baseline RTT: wired Ethernet (< 2.5 ms) and clean Wi-Fi 6/6E/7
+     * (2.5-12 ms) scale smoothly up to abr->max_kbps (up to 65 Mbps for Crisp Text) while
+     * active RTT-spike and loss feedback prevents bufferbloat; only high-baseline noisy Wi-Fi
+     * (>= 12 ms baseline RTT) applies a protective ceiling. */
     bool is_tailscale = (abr->path_kind == MD_PATH_TAILSCALE || abr->path_kind == MD_PATH_UNKNOWN);
-    bool is_wifi_lan = (!is_tailscale && abr->min_rtt_us >= 2500u);
+    bool is_wired_lan = (!is_tailscale && (abr->min_rtt_us == 0u || abr->min_rtt_us < 2500u));
+    bool is_noisy_wifi = (!is_tailscale && abr->min_rtt_us >= 12000u);
     uint32_t eff_max_kbps = abr->max_kbps;
-    if (is_wifi_lan && eff_max_kbps > 22000u) {
-        eff_max_kbps = 22000u;
+    if (is_noisy_wifi) {
+        uint32_t noisy_cap = (abr->preset == MD_QUALITY_CRISP_TEXT) ? 28000u : 22000u;
+        if (eff_max_kbps > noisy_cap) {
+            eff_max_kbps = noisy_cap;
+        }
     }
     if (abr->target_kbps > eff_max_kbps) {
         abr->target_kbps = eff_max_kbps;
@@ -189,9 +198,9 @@ bool md_abr_on_feedback(MdAbrController *abr,
         }
         uint32_t step = is_tailscale
                           ? 600u
-                          : ((!is_wifi_lan && rtt_us > 0u && rtt_us < 2500u && loss_permille < 10u)
-                                 ? 4000u
-                                 : 1500u);
+                          : ((is_wired_lan && rtt_us > 0u && rtt_us < 2500u && loss_permille < 10u)
+                                 ? 6000u
+                                 : (!is_noisy_wifi ? 2500u : 1500u));
         uint32_t grown = abr->target_kbps + step;
         if (grown > eff_max_kbps) {
             grown = eff_max_kbps;

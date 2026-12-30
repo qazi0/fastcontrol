@@ -2027,8 +2027,8 @@ MdStatus md_win_encoder_create_ex(ID3D11Device *device,
         return MD_ERR_NOMEM;
     }
     enc->codec = codec;
-    enc->width = align_even_dim(width, 64u, 3840u);
-    enc->height = align_even_dim(height, 64u, 2160u);
+    enc->width = align_even_dim(width, 64u, 8192u);
+    enc->height = align_even_dim(height, 64u, 4320u);
     enc->fps = clamp_fps(fps);
     enc->bitrate_kbps = clamp_bitrate_kbps(bitrate_kbps);
     enc->chroma_444 = (chroma_444 && codec == MD_CODEC_HEVC);

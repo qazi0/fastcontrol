@@ -313,13 +313,16 @@ static MdStatus md_open_udp_socket(uint16_t bind_port, int *out_fd, uint16_t *ou
     (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &dscp, (socklen_t)sizeof(dscp));
 #endif
 
-    int buf_sz = 4 * 1024 * 1024;
+    int buf_sz = 8 * 1024 * 1024;
     if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz)) != 0) {
-        buf_sz = 1024 * 1024;
-        (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+        buf_sz = 4 * 1024 * 1024;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz)) != 0) {
+            buf_sz = 1024 * 1024;
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, (socklen_t)sizeof(buf_sz));
+        }
     }
-    /* Bound SO_SNDBUF to 512 KB (256 KB fallback) so kernel TX bufferbloat stays 8x smaller
-     * than 4 MB while holding 4-6 full keyframes cleanly without ENOBUFS keyframe aborts. */
+    /* Bound SO_SNDBUF to 512 KB (256 KB fallback) to prevent Wi-Fi kernel TX bufferbloat;
+     * multi-MB 3.5K/5K/6K keyframes drain cleanly via bounded ENOBUFS micro-retries in emit_shard. */
     buf_sz = 512 * 1024;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, (socklen_t)sizeof(buf_sz)) != 0) {
         buf_sz = 256 * 1024;
@@ -659,11 +662,14 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
     }
     st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
     if (st == MD_ERR_BUSY) {
-        /* Briefly retry transient ENOBUFS/EAGAIN within the 1200 us per-frame budget so an IDR
-         * keyframe is never aborted halfway. If a shard still hits ENOBUFS, treat it like a
-         * single air drop so remaining data + FEC parity shards stay in the ring and transmit. */
-        int retries = ((hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u) ? 4 : 1;
-        for (int r = 0; r < retries && st == MD_ERR_BUSY && tr->shard_pace_accum_us < 1200u; ++r) {
+        /* Briefly retry transient ENOBUFS/EAGAIN within a bounded per-frame budget (4000 us for
+         * multi-MB 3.5K/5K/6K keyframes, 1200 us for P-frames) so IDR keyframes never truncate.
+         * If a shard still hits ENOBUFS, treat it like a single air drop so remaining data + FEC
+         * parity shards stay in the ring and transmit. */
+        bool is_key = (hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
+        int retries = is_key ? 6 : 1;
+        uint32_t busy_budget_us = is_key ? 4000u : 1200u;
+        for (int r = 0; r < retries && st == MD_ERR_BUSY && tr->shard_pace_accum_us < busy_budget_us; ++r) {
             struct timespec ts;
             ts.tv_sec = 0;
             ts.tv_nsec = 250000L;
@@ -831,8 +837,9 @@ static MdStatus md_client_prepare_hs_msg1_locked(MdTransport *tr,
     memset(&init_p, 0, sizeof(init_p));
     init_p.handshake_seq = seq;
     init_p.client_time_us = now_us;
-    init_p.viewport_width = tr->stream_cfg.target_width ? tr->stream_cfg.target_width : 1920u;
-    init_p.viewport_height = tr->stream_cfg.target_height ? tr->stream_cfg.target_height : 1080u;
+    /* Preserve 0x0 ("Native") end-to-end instead of silently forcing 1920x1080. */
+    init_p.viewport_width = tr->stream_cfg.target_width;
+    init_p.viewport_height = tr->stream_cfg.target_height;
     init_p.target_fps = tr->stream_cfg.target_fps ? tr->stream_cfg.target_fps : 60u;
     init_p.max_bitrate_kbps = tr->stream_cfg.max_bitrate_kbps;
     init_p.codec = (uint8_t)(tr->stream_cfg.codec ? tr->stream_cfg.codec : MD_CODEC_HEVC);

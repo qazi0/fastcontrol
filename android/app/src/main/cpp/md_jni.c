@@ -1428,11 +1428,11 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientCreate(JNIEnv *env,
     md_copy_jstring_cstr(env, device_name, cfg.device_name, sizeof(cfg.device_name));
     cfg.path_count = md_jni_extract_paths(env, hosts, ports, path_kinds, cfg.paths);
 
-    cfg.initial_stream.target_width = target_width > 0 && target_width <= 65535 ? (uint16_t)target_width : 1920u;
-    cfg.initial_stream.target_height = target_height > 0 && target_height <= 65535 ? (uint16_t)target_height : 1080u;
+    cfg.initial_stream.target_width = target_width >= 0 && target_width <= 65535 ? (uint16_t)target_width : 0u;
+    cfg.initial_stream.target_height = target_height >= 0 && target_height <= 65535 ? (uint16_t)target_height : 0u;
     cfg.initial_stream.target_fps = target_fps > 0 && target_fps <= 240 ? (uint16_t)target_fps : 60u;
     cfg.initial_stream.max_bitrate_kbps =
-        max_bitrate_kbps > 0 && max_bitrate_kbps <= 65535 ? (uint16_t)max_bitrate_kbps : 14000u;
+        max_bitrate_kbps > 0 && max_bitrate_kbps <= 65535 ? (uint16_t)max_bitrate_kbps : 40000u;
     cfg.initial_stream.codec = (MdVideoCodec)codec;
     cfg.initial_stream.preset = (MdQualityPreset)preset;
     cfg.initial_stream.focus_window_id = (uint32_t)focus_window_id;
@@ -1875,11 +1875,11 @@ Java_net_siraj_fastcontrol_bridge_ScreenNative_nativeClientSetStreamConfig(JNIEn
     }
     MdStreamConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.target_width = target_width > 0 && target_width <= 65535 ? (uint16_t)target_width : 1920u;
-    cfg.target_height = target_height > 0 && target_height <= 65535 ? (uint16_t)target_height : 1080u;
+    cfg.target_width = target_width >= 0 && target_width <= 65535 ? (uint16_t)target_width : 0u;
+    cfg.target_height = target_height >= 0 && target_height <= 65535 ? (uint16_t)target_height : 0u;
     cfg.target_fps = target_fps > 0 && target_fps <= 240 ? (uint16_t)target_fps : 60u;
     cfg.max_bitrate_kbps =
-        max_bitrate_kbps > 0 && max_bitrate_kbps <= 65535 ? (uint16_t)max_bitrate_kbps : 14000u;
+        max_bitrate_kbps > 0 && max_bitrate_kbps <= 65535 ? (uint16_t)max_bitrate_kbps : 40000u;
     cfg.codec = (MdVideoCodec)codec;
     cfg.preset = (MdQualityPreset)preset;
     cfg.focus_window_id = (uint32_t)focus_window_id;

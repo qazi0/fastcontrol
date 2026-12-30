@@ -235,8 +235,15 @@ class ShellProtocolTest {
 
     @Test
     fun encodeSizePreservesPortraitAndLandscapeOrientation() {
-        // Native 1080x2400 with no cap
-        assertEquals(1080 to 2400, ShellVideoEncoder.computeEncodeSize(1080, 2400, 0, 0, 8))
+        // Native 0x0 sizing across phone, QHD+, tablet, and 4K displays (zero arbitrary 2560 cap)
+        assertEquals(1080 to 2400, ShellVideoEncoder.computeEncodeSize(1080, 2400, 0, 0, 2, 2))
+        assertEquals(1440 to 3120, ShellVideoEncoder.computeEncodeSize(1440, 3120, 0, 0, 2, 2))
+        assertEquals(2560 to 1600, ShellVideoEncoder.computeEncodeSize(2560, 1600, 0, 0, 2, 2))
+        assertEquals(3840 to 2160, ShellVideoEncoder.computeEncodeSize(3840, 2160, 0, 0, 2, 2))
+
+        // Requested bounds >= native preserve full native resolution without upscaling or 2560 clamp
+        assertEquals(1440 to 3120, ShellVideoEncoder.computeEncodeSize(1440, 3120, 4096, 4096, 2, 2))
+        assertEquals(3840 to 2160, ShellVideoEncoder.computeEncodeSize(3840, 2160, 3840, 2160, 2, 2))
 
         // Portrait 1080x2400 capped by 1920x1080 bounding box -> preserves portrait (long side <= 1920)
         val (pw, ph) = ShellVideoEncoder.computeEncodeSize(1080, 2400, 1920, 1080, 16)
@@ -253,6 +260,32 @@ class ShellProtocolTest {
         assertEquals(0, lh % 16)
         assertEquals(ph, lw)
         assertEquals(pw, lh)
+    }
+
+    @Test
+    fun hardwareLimitsClampAndFallbackProgression() {
+        // Within hardware VideoCapabilities upper bounds -> untouched native
+        assertEquals(1440 to 3120, ShellVideoEncoder.clampToHardwareLimits(1440, 3120, 4096, 4096, 2, 2))
+        assertEquals(3840 to 2160, ShellVideoEncoder.clampToHardwareLimits(3840, 2160, 4096, 2160, 2, 2))
+
+        // Exceeds hardware VideoCapabilities upper bounds -> aspect-preserving aligned clamp
+        val (cw, ch) = ShellVideoEncoder.clampToHardwareLimits(3840, 2160, 2560, 1440, 16, 16)
+        assertEquals(2560, cw)
+        assertEquals(1440, ch)
+
+        val (pw, ph) = ShellVideoEncoder.clampToHardwareLimits(1440, 3120, 2160, 2160, 8, 8)
+        assertTrue(pw <= 2160 && ph <= 2160)
+        assertEquals(0, pw % 8)
+        assertEquals(0, ph % 8)
+        assertTrue(ph > pw)
+
+        // Fallback progression steps down from actual native/attempted edge (starts above 2560 for >4K)
+        assertEquals(3840, ShellVideoEncoder.pickSmallerSizeCap(5120, 2880, 0))
+        assertEquals(2560, ShellVideoEncoder.pickSmallerSizeCap(3840, 2160, 0))
+        assertEquals(2560, ShellVideoEncoder.pickSmallerSizeCap(1440, 3120, 0))
+        assertEquals(1920, ShellVideoEncoder.pickSmallerSizeCap(1440, 3120, 2560))
+        assertEquals(1920, ShellVideoEncoder.pickSmallerSizeCap(1080, 2400, 0))
+        assertEquals(0, ShellVideoEncoder.pickSmallerSizeCap(800, 600, 800))
     }
 
     @Test

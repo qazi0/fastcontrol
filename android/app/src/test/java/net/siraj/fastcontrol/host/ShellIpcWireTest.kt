@@ -148,6 +148,15 @@ class ShellIpcWireTest {
         assertArrayEquals(pcm, af.pcm16)
 
         // Input / control commands encoded by app -> decoded by daemon ShellProtocol
+        // Native (0, 0) + 65 Mbps passes through ShellIpcWire -> ShellProtocol untouched
+        val vsNative = ShellProtocol.decodeVideoStart(
+            ShellIpcWire.encodeVideoStart(0, 0, 120, 65_000_000, ShellProtocol.CODEC_HEVC, true, false),
+        )
+        assertEquals(0, vsNative.maxWidth)
+        assertEquals(0, vsNative.maxHeight)
+        assertEquals(120, vsNative.targetFps)
+        assertEquals(65_000_000, vsNative.bitrateBps)
+
         val vs = ShellProtocol.decodeVideoStart(
             ShellIpcWire.encodeVideoStart(1080, 2400, 120, 24_000_000, ShellProtocol.CODEC_HEVC, true, false),
         )

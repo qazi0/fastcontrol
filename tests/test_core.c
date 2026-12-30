@@ -2861,6 +2861,407 @@ static void test_android_host_protocol(void) {
     hub_destroy(hub);
 }
 
+/* 22. Native 0x0 / Retina / 5K / 6K resolution, multi-MB FEC/NACK, and 65 Mbps ABR caps */
+typedef struct LargeFecTestCtx {
+    MdVideoReassembler *reasm;
+    uint32_t drop_shard_a;
+    uint32_t drop_shard_b;
+    uint32_t total_emitted;
+    uint32_t data_emitted;
+    uint32_t parity_emitted;
+    uint32_t nacks_seen;
+    MdVideoNack last_nack;
+    bool got_frame;
+    uint16_t got_w;
+    uint16_t got_h;
+    size_t got_len;
+    const uint8_t *expected_buf;
+    bool payload_match;
+} LargeFecTestCtx;
+
+static void large_fec_on_frame(void *ctx,
+                               const uint8_t *frame_data,
+                               size_t frame_len,
+                               uint32_t frame_id,
+                               uint64_t pts_us,
+                               MdVideoCodec codec,
+                               uint16_t width,
+                               uint16_t height,
+                               uint8_t flags) {
+    (void)frame_id;
+    (void)pts_us;
+    (void)codec;
+    (void)flags;
+    LargeFecTestCtx *c = (LargeFecTestCtx *)ctx;
+    c->got_frame = true;
+    c->got_w = width;
+    c->got_h = height;
+    c->got_len = frame_len;
+    c->payload_match = (c->expected_buf != NULL && memcmp(frame_data, c->expected_buf, frame_len) == 0);
+}
+
+static void large_fec_on_nack(void *ctx, const MdVideoNack *nack) {
+    LargeFecTestCtx *c = (LargeFecTestCtx *)ctx;
+    c->nacks_seen += 1u;
+    c->last_nack = *nack;
+}
+
+static MdStatus large_fec_emit_cb(void *ctx,
+                                  const MdVideoShardHeader *hdr,
+                                  const uint8_t *payload) {
+    LargeFecTestCtx *c = (LargeFecTestCtx *)ctx;
+    c->total_emitted += 1u;
+    bool is_parity = (hdr->flags & MD_VIDEO_FLAG_PARITY) != 0u;
+    if (is_parity) {
+        c->parity_emitted += 1u;
+    } else {
+        c->data_emitted += 1u;
+        if (hdr->shard_idx == c->drop_shard_a || hdr->shard_idx == c->drop_shard_b) {
+            return MD_OK;
+        }
+    }
+    md_video_reasm_push_shard(c->reasm, hdr, payload, 1000000ULL,
+                              large_fec_on_frame, c, large_fec_on_nack, c);
+    return MD_OK;
+}
+
+static MdStatus large_fec_resend_cb(void *ctx,
+                                    const MdVideoShardHeader *hdr,
+                                    const uint8_t *payload) {
+    LargeFecTestCtx *c = (LargeFecTestCtx *)ctx;
+    md_video_reasm_push_shard(c->reasm, hdr, payload, 1020000ULL,
+                              large_fec_on_frame, c, large_fec_on_nack, c);
+    return MD_OK;
+}
+
+typedef struct NativeTrHostProbe {
+    pthread_mutex_t mu;
+    bool got_cfg;
+    MdStreamConfig cfg;
+} NativeTrHostProbe;
+
+static void native_tr_host_ctrl_cb(void *ctx,
+                                   MdCtrlKind kind,
+                                   const uint8_t *payload,
+                                   size_t payload_len) {
+    NativeTrHostProbe *p = (NativeTrHostProbe *)ctx;
+    if (kind == MD_CTRL_STREAM_CONFIG) {
+        MdStreamConfig decoded;
+        if (md_wire_decode_stream_config(payload, payload_len, &decoded) == MD_OK) {
+            pthread_mutex_lock(&p->mu);
+            p->cfg = decoded;
+            p->got_cfg = true;
+            pthread_mutex_unlock(&p->mu);
+        }
+    }
+}
+
+typedef struct NativeTrClientProbe {
+    pthread_mutex_t mu;
+    bool got_frame;
+    uint16_t width;
+    uint16_t height;
+    size_t len;
+} NativeTrClientProbe;
+
+static void native_tr_client_video_cb(void *ctx,
+                                      const uint8_t *frame_data,
+                                      size_t frame_len,
+                                      uint32_t frame_id,
+                                      uint64_t pts_us,
+                                      MdVideoCodec codec,
+                                      uint16_t width,
+                                      uint16_t height,
+                                      uint8_t flags) {
+    (void)frame_data;
+    (void)frame_id;
+    (void)pts_us;
+    (void)codec;
+    (void)flags;
+    NativeTrClientProbe *p = (NativeTrClientProbe *)ctx;
+    pthread_mutex_lock(&p->mu);
+    p->got_frame = true;
+    p->width = width;
+    p->height = height;
+    p->len = frame_len;
+    pthread_mutex_unlock(&p->mu);
+}
+
+static void test_screen_native_res_and_high_bitrate_caps(void) {
+    /* 1. Wire round-trip for 0x0 Native, 3456x2234, 5120x2880, 6016x3384, and 65000 kbps */
+    const uint16_t test_dims[][2] = {
+        { 0u, 0u },
+        { 3456u, 2234u },
+        { 3840u, 2160u },
+        { 5120u, 2880u },
+        { 6016u, 3384u }
+    };
+    for (size_t i = 0u; i < sizeof(test_dims) / sizeof(test_dims[0]); ++i) {
+        MdStreamConfig sc_in;
+        memset(&sc_in, 0, sizeof(sc_in));
+        sc_in.target_width = test_dims[i][0];
+        sc_in.target_height = test_dims[i][1];
+        sc_in.target_fps = 60u;
+        sc_in.max_bitrate_kbps = 65000u;
+        sc_in.codec = MD_CODEC_HEVC;
+        sc_in.preset = MD_QUALITY_CRISP_TEXT;
+        sc_in.hi_dpi = (uint8_t)(MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CHROMA_444);
+
+        uint8_t sc_wire[32];
+        size_t sc_len = 0u;
+        MdStreamConfig sc_out;
+        memset(&sc_out, 0, sizeof(sc_out));
+        CHECK(md_wire_encode_stream_config(&sc_in, sc_wire, sizeof(sc_wire), &sc_len) == MD_OK,
+              "stream_config encode failed for native/high-res dim");
+        CHECK(md_wire_decode_stream_config(sc_wire, sc_len, &sc_out) == MD_OK,
+              "stream_config decode failed for native/high-res dim");
+        CHECK(sc_out.target_width == test_dims[i][0] &&
+              sc_out.target_height == test_dims[i][1] &&
+              sc_out.max_bitrate_kbps == 65000u,
+              "stream_config must preserve exact native/high-res dims and 65000 kbps");
+
+        MdHandshakeInitPayload hs_in;
+        memset(&hs_in, 0, sizeof(hs_in));
+        hs_in.handshake_seq = 10u + i;
+        hs_in.client_time_us = 123456ULL;
+        hs_in.viewport_width = test_dims[i][0];
+        hs_in.viewport_height = test_dims[i][1];
+        hs_in.target_fps = 60u;
+        hs_in.max_bitrate_kbps = 65000u;
+        hs_in.codec = (uint8_t)MD_CODEC_HEVC;
+        hs_in.preset = (uint8_t)MD_QUALITY_CRISP_TEXT;
+        hs_in.path_kind = (uint8_t)MD_PATH_LAN;
+
+        uint8_t hs_wire[256];
+        size_t hs_len = 0u;
+        MdHandshakeInitPayload hs_out;
+        memset(&hs_out, 0, sizeof(hs_out));
+        CHECK(md_wire_encode_hs_init_payload(&hs_in, hs_wire, sizeof(hs_wire), &hs_len) == MD_OK,
+              "hs_init encode failed for native/high-res dim");
+        CHECK(md_wire_decode_hs_init_payload(hs_wire, hs_len, &hs_out) == MD_OK,
+              "hs_init decode failed for native/high-res dim");
+        CHECK(hs_out.viewport_width == test_dims[i][0] &&
+              hs_out.viewport_height == test_dims[i][1] &&
+              hs_out.max_bitrate_kbps == 65000u,
+              "hs_init must preserve exact native/high-res dims and 65000 kbps");
+    }
+
+    /* 2. Large 4.5 MiB 6016x3384 HEVC 4:4:4 IDR keyframe through FEC + NACK retransmit of shard 0 */
+    const size_t big_len = 4u * 1024u * 1024u + 512u * 1024u; /* 4.5 MiB > legacy 4 MiB ceiling */
+    CHECK(big_len <= MD_MAX_VIDEO_FRAME_LEN, "MD_MAX_VIDEO_FRAME_LEN must hold >= 4.5 MiB 6K IDR");
+    uint8_t *big_frame = (uint8_t *)malloc(big_len);
+    CHECK(big_frame != NULL, "malloc 4.5 MiB test frame failed");
+    if (big_frame) {
+        for (size_t i = 0u; i < big_len; ++i) {
+            big_frame[i] = (uint8_t)((i * 31u + 17u) & 0xFFu);
+        }
+
+        MdFecSender sender;
+        MdVideoReassembler reasm;
+        CHECK(md_fec_sender_init(&sender) == MD_OK, "md_fec_sender_init for 6K IDR failed");
+        CHECK(md_video_reasm_init(&reasm) == MD_OK, "md_video_reasm_init for 6K IDR failed");
+        md_fec_sender_set_network(&sender, 0u, 1500u);
+
+        /* Drop two shards from the SAME FEC group (shard 0 and shard P) so 1-parity XOR cannot
+         * recover group 0 alone, proving NACK finds shard 0 still intact in the 8192-shard TX ring! */
+        size_t expected_d = (big_len + MD_MAX_VIDEO_DATA_SHARD - 1u) / MD_MAX_VIDEO_DATA_SHARD;
+        uint32_t expected_p = (uint32_t)((expected_d + 2u) / 3u);
+        CHECK(expected_d <= MD_MAX_SHARDS_PER_FRAME && expected_p <= MD_FEC_RX_MAX_PARITY,
+              "4.5 MiB keyframe shard/parity counts must fit within raised limits");
+
+        LargeFecTestCtx fctx;
+        memset(&fctx, 0, sizeof(fctx));
+        fctx.reasm = &reasm;
+        fctx.drop_shard_a = 0u;
+        fctx.drop_shard_b = expected_p;
+        fctx.expected_buf = big_frame;
+
+        CHECK(md_fec_sender_send_frame(&sender, big_frame, big_len, 101u, 500000ULL,
+                                       MD_CODEC_HEVC, 6016u, 3384u, MD_VIDEO_FLAG_KEYFRAME,
+                                       large_fec_emit_cb, &fctx) == MD_OK,
+              "4.5 MiB 6016x3384 IDR send failed");
+        CHECK(fctx.data_emitted == expected_d && fctx.parity_emitted == expected_p,
+              "4.5 MiB keyframe emitted unexpected shard/parity counts");
+        CHECK(!fctx.got_frame && fctx.nacks_seen >= 1u,
+              "double drop in group 0 should trigger selective NACK");
+        CHECK(fctx.last_nack.frame_id == 101u && fctx.last_nack.base_shard == 0u &&
+              (fctx.last_nack.missing_mask & 1ULL) != 0u,
+              "NACK must request missing shard 0");
+
+        /* Retransmitting shard 0 via NACK enables FEC group 0 to recover shard P immediately! */
+        size_t resent = md_fec_sender_handle_nack(&sender, &fctx.last_nack, large_fec_resend_cb, &fctx);
+        CHECK(resent >= 1u, "TX ring must retain shard 0 of a 4.5 MiB keyframe for NACK retransmit");
+        CHECK(fctx.got_frame && fctx.got_len == big_len &&
+              fctx.got_w == 6016u && fctx.got_h == 3384u && fctx.payload_match,
+              "4.5 MiB 6016x3384 IDR must reassemble byte-exact after NACK + FEC recovery");
+
+        /* Also verify a 2.5 MiB 3456x2234 Retina keyframe completes with single drop via 0-RTT FEC */
+        const size_t ret_len = 2u * 1024u * 1024u + 512u * 1024u;
+        LargeFecTestCtx rctx;
+        memset(&rctx, 0, sizeof(rctx));
+        rctx.reasm = &reasm;
+        rctx.drop_shard_a = 17u;
+        rctx.drop_shard_b = 0xFFFFFFFFu;
+        rctx.expected_buf = big_frame;
+        CHECK(md_fec_sender_send_frame(&sender, big_frame, ret_len, 102u, 600000ULL,
+                                       MD_CODEC_HEVC, 3456u, 2234u, MD_VIDEO_FLAG_KEYFRAME,
+                                       large_fec_emit_cb, &rctx) == MD_OK,
+              "2.5 MiB 3456x2234 IDR send failed");
+        CHECK(rctx.got_frame && rctx.got_len == ret_len &&
+              rctx.got_w == 3456u && rctx.got_h == 2234u && rctx.payload_match,
+              "2.5 MiB 3456x2234 IDR must recover single drop via 0-RTT FEC");
+
+        md_video_reasm_destroy(&reasm);
+        md_fec_sender_destroy(&sender);
+        free(big_frame);
+    }
+
+    /* 3. ABR scaling up to 65000 kbps for MD_QUALITY_CRISP_TEXT (wired + clean Wi-Fi 6E) */
+    MdAbrController abr;
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 65000u, 60u);
+    CHECK(abr.max_kbps == 65000u && abr.target_kbps == 24000u,
+          "Crisp Text LAN ABR must start at 24 Mbps with 65 Mbps ceiling");
+
+    uint32_t out_kbps = abr.target_kbps;
+    uint32_t out_fps = abr.target_fps;
+    uint64_t now_us = 1000000ULL;
+    for (int step = 0; step < 12; ++step) {
+        now_us += 400000ULL;
+        (void)md_abr_on_feedback(&abr, 900u, 0u, now_us, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps == 65000u && out_kbps == 65000u && out_fps == 60u,
+          "wired LAN Crisp Text ABR must scale smoothly to 65000 kbps");
+
+    /* Clean Wi-Fi 6E (4 ms RTT, 0% loss) must NOT be artificially starved at 22 Mbps */
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 0u, 60u);
+    CHECK(abr.max_kbps == 65000u, "unset max_bitrate_kbps on LAN Crisp Text must default to 65000");
+    now_us = 1000000ULL;
+    for (int step = 0; step < 25; ++step) {
+        now_us += 400000ULL;
+        (void)md_abr_on_feedback(&abr, 4000u, 0u, now_us, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps == 65000u,
+          "clean 4 ms Wi-Fi 6E LAN Crisp Text ABR must scale to 65000 kbps when zero loss");
+
+    /* Congestion (80 ms RTT spike + 6% loss) must still back off immediately */
+    now_us += 500000ULL;
+    CHECK(md_abr_on_feedback(&abr, 80000u, 60u, now_us, &out_kbps, &out_fps) &&
+          out_kbps < 52000u,
+          "ABR must still back off promptly on LAN RTT bloat / loss");
+
+    /* Explicit lower client ceiling (e.g. mobile 20000 kbps) must still be honored strictly */
+    MdStreamConfig cap_cfg;
+    memset(&cap_cfg, 0, sizeof(cap_cfg));
+    cap_cfg.target_fps = 60u;
+    cap_cfg.max_bitrate_kbps = 20000u;
+    cap_cfg.preset = MD_QUALITY_CRISP_TEXT;
+    md_abr_set_stream_config(&abr, &cap_cfg);
+    CHECK(abr.max_kbps == 20000u && abr.target_kbps <= 20000u,
+          "ABR must honor explicit lower client max_bitrate_kbps ceiling");
+
+    /* 4. Live loopback MdTransport preserves 0x0 Native in handshake and delivers 5120x2880 video */
+    MdIdentity host_id, client_id;
+    CHECK(md_identity_generate(&host_id) == MD_OK && md_identity_generate(&client_id) == MD_OK,
+          "identity generate for native transport test failed");
+    MdDeviceStore store;
+    md_device_store_init(&store, NULL);
+
+    NativeTrHostProbe hprobe;
+    memset(&hprobe, 0, sizeof(hprobe));
+    pthread_mutex_init(&hprobe.mu, NULL);
+
+    MdHostTransportConfig hcfg;
+    memset(&hcfg, 0, sizeof(hcfg));
+    hcfg.listen_port = 0u;
+    hcfg.host_identity = &host_id;
+    hcfg.device_store = &store;
+    snprintf(hcfg.host_name, sizeof(hcfg.host_name), "NativeHost");
+    hcfg.callbacks.user_ctx = &hprobe;
+    hcfg.callbacks.on_ctrl_msg = native_tr_host_ctrl_cb;
+
+    MdTransport *host_tr = NULL;
+    CHECK(md_transport_host_create(&hcfg, &host_tr) == MD_OK && host_tr != NULL,
+          "host transport create failed");
+    CHECK(md_transport_host_start(host_tr) == MD_OK, "host transport start failed");
+    uint16_t udp_port = md_transport_get_bound_port(host_tr);
+    uint64_t seq_floor = 0u;
+    CHECK(md_transport_host_register_device(host_tr, client_id.x25519_pk, client_id.ed25519_pk,
+                                            "NativeClient", &seq_floor) == MD_OK,
+          "register native test device failed");
+
+    NativeTrClientProbe cprobe;
+    memset(&cprobe, 0, sizeof(cprobe));
+    pthread_mutex_init(&cprobe.mu, NULL);
+
+    MdClientTransportConfig ccfg;
+    memset(&ccfg, 0, sizeof(ccfg));
+    ccfg.client_identity = &client_id;
+    memcpy(ccfg.host_x25519_pk, host_id.x25519_pk, MD_KEY_LEN);
+    snprintf(ccfg.device_name, sizeof(ccfg.device_name), "NativeClient");
+    ccfg.path_count = 1u;
+    snprintf(ccfg.paths[0].host, sizeof(ccfg.paths[0].host), "127.0.0.1");
+    ccfg.paths[0].port = udp_port;
+    ccfg.paths[0].kind = MD_PATH_LAN;
+    ccfg.initial_stream.target_width = 0u;
+    ccfg.initial_stream.target_height = 0u;
+    ccfg.initial_stream.target_fps = 60u;
+    ccfg.initial_stream.max_bitrate_kbps = 65000u;
+    ccfg.initial_stream.codec = MD_CODEC_HEVC;
+    ccfg.initial_stream.preset = MD_QUALITY_CRISP_TEXT;
+    ccfg.initial_stream.hi_dpi = (uint8_t)(MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CHROMA_444);
+    ccfg.initial_handshake_seq = seq_floor + 1u;
+    ccfg.callbacks.user_ctx = &cprobe;
+    ccfg.callbacks.on_video_frame = native_tr_client_video_cb;
+
+    MdTransport *cl_tr = NULL;
+    CHECK(md_transport_client_create(&ccfg, &cl_tr) == MD_OK && cl_tr != NULL,
+          "client transport create failed");
+    CHECK(md_transport_client_connect(cl_tr) == MD_OK, "client native connect failed");
+
+    bool host_got_native = false;
+    for (int w = 0; w < 50; ++w) {
+        pthread_mutex_lock(&hprobe.mu);
+        host_got_native = hprobe.got_cfg;
+        pthread_mutex_unlock(&hprobe.mu);
+        if (host_got_native) break;
+        struct timespec ts = { 0, 10000000L };
+        (void)nanosleep(&ts, NULL);
+    }
+    pthread_mutex_lock(&hprobe.mu);
+    CHECK(host_got_native && hprobe.cfg.target_width == 0u && hprobe.cfg.target_height == 0u &&
+          hprobe.cfg.max_bitrate_kbps == 65000u,
+          "md_transport handshake must preserve 0x0 Native and 65000 kbps end-to-end");
+    pthread_mutex_unlock(&hprobe.mu);
+
+    uint8_t frame_5k[4096];
+    memset(frame_5k, 0x5Au, sizeof(frame_5k));
+    CHECK(md_transport_host_send_video(host_tr, frame_5k, sizeof(frame_5k), 1u, 1000ULL,
+                                       MD_CODEC_HEVC, 5120u, 2880u, MD_VIDEO_FLAG_KEYFRAME) == MD_OK,
+          "host send 5120x2880 keyframe failed");
+
+    bool client_got_5k = false;
+    for (int w = 0; w < 50; ++w) {
+        pthread_mutex_lock(&cprobe.mu);
+        client_got_5k = cprobe.got_frame;
+        pthread_mutex_unlock(&cprobe.mu);
+        if (client_got_5k) break;
+        struct timespec ts = { 0, 10000000L };
+        (void)nanosleep(&ts, NULL);
+    }
+    pthread_mutex_lock(&cprobe.mu);
+    CHECK(client_got_5k && cprobe.width == 5120u && cprobe.height == 2880u &&
+          cprobe.len == sizeof(frame_5k),
+          "client must receive 5120x2880 frame dimensions intact");
+    pthread_mutex_unlock(&cprobe.mu);
+
+    md_transport_stop(cl_tr);
+    md_transport_destroy(cl_tr);
+    md_transport_stop(host_tr);
+    md_transport_destroy(host_tr);
+    pthread_mutex_destroy(&cprobe.mu);
+    pthread_mutex_destroy(&hprobe.mu);
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -2936,6 +3337,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_antigravity_model_resolution);
     RUN_TEST(test_http_peer_conn_caps);
     RUN_TEST(test_android_host_protocol);
+    RUN_TEST(test_screen_native_res_and_high_bitrate_caps);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

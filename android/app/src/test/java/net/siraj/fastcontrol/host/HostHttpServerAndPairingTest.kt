@@ -395,9 +395,26 @@ class HostHttpServerAndPairingTest {
         assertEquals("1", txt["tls"])
         assertEquals(12, txt["fp"]?.length)
 
-        // Portrait 1080x2400 capped to 1200x1200 -> preserves aspect ratio aligned to 8px
+        // Native (0, 0) preserves full physical display pixels without arbitrary 2560 cap
+        assertEquals(1080 to 2400, Tier2MediaProjectionBackend.fitAspectBoundingBox(1080, 2400, 0, 0))
+        assertEquals(1440 to 3120, Tier2MediaProjectionBackend.fitAspectBoundingBox(1440, 3120, 0, 0))
+        assertEquals(3840 to 2160, Tier2MediaProjectionBackend.fitAspectBoundingBox(3840, 2160, 0, 0))
+        assertEquals(5120 to 2880, Tier2MediaProjectionBackend.fitAspectBoundingBox(5120, 2880, 0, 0))
+
+        // Hardware VideoCapabilities ceiling clamps Native only when physical exceeds hardware cap
+        assertEquals(
+            3840 to 2160,
+            Tier2MediaProjectionBackend.fitAspectBoundingBox(5120, 2880, 0, 0, hwMaxW = 3840, hwMaxH = 2160),
+        )
+
+        // Orientation-aware landscape viewer presets (1080p / 1600p) must NOT crush portrait phones
+        assertEquals(864 to 1920, Tier2MediaProjectionBackend.fitAspectBoundingBox(1080, 2400, 1920, 1080))
+        assertEquals(1080 to 2400, Tier2MediaProjectionBackend.fitAspectBoundingBox(1080, 2400, 2560, 1600))
+        assertEquals(1920 to 864, Tier2MediaProjectionBackend.fitAspectBoundingBox(2400, 1080, 1920, 1080))
+
+        // Portrait 1080x2400 capped to 1200x1200 -> preserves aspect ratio cleanly
         val (pw, ph) = Tier2MediaProjectionBackend.fitAspectBoundingBox(1080, 2400, 1200, 1200)
-        assertEquals(544, pw)
+        assertEquals(540, pw)
         assertEquals(1200, ph)
 
         // Landscape 2400x1080 capped to 2400x2400 -> exact native dimensions preserved

@@ -1267,10 +1267,12 @@ MdStatus fc_win_viewer_session_create(const FcWinViewerConfig *cfg,
     std::memset(&s->client_id, 0, sizeof(s->client_id));
     s->cfg = *cfg;
     if (cbs) s->cbs = *cbs;
-    if (s->cfg.target_width == 0u) s->cfg.target_width = 1920u;
-    if (s->cfg.target_height == 0u) s->cfg.target_height = 1080u;
+    if (s->cfg.target_width == 0u || s->cfg.target_height == 0u) {
+        s->cfg.target_width = 0u;
+        s->cfg.target_height = 0u;
+    }
     if (s->cfg.target_fps == 0u) s->cfg.target_fps = 120u;
-    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 50000u;
+    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 65000u;
     if (s->cfg.codec != MD_CODEC_H264 && s->cfg.codec != MD_CODEC_HEVC) {
         s->cfg.codec = fc_win_decoder_supports_codec(MD_CODEC_HEVC) ? MD_CODEC_HEVC : MD_CODEC_H264;
     }
@@ -1646,6 +1648,14 @@ static const int kCmdToggleSwap = 1001;
 static const int kCmdToggleFullScreen = 1002;
 static const int kCmdDisconnect = 1003;
 static const int kCmdToggleAudio = 1004;
+static const int kCmdStreamMenu = 1005;
+static const int kCmdResNative = 1101;
+static const int kCmdRes2560 = 1102;
+static const int kCmdRes1920 = 1103;
+static const int kCmdFps60 = 1111;
+static const int kCmdFps120 = 1112;
+static const int kCmdCodecHevc = 1121;
+static const int kCmdCodecH264 = 1122;
 
 class FcWinAudioPlayer {
 public:
@@ -1854,6 +1864,7 @@ struct FcWinViewerWindow {
     HWND hwnd = nullptr;
     HWND toolbar_hwnd = nullptr;
     HWND label_hwnd = nullptr;
+    HWND btn_stream = nullptr;
     HWND btn_audio = nullptr;
     HWND btn_swap = nullptr;
     HWND btn_fs = nullptr;
@@ -2284,17 +2295,35 @@ struct FcWinViewerWindow {
         RECT rc{};
         GetClientRect(hwnd, &rc);
         int cw = rc.right - rc.left;
-        int pill_w = std::min(840, std::max(640, cw - 32));
+        int pill_w = std::min(920, std::max(680, cw - 32));
         int pill_h = 44;
         int px = std::max(8, (cw - pill_w) / 2);
         int py = toolbar_visible ? 12 : -60;
         SetWindowPos(toolbar_hwnd, HWND_TOP, px, py, pill_w, pill_h, SWP_NOACTIVATE);
-        if (label_hwnd) SetWindowPos(label_hwnd, nullptr, 12, 10, pill_w - 422, 24, SWP_NOZORDER);
+        if (label_hwnd) SetWindowPos(label_hwnd, nullptr, 12, 10, pill_w - 504, 24, SWP_NOZORDER);
+        if (btn_stream) SetWindowPos(btn_stream, nullptr, pill_w - 484, 6, 72, 32, SWP_NOZORDER);
         if (btn_audio) SetWindowPos(btn_audio, nullptr, pill_w - 404, 6, 88, 32, SWP_NOZORDER);
         if (btn_swap) SetWindowPos(btn_swap, nullptr, pill_w - 308, 6, 108, 32, SWP_NOZORDER);
         if (btn_fs) SetWindowPos(btn_fs, nullptr, pill_w - 192, 6, 94, 32, SWP_NOZORDER);
         if (btn_disc) SetWindowPos(btn_disc, nullptr, pill_w - 90, 6, 82, 32, SWP_NOZORDER);
         ShowWindow(toolbar_hwnd, toolbar_visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+    }
+
+    void applyStreamConfig(bool reset_keyframe_wait) {
+        if (!session) return;
+        MdStreamConfig sc{};
+        sc.target_width = cfg.target_width;
+        sc.target_height = cfg.target_height;
+        sc.target_fps = cfg.target_fps;
+        sc.max_bitrate_kbps = cfg.max_bitrate_kbps;
+        sc.codec = cfg.codec;
+        sc.preset = cfg.preset;
+        sc.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
+                    (stream_audio.load(std::memory_order_acquire) ? MD_STREAM_FLAG_AUDIO : 0u);
+        if (reset_keyframe_wait) {
+            awaiting_keyframe.store(true, std::memory_order_release);
+        }
+        (void)fc_win_viewer_session_set_stream_config(session, &sc);
     }
 
     void setStreamAudio(bool enabled) {
@@ -2303,18 +2332,7 @@ struct FcWinViewerWindow {
         if (enabled) audio_player.start(48000u);
         else audio_player.stop();
         if (btn_audio) SetWindowTextW(btn_audio, enabled ? L"Audio: On" : L"Audio: Off");
-        if (session) {
-            MdStreamConfig sc{};
-            sc.target_width = cfg.target_width;
-            sc.target_height = cfg.target_height;
-            sc.target_fps = cfg.target_fps;
-            sc.max_bitrate_kbps = cfg.max_bitrate_kbps;
-            sc.codec = cfg.codec;
-            sc.preset = cfg.preset;
-            sc.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
-                        (enabled ? MD_STREAM_FLAG_AUDIO : 0u);
-            (void)fc_win_viewer_session_set_stream_config(session, &sc);
-        }
+        applyStreamConfig(false);
     }
 
     void revealToolbar(bool auto_hide) {
@@ -2399,6 +2417,113 @@ struct FcWinViewerWindow {
 };
 
 static std::map<std::string, FcWinViewerWindow *> g_win_viewers;
+
+static void show_stream_menu(FcWinViewerWindow *win) {
+    if (!win || !win->hwnd || !win->btn_stream || win->closing.load(std::memory_order_acquire)) {
+        return;
+    }
+    HWND owner_hwnd = win->hwnd;
+    std::string key_copy = win->server_key;
+    KillTimer(owner_hwnd, kTimerHideBar);
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+
+    const bool is_native = (win->cfg.target_width == 0u && win->cfg.target_height == 0u);
+    const bool is_2560 = (win->cfg.target_width == 2560u && win->cfg.target_height == 1600u);
+    const bool is_1920 = (win->cfg.target_width == 1920u && win->cfg.target_height == 1080u);
+    const bool hevc_ok = fc_win_decoder_supports_codec(MD_CODEC_HEVC);
+
+    AppendMenuW(menu, (UINT)(MF_STRING | MF_DISABLED | MF_GRAYED), 0u, L"Resolution");
+    AppendMenuW(menu, (UINT)(MF_STRING | (is_native ? MF_CHECKED : MF_UNCHECKED)),
+                (UINT_PTR)kCmdResNative, L"Native");
+    AppendMenuW(menu, (UINT)(MF_STRING | (is_2560 ? MF_CHECKED : MF_UNCHECKED)),
+                (UINT_PTR)kCmdRes2560, L"2560 x 1600");
+    AppendMenuW(menu, (UINT)(MF_STRING | (is_1920 ? MF_CHECKED : MF_UNCHECKED)),
+                (UINT_PTR)kCmdRes1920, L"1920 x 1080");
+
+    AppendMenuW(menu, (UINT)MF_SEPARATOR, 0u, nullptr);
+    AppendMenuW(menu, (UINT)(MF_STRING | MF_DISABLED | MF_GRAYED), 0u, L"Frame Rate");
+    AppendMenuW(menu, (UINT)(MF_STRING | (win->cfg.target_fps == 60u ? MF_CHECKED : MF_UNCHECKED)),
+                (UINT_PTR)kCmdFps60, L"60 FPS");
+    AppendMenuW(menu, (UINT)(MF_STRING | (win->cfg.target_fps == 120u ? MF_CHECKED : MF_UNCHECKED)),
+                (UINT_PTR)kCmdFps120, L"120 FPS");
+
+    AppendMenuW(menu, (UINT)MF_SEPARATOR, 0u, nullptr);
+    AppendMenuW(menu, (UINT)(MF_STRING | MF_DISABLED | MF_GRAYED), 0u, L"Codec");
+    UINT hevc_flags = (UINT)MF_STRING |
+                      (UINT)(win->cfg.codec == MD_CODEC_HEVC ? MF_CHECKED : MF_UNCHECKED) |
+                      (hevc_ok ? 0u : (UINT)(MF_DISABLED | MF_GRAYED));
+    AppendMenuW(menu, hevc_flags, (UINT_PTR)kCmdCodecHevc, L"HEVC");
+    AppendMenuW(menu, (UINT)(MF_STRING | (win->cfg.codec == MD_CODEC_H264 ? MF_CHECKED : MF_UNCHECKED)),
+                (UINT_PTR)kCmdCodecH264, L"H.264");
+
+    RECT brc{};
+    GetWindowRect(win->btn_stream, &brc);
+    BOOL raw_cmd = TrackPopupMenuEx(menu,
+                                    (UINT)(TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY),
+                                    (int)brc.left, (int)(brc.bottom + 4), owner_hwnd, nullptr);
+    DestroyMenu(menu);
+
+    /* Re-verify window liveness after nested TrackPopupMenuEx message loop. */
+    if (!IsWindow(owner_hwnd)) return;
+    auto live_it = g_win_viewers.find(key_copy);
+    if (live_it == g_win_viewers.end() || live_it->second != win) return;
+    if (win->closing.load(std::memory_order_acquire)) return;
+
+    int cmd = (int)raw_cmd;
+    bool changed = false;
+    bool codec_changed = false;
+    if (cmd == kCmdResNative) {
+        if (win->cfg.target_width != 0u || win->cfg.target_height != 0u) {
+            win->cfg.target_width = 0u;
+            win->cfg.target_height = 0u;
+            changed = true;
+        }
+    } else if (cmd == kCmdRes2560) {
+        if (win->cfg.target_width != 2560u || win->cfg.target_height != 1600u) {
+            win->cfg.target_width = 2560u;
+            win->cfg.target_height = 1600u;
+            changed = true;
+        }
+    } else if (cmd == kCmdRes1920) {
+        if (win->cfg.target_width != 1920u || win->cfg.target_height != 1080u) {
+            win->cfg.target_width = 1920u;
+            win->cfg.target_height = 1080u;
+            changed = true;
+        }
+    } else if (cmd == kCmdFps60) {
+        if (win->cfg.target_fps != 60u) {
+            win->cfg.target_fps = 60u;
+            changed = true;
+        }
+    } else if (cmd == kCmdFps120) {
+        if (win->cfg.target_fps != 120u) {
+            win->cfg.target_fps = 120u;
+            changed = true;
+        }
+    } else if (cmd == kCmdCodecHevc && hevc_ok) {
+        if (win->cfg.codec != MD_CODEC_HEVC) {
+            win->cfg.codec = MD_CODEC_HEVC;
+            changed = true;
+            codec_changed = true;
+        }
+    } else if (cmd == kCmdCodecH264) {
+        if (win->cfg.codec != MD_CODEC_H264) {
+            win->cfg.codec = MD_CODEC_H264;
+            changed = true;
+            codec_changed = true;
+        }
+    }
+
+    if (changed) {
+        win->applyStreamConfig(codec_changed);
+    }
+    if (win->first_frame.load(std::memory_order_relaxed)) {
+        SetTimer(owner_hwnd, kTimerHideBar, 2200u, nullptr);
+    }
+    SetFocus(owner_hwnd);
+}
 
 static void win_ui_on_audio(void *ctx,
                             const uint8_t *audio_data,
@@ -2504,7 +2629,9 @@ static LRESULT CALLBACK toolbar_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         case WM_COMMAND: {
             if (!win) break;
             int id = LOWORD(wParam);
-            if (id == kCmdToggleAudio) {
+            if (id == kCmdStreamMenu) {
+                show_stream_menu(win);
+            } else if (id == kCmdToggleAudio) {
                 bool next = !win->stream_audio.load(std::memory_order_acquire);
                 win->setStreamAudio(next);
                 SetFocus(win->hwnd);
@@ -2738,6 +2865,10 @@ static LRESULT CALLBACK viewer_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         case WM_DESTROY: {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            if (win->toolbar_hwnd) {
+                SetWindowLongPtrW(win->toolbar_hwnd, GWLP_USERDATA, 0);
+            }
             auto it = g_win_viewers.find(win->server_key);
             if (it != g_win_viewers.end() && it->second == win) {
                 g_win_viewers.erase(it);
@@ -2799,6 +2930,15 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
 
     FcWinViewerWindow *win = new FcWinViewerWindow();
     win->cfg = *cfg;
+    if (win->cfg.target_width == 0u || win->cfg.target_height == 0u) {
+        win->cfg.target_width = 0u;
+        win->cfg.target_height = 0u;
+    }
+    if (win->cfg.target_fps == 0u) win->cfg.target_fps = 120u;
+    if (win->cfg.max_bitrate_kbps == 0u) win->cfg.max_bitrate_kbps = 65000u;
+    if (win->cfg.codec != MD_CODEC_H264 && win->cfg.codec != MD_CODEC_HEVC) {
+        win->cfg.codec = fc_win_decoder_supports_codec(MD_CODEC_HEVC) ? MD_CODEC_HEVC : MD_CODEC_H264;
+    }
     win->server_key = key;
     win->ui_cb = on_ui_event;
     win->ui_ctx = ui_ctx;
@@ -2842,6 +2982,11 @@ bool fc_win_viewer_open_window(const FcWinViewerConfig *cfg,
                                       WS_CHILD | WS_VISIBLE | SS_LEFTNOWORDWRAP,
                                       12, 10, 360, 24, win->toolbar_hwnd, nullptr, hinst, nullptr);
     SendMessageW(win->label_hwnd, WM_SETFONT, (WPARAM)win->mono_font, TRUE);
+
+    win->btn_stream = CreateWindowExW(0u, L"BUTTON", L"Stream",
+                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                      204, 6, 72, 32, win->toolbar_hwnd, (HMENU)(INT_PTR)kCmdStreamMenu, hinst, nullptr);
+    SendMessageW(win->btn_stream, WM_SETFONT, (WPARAM)win->ui_font, TRUE);
 
     win->btn_audio = CreateWindowExW(0u, L"BUTTON", cfg->stream_audio ? L"Audio: On" : L"Audio: Off",
                                      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,

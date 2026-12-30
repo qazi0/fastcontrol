@@ -2,6 +2,7 @@ package net.siraj.fastcontrol.session
 
 import net.siraj.fastcontrol.bridge.MdConstants
 import net.siraj.fastcontrol.bridge.NativeTelemetry
+import net.siraj.fastcontrol.video.LowLatencyDecoder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -100,20 +101,49 @@ class ScreenSessionHelpersTest {
     }
 
     @Test
-    fun streamProfilesMatchLightDesk16AlignedParity() {
-        val crisp = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_CRISP_TEXT, 120)
-        assertEquals(Triple(2048, 1328, 25_000), crisp)
-        assertEquals(0, crisp.first % 16)
-        assertEquals(0, crisp.second % 16)
+    fun streamProfilesSupportNative65MbpsAndHardwareDecoderBounds() {
+        // Without explicit hardware cap, Crisp Text requests true Native (0, 0) @ 65 Mbps.
+        val crispNative = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_CRISP_TEXT, 120)
+        assertEquals(Triple(0, 0, 65_000), crispNative)
 
+        // With 4K / 8K hardware decoder VideoCapabilities, Crisp Text uses the exact hardware ceiling.
+        val crisp4k = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_CRISP_TEXT, 120, 4096, 2160)
+        assertEquals(Triple(4096, 2160, 65_000), crisp4k)
+        assertEquals(0, crisp4k.first % 16)
+        assertEquals(0, crisp4k.second % 16)
+
+        val crisp8k = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_CRISP_TEXT, 120, 7680, 4320)
+        assertEquals(Triple(7680, 4320, 65_000), crisp8k)
+
+        // Balanced defaults to 2560x1600 @ 25 Mbps (clamped only if decoder upper bound is smaller).
         val balanced = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_BALANCED, 60)
-        assertEquals(Triple(1664, 1072, 14_000), balanced)
+        assertEquals(Triple(2560, 1600, 25_000), balanced)
         assertEquals(0, balanced.first % 16)
         assertEquals(0, balanced.second % 16)
+
+        val balancedSmallHw = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_BALANCED, 60, 1920, 1080)
+        assertEquals(Triple(1920, 1072, 25_000), balancedSmallHw)
 
         val lowBw = ScreenSessionController.streamProfileFor(MdConstants.QUALITY_LOW_BANDWIDTH, 30)
         assertEquals(Triple(1280, 800, 6_000), lowBw)
         assertEquals(0, lowBw.first % 16)
         assertEquals(0, lowBw.second % 16)
+
+        // Dual-orientation Qualcomm 4K decoder reports 4096x4096 upper bounds with getSupportedHeightsFor(4096)=2160.
+        val qti4k = LowLatencyDecoder.resolveSupportedDecoderUpperBound(
+            rawMaxW = 4096,
+            rawMaxH = 4096,
+            isRawPairSupported = false,
+            supportedMaxHeightForMaxW = 2160,
+        )
+        assertEquals(4096 to 2160, qti4k)
+
+        val true8k = LowLatencyDecoder.resolveSupportedDecoderUpperBound(
+            rawMaxW = 7680,
+            rawMaxH = 4320,
+            isRawPairSupported = true,
+            supportedMaxHeightForMaxW = 4320,
+        )
+        assertEquals(7680 to 4320, true8k)
     }
 }

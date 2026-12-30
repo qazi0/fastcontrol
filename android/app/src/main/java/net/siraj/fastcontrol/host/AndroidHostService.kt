@@ -139,11 +139,11 @@ class AndroidHostService : Service() {
             flags: Int,
         ) {
             worker.execute {
-                val maxW = if (targetWidth > 0) targetWidth.coerceIn(256, 4096) else 2400
-                val maxH = if (targetHeight > 0) targetHeight.coerceIn(256, 4096) else 2400
+                val maxW = if (targetWidth > 0) targetWidth.coerceIn(256, 8192) else 0
+                val maxH = if (targetHeight > 0) targetHeight.coerceIn(256, 8192) else 0
                 val fps = if (targetFps > 0) targetFps.coerceIn(15, 120) else 120
-                val bitrateBps = (if (maxBitrateKbps > 0) maxBitrateKbps else 16_000)
-                    .coerceIn(500, 60_000) * 1000
+                val bitrateBps = (if (maxBitrateKbps > 0) maxBitrateKbps else 40_000)
+                    .coerceIn(500, 65_000) * 1000
                 val streamAudio = (flags and STREAM_FLAG_AUDIO) != 0
                 val req = HostStreamRequest(
                     maxWidth = maxW,
@@ -176,7 +176,7 @@ class AndroidHostService : Service() {
         }
 
         override fun onBitrateTarget(targetKbps: Int, targetFps: Int) {
-            val bps = targetKbps.coerceIn(500, 60_000) * 1000
+            val bps = targetKbps.coerceIn(500, 65_000) * 1000
             activeBackend?.setBitrate(bps)
         }
 

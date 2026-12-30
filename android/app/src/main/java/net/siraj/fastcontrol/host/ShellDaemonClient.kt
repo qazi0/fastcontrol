@@ -218,10 +218,12 @@ internal object ShellIpcWire {
         screenOffOnStart: Boolean = false,
     ): ByteArray {
         val buf = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putShort(maxWidth.coerceIn(256, 4096).toShort())
-        buf.putShort(maxHeight.coerceIn(256, 4096).toShort())
+        val wireW = if (maxWidth <= 0) 0 else maxWidth.coerceIn(256, 8192)
+        val wireH = if (maxHeight <= 0) 0 else maxHeight.coerceIn(256, 8192)
+        buf.putShort(wireW.toShort())
+        buf.putShort(wireH.toShort())
         buf.putShort(targetFps.coerceIn(15, 120).toShort())
-        buf.putInt(bitrateBps.coerceIn(500_000, 60_000_000))
+        buf.putInt(bitrateBps.coerceIn(500_000, 65_000_000))
         buf.put(codec.toByte())
         var flags = 0
         if (lowLatency) flags = flags or 1
@@ -233,7 +235,7 @@ internal object ShellIpcWire {
 
     fun encodeBitrate(bitrateBps: Int): ByteArray =
         ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-            .putInt(bitrateBps.coerceIn(500_000, 60_000_000))
+            .putInt(bitrateBps.coerceIn(500_000, 65_000_000))
             .array()
 
     fun encodeAudioStart(

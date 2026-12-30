@@ -71,7 +71,7 @@ static uint16_t clamp_win_fps(uint32_t fps) {
 
 static uint32_t clamp_win_kbps(uint32_t kbps) {
     if (kbps < 500u) return 500u;
-    if (kbps > 50000u) return 50000u;
+    if (kbps > 65000u) return 65000u;
     return kbps;
 }
 
@@ -254,10 +254,10 @@ struct MdCapturePipeline {
 
     /* Requested config (protected by lock) */
     MdVideoCodec codec = MD_CODEC_HEVC;
-    uint16_t target_width = 1920u;
-    uint16_t target_height = 1080u;
+    uint16_t target_width = 0u;
+    uint16_t target_height = 0u;
     uint16_t fps = 60u;
-    uint32_t bitrate_kbps = 14000u;
+    uint32_t bitrate_kbps = 65000u;
     uint32_t focus_window_id = 0u;
     bool crop_to_window = false;
     bool prefer_nvenc = true;
@@ -385,7 +385,7 @@ static bool init_d3d_devices(CaptureGpuResources &r, bool prefer_nvenc) {
         safe_release(nv_adapter);
         return false;
     }
-    r.desk_w = (uint16_t)std::min<LONG>(dw, 7680);
+    r.desk_w = (uint16_t)std::min<LONG>(dw, 8192);
     r.desk_h = (uint16_t)std::min<LONG>(dh, 4320);
 
     static const D3D_FEATURE_LEVEL kLevels[] = {
@@ -498,8 +498,8 @@ static bool compute_crop_and_output_geometry(const CaptureGpuResources &r,
     uint16_t oh = 0u;
 
     if (target_w == 0u || target_h == 0u) {
-        ow = align_even_u16(src_w, 320u, 3840u);
-        oh = align_even_u16(src_h, 240u, 2160u);
+        ow = align_even_u16(src_w, 320u, 8192u);
+        oh = align_even_u16(src_h, 240u, 4320u);
     } else if (!cropped && (uint16_t)r.desk_w == target_w && (uint16_t)r.desk_h == target_h &&
                (r.desk_w % 2u) == 0u && (r.desk_h % 2u) == 0u) {
         /* Exact 1:1 native full-screen match (e.g. 1920x1080 -> 1920x1080). */
@@ -522,8 +522,8 @@ static bool compute_crop_and_output_geometry(const CaptureGpuResources &r,
                 dw = dh * aspect;
             }
         }
-        ow = align_even_u16(dw, 320u, 3840u);
-        oh = align_even_u16(dh, 240u, 2160u);
+        ow = align_even_u16(dw, 320u, 8192u);
+        oh = align_even_u16(dh, 240u, 4320u);
     }
 
     *out_src = src;
@@ -765,6 +765,19 @@ static bool setup_encoder_and_vp(MdCapturePipeline *pipe, CaptureGpuResources &r
     MdStatus est = md_win_encoder_create_ex(r.enc_dev, r.enc_ctx, codec,
                                             r.out_w, r.out_h, fps, kbps, prefer_nvenc, want_444,
                                             pipe->cb, pipe->cb_ctx, &r.encoder);
+    if (est != MD_OK && (r.out_w > 3840u || r.out_h > 2160u)) {
+        /* Fallback only if this specific GPU or codec rejects dimensions above 4K. */
+        double scale = std::min(3840.0 / (double)r.out_w, 2160.0 / (double)r.out_h);
+        uint16_t fb_w = align_even_u16((double)r.out_w * scale, 320u, 3840u);
+        uint16_t fb_h = align_even_u16((double)r.out_h * scale, 240u, 2160u);
+        est = md_win_encoder_create_ex(r.enc_dev, r.enc_ctx, codec,
+                                       fb_w, fb_h, fps, kbps, prefer_nvenc, want_444,
+                                       pipe->cb, pipe->cb_ctx, &r.encoder);
+        if (est == MD_OK && r.encoder) {
+            r.out_w = fb_w;
+            r.out_h = fb_h;
+        }
+    }
     if (est != MD_OK && r.cross_adapter) {
         /* Fallback to capture adapter hardware MFT if discrete NVENC init failed. */
         safe_release(r.enc_ctx);
@@ -777,6 +790,18 @@ static bool setup_encoder_and_vp(MdCapturePipeline *pipe, CaptureGpuResources &r
         est = md_win_encoder_create_ex(r.enc_dev, r.enc_ctx, codec,
                                        r.out_w, r.out_h, fps, kbps, false, false,
                                        pipe->cb, pipe->cb_ctx, &r.encoder);
+        if (est != MD_OK && (r.out_w > 3840u || r.out_h > 2160u)) {
+            double scale = std::min(3840.0 / (double)r.out_w, 2160.0 / (double)r.out_h);
+            uint16_t fb_w = align_even_u16((double)r.out_w * scale, 320u, 3840u);
+            uint16_t fb_h = align_even_u16((double)r.out_h * scale, 240u, 2160u);
+            est = md_win_encoder_create_ex(r.enc_dev, r.enc_ctx, codec,
+                                           fb_w, fb_h, fps, kbps, false, false,
+                                           pipe->cb, pipe->cb_ctx, &r.encoder);
+            if (est == MD_OK && r.encoder) {
+                r.out_w = fb_w;
+                r.out_h = fb_h;
+            }
+        }
     }
     if (est != MD_OK || !r.encoder) {
         return false;
@@ -1610,10 +1635,15 @@ MdStatus md_capture_create(MdVideoCodec codec,
     pipe->cb = cb;
     pipe->cb_ctx = cb_ctx;
     pipe->codec = codec;
-    pipe->target_width = (width >= 320u) ? width : 1920u;
-    pipe->target_height = (height >= 240u) ? height : 1080u;
+    if (width == 0u || height == 0u) {
+        pipe->target_width = 0u;
+        pipe->target_height = 0u;
+    } else {
+        pipe->target_width = (width >= 320u) ? width : 320u;
+        pipe->target_height = (height >= 240u) ? height : 240u;
+    }
     pipe->fps = clamp_win_fps(fps);
-    pipe->bitrate_kbps = clamp_win_kbps(bitrate_kbps);
+    pipe->bitrate_kbps = (bitrate_kbps > 0u) ? clamp_win_kbps(bitrate_kbps) : 65000u;
     pipe->focus_window_id = 0u;
     pipe->crop_to_window = false;
     pipe->prefer_nvenc = true;
@@ -1731,8 +1761,15 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
 
     bool need_rebuild = false;
     EnterCriticalSection(&pipe->lock);
-    uint16_t new_w = (width >= 320u) ? width : pipe->target_width;
-    uint16_t new_h = (height >= 240u) ? height : pipe->target_height;
+    uint16_t new_w = pipe->target_width;
+    uint16_t new_h = pipe->target_height;
+    if (width == 0u && height == 0u) {
+        new_w = 0u;
+        new_h = 0u;
+    } else if (width >= 320u && height >= 240u) {
+        new_w = width;
+        new_h = height;
+    }
     uint16_t new_fps = (fps >= 10u && fps <= 144u) ? clamp_win_fps(fps) : pipe->fps;
     uint32_t new_kbps = (bitrate_kbps >= 500u) ? clamp_win_kbps(bitrate_kbps) : pipe->bitrate_kbps;
 

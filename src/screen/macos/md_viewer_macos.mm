@@ -797,10 +797,8 @@ MdStatus fc_mac_viewer_session_create(const FcMacViewerConfig *cfg,
     std::memset(&s->client_id, 0, sizeof(s->client_id));
     s->cfg = *cfg;
     if (cbs) s->cbs = *cbs;
-    if (s->cfg.target_width == 0u) s->cfg.target_width = 2560u;
-    if (s->cfg.target_height == 0u) s->cfg.target_height = 1440u;
     if (s->cfg.target_fps == 0u) s->cfg.target_fps = 120u;
-    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 50000u;
+    if (s->cfg.max_bitrate_kbps == 0u) s->cfg.max_bitrate_kbps = 65000u;
     if (s->cfg.codec != MD_CODEC_H264 && s->cfg.codec != MD_CODEC_HEVC) {
         s->cfg.codec = MD_CODEC_HEVC;
     }
@@ -2098,12 +2096,19 @@ private:
  * Native AppKit Full-Screen Remote Desktop Canvas + Auto-Hiding Toolbar
  * ========================================================================= */
 
+enum FcViewerResMode : NSInteger {
+    FC_RES_NATIVE = 0,
+    FC_RES_1600P  = 1,
+    FC_RES_1080P  = 2,
+};
+
 @class FcScreenViewerController;
 
 @interface FcRemoteCanvasView : NSView
 @property(nonatomic, weak) FcScreenViewerController *controller;
 @property(nonatomic, strong, readonly) AVSampleBufferDisplayLayer *displayLayer;
 @property(nonatomic, strong, readonly) CALayer *cursorRingLayer;
+- (void)syncBackingScale;
 @end
 
 @interface FcScreenViewerController : NSObject <NSWindowDelegate> {
@@ -2175,6 +2180,7 @@ private:
     CFRunLoopSourceRef _eventTapSource;
     id _wakeObserver;
     dispatch_group_t _connectGroup;
+    FcViewerResMode _resMode;
     MdStreamConfig _appliedStreamCfg;
     BOOL _hasAppliedStreamCfg;
 }
@@ -2246,12 +2252,37 @@ static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
         _cursorRingLayer.backgroundColor = fc_rgb(237, 237, 237, 0.14).CGColor;
         _cursorRingLayer.hidden = YES;
         [self.layer addSublayer:_cursorRingLayer];
+        [self syncBackingScale];
     }
     return self;
 }
 
 - (AVSampleBufferDisplayLayer *)displayLayer { return _displayLayer; }
 - (CALayer *)cursorRingLayer { return _cursorRingLayer; }
+
+- (void)syncBackingScale {
+    CGFloat scale = self.window.backingScaleFactor;
+    if (scale <= 0.0) {
+        NSScreen *scr = self.window.screen ?: [NSScreen mainScreen];
+        scale = (scr && scr.backingScaleFactor > 0.0) ? scr.backingScaleFactor : 2.0;
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.layer.contentsScale = scale;
+    _displayLayer.contentsScale = scale;
+    _cursorRingLayer.contentsScale = scale;
+    [CATransaction commit];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self syncBackingScale];
+}
+
+- (void)viewDidChangeBackingProperties {
+    [super viewDidChangeBackingProperties];
+    [self syncBackingScale];
+}
 
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)canBecomeKeyView { return YES; }
@@ -2263,6 +2294,7 @@ static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     [CATransaction setDisableActions:YES];
     _displayLayer.frame = self.bounds;
     [CATransaction commit];
+    [self syncBackingScale];
 }
 
 - (void)updateTrackingAreas {
@@ -2571,6 +2603,15 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _eventTap = NULL;
         _eventTapSource = NULL;
         _connectGroup = dispatch_group_create();
+        if (cfg->target_width == 0u && cfg->target_height == 0u) {
+            _resMode = FC_RES_NATIVE;
+        } else if (cfg->target_width <= 1920u && cfg->target_height <= 1080u) {
+            _resMode = FC_RES_1080P;
+        } else if (cfg->target_width <= 2560u && cfg->target_height <= 1600u) {
+            _resMode = FC_RES_1600P;
+        } else {
+            _resMode = FC_RES_NATIVE;
+        }
         std::memset(&_appliedStreamCfg, 0, sizeof(_appliedStreamCfg));
         _hasAppliedStreamCfg = NO;
     }
@@ -2840,34 +2881,44 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                                     y, totalW, 44.0);
 }
 
+- (void)resolveTargetWidth:(uint16_t *)outW
+                    height:(uint16_t *)outH
+            maxBitrateKbps:(uint16_t *)outKbps {
+    bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
+    uint16_t tw = 0u;
+    uint16_t th = 0u;
+    if (_resMode == FC_RES_1600P) {
+        tw = 2560u;
+        th = 1600u;
+    } else if (_resMode == FC_RES_1080P) {
+        tw = 1920u;
+        th = 1080u;
+    }
+    uint16_t kbps = 65000u;
+    if (isAndroid) {
+        kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 8000u :
+               (_cfg.preset == MD_QUALITY_BALANCED) ? 20000u : 65000u;
+    } else {
+        kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 12000u :
+               (_cfg.preset == MD_QUALITY_BALANCED) ? 32000u : 65000u;
+    }
+    if (outW) *outW = tw;
+    if (outH) *outH = th;
+    if (outKbps) *outKbps = kbps;
+}
+
 - (void)openAndConnect {
     [self buildWindow];
 
     bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
-    if (isAndroid) {
-        _cfg.target_width = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1280u :
-                            (_cfg.preset == MD_QUALITY_BALANCED) ? 1600u : 2400u;
-        _cfg.target_height = _cfg.target_width;
-        if (_cfg.target_fps == 0u) _cfg.target_fps = 120u;
-    } else {
-        /* Size initial stream target to the actual display resolution of this Mac. */
-        NSScreen *scr = _window.screen ?: [NSScreen mainScreen];
-        if (scr) {
-            CGFloat scale = scr.backingScaleFactor > 0.0 ? scr.backingScaleFactor : 2.0;
-            uint16_t maxW = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1920u :
-                            (_cfg.preset == MD_QUALITY_BALANCED) ? 2560u : 3840u;
-            uint16_t maxH = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1080u :
-                            (_cfg.preset == MD_QUALITY_BALANCED) ? 1440u : 2160u;
-            uint16_t pixW = (uint16_t)std::min<double>(maxW, std::round(scr.frame.size.width * scale));
-            uint16_t pixH = (uint16_t)std::min<double>(maxH, std::round(scr.frame.size.height * scale));
-            pixW &= (uint16_t)~1u;
-            pixH &= (uint16_t)~1u;
-            if (pixW >= 640u && pixH >= 400u) {
-                _cfg.target_width = pixW;
-                _cfg.target_height = pixH;
-            }
-        }
-    }
+    uint16_t initW = 0u;
+    uint16_t initH = 0u;
+    uint16_t initKbps = 65000u;
+    [self resolveTargetWidth:&initW height:&initH maxBitrateKbps:&initKbps];
+    _cfg.target_width = initW;
+    _cfg.target_height = initH;
+    _cfg.max_bitrate_kbps = initKbps;
+    if (_cfg.target_fps == 0u) _cfg.target_fps = 120u;
 
     /* Seed applied stream config so the initial full-screen resize does not trigger a redundant reconfigure. */
     std::memset(&_appliedStreamCfg, 0, sizeof(_appliedStreamCfg));
@@ -3728,33 +3779,20 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     MdStreamConfig sc;
     std::memset(&sc, 0, sizeof(sc));
     bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
+    uint16_t tw = 0u;
+    uint16_t th = 0u;
+    uint16_t kbps = 65000u;
+    [self resolveTargetWidth:&tw height:&th maxBitrateKbps:&kbps];
+    sc.target_width = tw;
+    sc.target_height = th;
+    sc.target_fps = _cfg.target_fps ? _cfg.target_fps : 120u;
+    sc.max_bitrate_kbps = kbps;
+    sc.codec = _cfg.codec;
+    sc.preset = _cfg.preset;
     if (isAndroid) {
-        uint16_t cap = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1280u :
-                       (_cfg.preset == MD_QUALITY_BALANCED) ? 1600u : 2400u;
-        sc.target_width = cap;
-        sc.target_height = cap;
-        sc.target_fps = _cfg.target_fps ? _cfg.target_fps : 120u;
-        sc.max_bitrate_kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 8000u :
-                              (_cfg.preset == MD_QUALITY_BALANCED) ? 18000u : 40000u;
-        sc.codec = _cfg.codec;
-        sc.preset = _cfg.preset;
         sc.hi_dpi = MD_STREAM_FLAG_HIDPI |
                     (_streamAudio.load(std::memory_order_relaxed) ? MD_STREAM_FLAG_AUDIO : 0u);
     } else {
-        uint16_t maxW = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1920u :
-                        (_cfg.preset == MD_QUALITY_BALANCED) ? 2560u : 3840u;
-        uint16_t maxH = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 1080u :
-                        (_cfg.preset == MD_QUALITY_BALANCED) ? 1440u : 2160u;
-        NSScreen *scr = _window.screen ?: [NSScreen mainScreen];
-        CGFloat scale = (scr && scr.backingScaleFactor > 0.0) ? scr.backingScaleFactor : 2.0;
-        NSRect content = _window ? _window.contentView.bounds : NSMakeRect(0, 0, 1920, 1080);
-        sc.target_width = (uint16_t)(std::min<double>(maxW, std::max<double>(960.0, std::round(content.size.width * scale)))) & (uint16_t)~1u;
-        sc.target_height = (uint16_t)(std::min<double>(maxH, std::max<double>(540.0, std::round(content.size.height * scale)))) & (uint16_t)~1u;
-        sc.target_fps = _cfg.target_fps;
-        sc.max_bitrate_kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 10000u :
-                              (_cfg.preset == MD_QUALITY_BALANCED) ? 28000u : 50000u;
-        sc.codec = _cfg.codec;
-        sc.preset = _cfg.preset;
         sc.hi_dpi = MD_STREAM_FLAG_HIDPI | MD_STREAM_FLAG_CLIENT_CURSOR |
                     ((_cfg.codec == MD_CODEC_HEVC && _cfg.preset == MD_QUALITY_CRISP_TEXT)
                          ? MD_STREAM_FLAG_CHROMA_444 : 0u) |
@@ -3778,6 +3816,9 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
         _hasAppliedStreamCfg = NO;
         return;
     }
+    _cfg.target_width = sc.target_width;
+    _cfg.target_height = sc.target_height;
+    _cfg.max_bitrate_kbps = sc.max_bitrate_kbps;
     _appliedStreamCfg = sc;
     _hasAppliedStreamCfg = YES;
     if (codecChanged) {
@@ -3791,8 +3832,28 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
 
 - (void)onStreamMenu:(id)sender {
     (void)sender;
+    bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Stream"];
 
+    NSMenuItem *rHdr = [[NSMenuItem alloc] initWithTitle:@"Resolution" action:nil keyEquivalent:@""];
+    rHdr.enabled = NO;
+    [menu addItem:rHdr];
+    struct { NSString *title; FcViewerResMode mode; } resChoices[3] = {
+        {@"Native", FC_RES_NATIVE},
+        {isAndroid ? @"1600p" : @"2560 x 1600", FC_RES_1600P},
+        {isAndroid ? @"1080p" : @"1920 x 1080", FC_RES_1080P}
+    };
+    for (int i = 0; i < 3; ++i) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:resChoices[i].title
+                                                    action:@selector(onPickResolution:)
+                                             keyEquivalent:@""];
+        it.target = self;
+        it.tag = (NSInteger)resChoices[i].mode;
+        it.state = (_resMode == resChoices[i].mode) ? NSControlStateValueOn : NSControlStateValueOff;
+        [menu addItem:it];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *qHdr = [[NSMenuItem alloc] initWithTitle:@"Quality" action:nil keyEquivalent:@""];
     qHdr.enabled = NO;
     [menu addItem:qHdr];
@@ -3961,6 +4022,11 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:_phoneMenuBtn];
 }
 
+- (void)onPickResolution:(NSMenuItem *)item {
+    _resMode = (FcViewerResMode)item.tag;
+    [self applyStreamConfigNow];
+}
+
 - (void)onPickPreset:(NSMenuItem *)item {
     _cfg.preset = (MdQualityPreset)item.tag;
     [self applyStreamConfigNow];
@@ -4063,12 +4129,23 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
 - (void)windowDidResize:(NSNotification *)notification {
     (void)notification;
     [self layoutToolbar];
+    [_canvasView syncBackingScale];
     [_resizeTimer invalidate];
     _resizeTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                     target:self
                                                   selector:@selector(onResizeSettled:)
                                                   userInfo:nil
                                                    repeats:NO];
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    (void)notification;
+    [_canvasView syncBackingScale];
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    (void)notification;
+    [_canvasView syncBackingScale];
 }
 
 - (void)onResizeSettled:(NSTimer *)timer {
