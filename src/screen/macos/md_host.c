@@ -716,10 +716,18 @@ static void host_set_latency_activity(ScreenHost *sh, bool active) {
 }
 
 static bool host_should_use_macos_444(const MdStreamConfig *cfg) {
+#if defined(__aarch64__)
+    /* Apple Silicon hardware VideoToolbox outputs HEVC Main/Main10 (4:2:0);
+     * use zero-copy NV12 (11.6 MB vs 30.9 MB BGRA at 3456x2234) for 2.67x lower
+     * capture memory bandwidth and zero BGRA->NV12 conversion overhead. */
+    (void)cfg;
+    return false;
+#else
     if (!cfg || cfg->codec != MD_CODEC_HEVC) {
         return false;
     }
     return (cfg->hi_dpi & MD_STREAM_FLAG_CHROMA_444) != 0u;
+#endif
 }
 
 static void host_on_captured_audio(void *ctx,

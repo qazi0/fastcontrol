@@ -2870,6 +2870,7 @@ typedef struct LargeFecTestCtx {
     uint32_t data_emitted;
     uint32_t parity_emitted;
     uint32_t nacks_seen;
+    MdVideoNack first_nack;
     MdVideoNack last_nack;
     bool got_frame;
     uint16_t got_w;
@@ -2902,6 +2903,9 @@ static void large_fec_on_frame(void *ctx,
 
 static void large_fec_on_nack(void *ctx, const MdVideoNack *nack) {
     LargeFecTestCtx *c = (LargeFecTestCtx *)ctx;
+    if (c->nacks_seen == 0u) {
+        c->first_nack = *nack;
+    }
     c->nacks_seen += 1u;
     c->last_nack = *nack;
 }
@@ -3082,14 +3086,17 @@ static void test_screen_native_res_and_high_bitrate_caps(void) {
               "4.5 MiB 6016x3384 IDR send failed");
         CHECK(fctx.data_emitted == expected_d && fctx.parity_emitted == expected_p,
               "4.5 MiB keyframe emitted unexpected shard/parity counts");
-        CHECK(!fctx.got_frame && fctx.nacks_seen >= 1u,
-              "double drop in group 0 should trigger selective NACK");
-        CHECK(fctx.last_nack.frame_id == 101u && fctx.last_nack.base_shard == 0u &&
+        CHECK(!fctx.got_frame && fctx.nacks_seen >= 2u,
+              "double drop in group 0 across two windows should emit multi-window selective NACK");
+        CHECK(fctx.first_nack.frame_id == 101u && fctx.first_nack.base_shard == 0u &&
+              (fctx.first_nack.missing_mask & 1ULL) != 0u,
+              "first NACK window must request missing shard 0");
+        CHECK(fctx.last_nack.frame_id == 101u && fctx.last_nack.base_shard == expected_p &&
               (fctx.last_nack.missing_mask & 1ULL) != 0u,
-              "NACK must request missing shard 0");
+              "second NACK window must also request missing shard expected_p in same RTT");
 
         /* Retransmitting shard 0 via NACK enables FEC group 0 to recover shard P immediately! */
-        size_t resent = md_fec_sender_handle_nack(&sender, &fctx.last_nack, large_fec_resend_cb, &fctx);
+        size_t resent = md_fec_sender_handle_nack(&sender, &fctx.first_nack, large_fec_resend_cb, &fctx);
         CHECK(resent >= 1u, "TX ring must retain shard 0 of a 4.5 MiB keyframe for NACK retransmit");
         CHECK(fctx.got_frame && fctx.got_len == big_len &&
               fctx.got_w == 6016u && fctx.got_h == 3384u && fctx.payload_match,
@@ -3125,7 +3132,7 @@ static void test_screen_native_res_and_high_bitrate_caps(void) {
     uint32_t out_kbps = abr.target_kbps;
     uint32_t out_fps = abr.target_fps;
     uint64_t now_us = 1000000ULL;
-    for (int step = 0; step < 12; ++step) {
+    for (int step = 0; step < 14; ++step) {
         now_us += 400000ULL;
         (void)md_abr_on_feedback(&abr, 900u, 0u, now_us, &out_kbps, &out_fps);
     }
@@ -3262,6 +3269,209 @@ static void test_screen_native_res_and_high_bitrate_caps(void) {
     pthread_mutex_destroy(&hprobe.mu);
 }
 
+/* 23. Multi-window NACK (>128 missing shards in 1 RTT), head-of-line expiry flush + IDR retry, ABR anti-sawtooth */
+typedef struct PerfNackCollect {
+    MdVideoNack nacks[16];
+    size_t count;
+    size_t idr_count;
+} PerfNackCollect;
+
+static void perf_collect_nack(void *ctx, const MdVideoNack *nack) {
+    PerfNackCollect *c = (PerfNackCollect *)ctx;
+    if (c->count < 16u) {
+        c->nacks[c->count] = *nack;
+    }
+    c->count += 1u;
+    if ((nack->flags & MD_NACK_FLAG_FORCE_IDR) != 0u) {
+        c->idr_count += 1u;
+    }
+}
+
+typedef struct PerfFrameCollect {
+    uint32_t frame_ids[8];
+    uint8_t flags[8];
+    size_t count;
+} PerfFrameCollect;
+
+static void perf_collect_frame(void *ctx,
+                               const uint8_t *frame_data,
+                               size_t frame_len,
+                               uint32_t frame_id,
+                               uint64_t pts_us,
+                               MdVideoCodec codec,
+                               uint16_t width,
+                               uint16_t height,
+                               uint8_t flags) {
+    (void)frame_data;
+    (void)frame_len;
+    (void)pts_us;
+    (void)codec;
+    (void)width;
+    (void)height;
+    PerfFrameCollect *f = (PerfFrameCollect *)ctx;
+    if (f->count < 8u) {
+        f->frame_ids[f->count] = frame_id;
+        f->flags[f->count] = flags;
+    }
+    f->count += 1u;
+}
+
+static void test_screen_perf_nack_flush_idr_and_abr_hysteresis(void) {
+    /* 1. Multi-window NACK covers > 128 missing shards in a SINGLE tick/RTT */
+    MdVideoReassembler reasm;
+    CHECK(md_video_reasm_init(&reasm) == MD_OK, "md_video_reasm_init for multi-window NACK failed");
+    md_video_reasm_set_rtt_us(&reasm, 5000u);
+
+    uint8_t payload[64];
+    memset(payload, 0x33, sizeof(payload));
+    MdVideoShardHeader shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    shdr.frame_id = 50u;
+    shdr.pts_us = 1000000ULL;
+    shdr.width = 3456u;
+    shdr.height = 2234u;
+    shdr.data_shards = 300u;
+    shdr.parity_shards = 0u;
+    shdr.payload_len = (uint16_t)sizeof(payload);
+    shdr.codec = (uint8_t)MD_CODEC_HEVC;
+    shdr.flags = MD_VIDEO_FLAG_KEYFRAME;
+
+    PerfNackCollect nc;
+    PerfFrameCollect fc;
+    memset(&nc, 0, sizeof(nc));
+    memset(&fc, 0, sizeof(fc));
+
+    /* Deliver only shard 0 -> shards 1..299 (299 shards > 128) are missing! */
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, payload, 1000000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.count == 0u, "single shard 0 must not prematurely NACK in-flight shards");
+
+    /* At +20 ms (> 12 ms init wait): single tick must emit 5 non-overlapping 64-shard windows
+     * covering all 299 missing shards (1..299) in ONE RTT! */
+    md_video_reasm_tick_ex(&reasm, 1020000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.count == 5u && nc.idr_count == 0u,
+          "multi-window NACK must emit 5 windows covering 299 missing shards in 1 RTT");
+    size_t bits_requested = 0u;
+    for (size_t i = 0u; i < nc.count && i < 16u; ++i) {
+        if (i > 0u) {
+            CHECK(nc.nacks[i].base_shard >= nc.nacks[i - 1u].base_shard + 64u,
+                  "multi-window NACK base_shards must be non-overlapping");
+        }
+        uint64_t m = nc.nacks[i].missing_mask;
+        while (m != 0u) {
+            bits_requested += (size_t)(m & 1ULL);
+            m >>= 1u;
+        }
+    }
+    CHECK(bits_requested == 299u, "multi-window NACK must request all 299 missing shards in 1 RTT");
+
+    /* 2. Head-of-line expiry flushes completed newer Frame N+1 AND retries FORCE_IDR until IDR arrives */
+    md_video_reasm_reset(&reasm);
+    md_video_reasm_set_rtt_us(&reasm, 5000u);
+    memset(&nc, 0, sizeof(nc));
+    memset(&fc, 0, sizeof(fc));
+
+    /* Frame 60 (P-frame, incomplete: only shard 0 of 4 arrives) */
+    shdr.frame_id = 60u;
+    shdr.data_shards = 4u;
+    shdr.flags = 0u;
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, payload, 2000000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+
+    /* Frame 61 (P-frame, COMPLETE: 1 of 1 shard arrives, waiting head-of-line behind Frame 60) */
+    shdr.frame_id = 61u;
+    shdr.data_shards = 1u;
+    shdr.flags = 0u;
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, payload, 2005000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 0u, "completed frame 61 must wait head-of-line while frame 60 is active");
+
+    /* At t=2,250,000 us (> 240 ms deadline): tick expires frame 60, IMMEDIATELY flushes frame 61,
+     * and sets pending_idr_recovery with IDR #1. */
+    md_video_reasm_tick_ex(&reasm, 2250000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 1u && fc.frame_ids[0] == 61u,
+          "md_video_reasm_tick_ex must immediately flush completed frame 61 when frame 60 expires");
+    CHECK(nc.idr_count == 1u && reasm.pending_idr_recovery,
+          "expired frame must trigger IDR #1 and latch pending_idr_recovery");
+
+    /* Simulate lost UDP FORCE_IDR packet on a static screen (zero new shards arrive):
+     * after idr_cooldown_us (300 ms), tick MUST retry FORCE_IDR automatically! */
+    md_video_reasm_tick_ex(&reasm, 2400000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.idr_count == 1u, "IDR retry must respect 300 ms cooldown");
+    md_video_reasm_tick_ex(&reasm, 2560000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.idr_count == 2u && reasm.pending_idr_recovery,
+          "pending_idr_recovery must retry FORCE_IDR automatically on static screen");
+
+    /* Deliver completed keyframe 62 -> clears pending_idr_recovery so retries stop! */
+    shdr.frame_id = 62u;
+    shdr.data_shards = 1u;
+    shdr.flags = MD_VIDEO_FLAG_KEYFRAME;
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, payload, 2570000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 2u && fc.frame_ids[1] == 62u && !reasm.pending_idr_recovery,
+          "completed keyframe must clear pending_idr_recovery");
+    md_video_reasm_tick_ex(&reasm, 3200000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.idr_count == 2u, "no further IDR retries after completed keyframe received");
+
+    md_video_reasm_destroy(&reasm);
+
+    /* 3. ABR congestion ceiling + >= 2 s hold + >= 1.5 s / 12% upward notification hysteresis */
+    MdAbrController abr;
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 65000u, 60u);
+    uint32_t out_kbps = abr.target_kbps;
+    uint32_t out_fps = abr.target_fps;
+    uint64_t t = 1000000ULL;
+
+    /* Climb on clean 4 ms Wi-Fi 6E and verify upward notifications stay sparse (<= 3 in 5 s) */
+    uint32_t up_notifies = 0u;
+    for (int i = 0; i < 12; ++i) {
+        t += 400000ULL;
+        if (md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps)) {
+            ++up_notifies;
+        }
+    }
+    CHECK(up_notifies <= 4u && abr.target_kbps >= 40000u,
+          "ABR upward notifications must be rate-limited (no 15-reconfig storm)");
+
+    /* Trigger congestion at current bitrate -> immediate downward cut + learned ceiling */
+    uint32_t pre_cong = abr.target_kbps;
+    t += 400000ULL;
+    CHECK(md_abr_on_feedback(&abr, 80000u, 50u, t, &out_kbps, &out_fps) && out_kbps < pre_cong,
+          "ABR must apply downward congestion cut immediately");
+    uint32_t learned_ceil = abr.congestion_ceiling_kbps;
+    uint32_t post_cut = abr.target_kbps;
+    CHECK(learned_ceil > 0u && learned_ceil < pre_cong,
+          "ABR must learn a congestion ceiling below pre-congestion bitrate");
+
+    /* During the 2.0 s post-congestion hold (4 x 400 ms = 1.6 s), bitrate must NOT bounce up */
+    for (int i = 0; i < 4; ++i) {
+        t += 400000ULL;
+        (void)md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps == post_cut,
+          "ABR must hold steady for >= 2.0 s after a congestion cut");
+
+    /* Over the next 6 s of clean link (< 12 s decay window), ABR settles at learned_ceil (no sawtooth!) */
+    for (int i = 0; i < 15; ++i) {
+        t += 400000ULL;
+        (void)md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps <= learned_ceil && abr.target_kbps >= post_cut,
+          "ABR must stay bounded by learned congestion ceiling instead of sawtoothing back to 65 Mbps");
+
+    /* After >= 12 s clean link, learned ceiling decays upward so link can recover cleanly */
+    for (int i = 0; i < 20; ++i) {
+        t += 1000000ULL;
+        (void)md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps > learned_ceil,
+          "ABR learned congestion ceiling must slowly decay upward after >= 12 s of clean link");
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -3338,6 +3548,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_http_peer_conn_caps);
     RUN_TEST(test_android_host_protocol);
     RUN_TEST(test_screen_native_res_and_high_bitrate_caps);
+    RUN_TEST(test_screen_perf_nack_flush_idr_and_abr_hysteresis);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

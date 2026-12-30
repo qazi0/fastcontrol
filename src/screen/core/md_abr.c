@@ -89,6 +89,8 @@ void md_abr_set_path(MdAbrController *abr, MdPathKind path_kind) {
     abr->min_rtt_us = 0u;
     abr->congested_streak = 0u;
     abr->clean_streak = 0u;
+    abr->congestion_ceiling_kbps = 0u;
+    abr->congestion_ceiling_set_us = 0u;
     md_abr_apply_bounds(abr, abr->configured_max_kbps);
 }
 
@@ -102,6 +104,9 @@ void md_abr_set_stream_config(MdAbrController *abr, const MdStreamConfig *cfg) {
     }
     abr->preset = cfg->preset;
     abr->configured_max_kbps = cfg->max_bitrate_kbps;
+    if (cfg->max_bitrate_kbps > 0u && abr->congestion_ceiling_kbps > (uint32_t)cfg->max_bitrate_kbps) {
+        abr->congestion_ceiling_kbps = (uint32_t)cfg->max_bitrate_kbps;
+    }
     if (cfg->target_fps >= 15u && cfg->target_fps <= 144u) {
         abr->base_fps = cfg->target_fps;
         if (abr->target_fps > abr->base_fps || abr->congested_streak == 0u) {
@@ -162,11 +167,26 @@ bool md_abr_on_feedback(MdAbrController *abr,
                      (abr->min_rtt_us > 0u && rtt_us > abr->min_rtt_us * 2u + rel_slack_us);
     bool severe_bloat = (rtt_us >= (is_tailscale ? 260000u : 150000u)) || (loss_permille >= 150u);
     bool congested = (loss_permille >= 40u) || rtt_spike;
-    uint64_t cong_cooldown_us = severe_bloat ? 300000u : 450000u;
+    uint64_t cong_cooldown_us = severe_bloat ? 500000u : 700000u;
 
     if (congested) {
         abr->clean_streak = 0u;
-        if (now_us >= abr->last_congestion_us + cong_cooldown_us) {
+        if (abr->last_congestion_us == 0u || now_us >= abr->last_congestion_us + cong_cooldown_us) {
+            uint32_t pre_cut_kbps = abr->target_kbps;
+            uint32_t learned = (pre_cut_kbps * 85u) / 100u;
+            if (learned < abr->min_kbps) {
+                learned = abr->min_kbps;
+            }
+            if (learned > eff_max_kbps) {
+                learned = eff_max_kbps;
+            }
+            if (abr->congestion_ceiling_kbps == 0u || learned < abr->congestion_ceiling_kbps) {
+                abr->congestion_ceiling_kbps = learned;
+            } else {
+                abr->congestion_ceiling_kbps = (abr->congestion_ceiling_kbps + learned) / 2u;
+            }
+            abr->congestion_ceiling_set_us = now_us;
+
             if (loss_permille >= 150u) {
                 if (abr->congested_streak < 255u) {
                     abr->congested_streak++;
@@ -174,7 +194,7 @@ bool md_abr_on_feedback(MdAbrController *abr,
             } else {
                 abr->congested_streak = 0u;
             }
-            uint32_t drop_pct = severe_bloat ? 40u : 25u;
+            uint32_t drop_pct = severe_bloat ? 35u : 25u;
             uint32_t reduced = abr->target_kbps - (abr->target_kbps * drop_pct) / 100u;
             if (reduced < abr->min_kbps) {
                 reduced = abr->min_kbps;
@@ -190,22 +210,50 @@ bool md_abr_on_feedback(MdAbrController *abr,
     } else if (loss_permille < 20u &&
                rtt_us < (is_tailscale ? 110000u : 45000u) &&
                !(abr->min_rtt_us > 0u && !is_tailscale && rtt_us > abr->min_rtt_us + 12000u) &&
-               now_us >= abr->last_congestion_us + 650000u &&
+               (abr->last_congestion_us == 0u || now_us >= abr->last_congestion_us + 2000000ULL) &&
                now_us >= abr->last_update_us + 350000u) {
         abr->congested_streak = 0u;
         if (abr->clean_streak < 255u) {
             abr->clean_streak++;
         }
+
+        /* Decay learned congestion ceiling slowly after >= 12 s of clean zero-congestion link. */
+        if (abr->congestion_ceiling_kbps > 0u &&
+            now_us >= abr->congestion_ceiling_set_us + 12000000ULL) {
+            uint32_t lifted = abr->congestion_ceiling_kbps +
+                              (abr->congestion_ceiling_kbps * 15u + 99u) / 100u;
+            if (lifted >= eff_max_kbps) {
+                abr->congestion_ceiling_kbps = 0u;
+                abr->congestion_ceiling_set_us = 0u;
+            } else {
+                abr->congestion_ceiling_kbps = lifted;
+                abr->congestion_ceiling_set_us = now_us;
+            }
+        }
+
+        uint32_t probe_cap = eff_max_kbps;
+        if (abr->congestion_ceiling_kbps > 0u && abr->congestion_ceiling_kbps < probe_cap) {
+            probe_cap = abr->congestion_ceiling_kbps;
+        }
+
         uint32_t step = is_tailscale
                           ? 600u
                           : ((is_wired_lan && rtt_us > 0u && rtt_us < 2500u && loss_permille < 10u)
                                  ? 6000u
                                  : (!is_noisy_wifi ? 2500u : 1500u));
-        uint32_t grown = abr->target_kbps + step;
-        if (grown > eff_max_kbps) {
-            grown = eff_max_kbps;
+        /* Damp probe steps when approaching a learned congestion ceiling to prevent sawtooth. */
+        if (abr->congestion_ceiling_kbps > 0u &&
+            abr->target_kbps * 4u >= probe_cap * 3u) {
+            step = (step >= 1500u) ? (step / 3u) : 500u;
         }
-        abr->target_kbps = grown;
+
+        uint32_t grown = abr->target_kbps + step;
+        if (grown > probe_cap) {
+            grown = probe_cap;
+        }
+        if (grown > abr->target_kbps) {
+            abr->target_kbps = grown;
+        }
         /* Restore user-selected capture FPS quickly (~0.7s of clean link) once loss clears. */
         if (abr->target_fps < abr->base_fps && abr->clean_streak >= 2u) {
             abr->clean_streak = 0u;
@@ -214,17 +262,34 @@ bool md_abr_on_feedback(MdAbrController *abr,
         abr->last_update_us = now_us;
     }
 
-    uint32_t diff_kbps = (abr->target_kbps > abr->last_notified_kbps)
-                           ? (abr->target_kbps - abr->last_notified_kbps)
-                           : (abr->last_notified_kbps - abr->target_kbps);
+    bool fps_changed = (abr->target_fps != abr->last_notified_fps);
     bool clamped_down = abr->ceiling_clamped || (abr->last_notified_kbps > eff_max_kbps);
-    bool meaningful = clamped_down ||
-                      (abr->target_fps != abr->last_notified_fps) ||
-                      (abr->last_notified_kbps == 0u) ||
-                      (diff_kbps * 20u >= abr->last_notified_kbps);
+    bool is_cut = (abr->target_kbps < abr->last_notified_kbps);
+    bool is_rise = (abr->target_kbps > abr->last_notified_kbps);
+    uint32_t diff_kbps = is_rise ? (abr->target_kbps - abr->last_notified_kbps)
+                                 : (abr->last_notified_kbps - abr->target_kbps);
 
-    if (meaningful &&
-        (clamped_down || abr->last_notify_us == 0u || now_us >= abr->last_notify_us + 250000u)) {
+    /* Asymmetric notification hysteresis: apply cuts, clamps, and FPS changes immediately,
+     * while rate-limiting upward encoder bitrate reconfigs (>= 1.5 s and >= 12% delta) to
+     * prevent codec reconfig storms (e.g. Qualcomm CCodecConfig coded.init-data stalls). */
+    bool should_notify = false;
+    if (clamped_down || fps_changed || abr->last_notified_kbps == 0u) {
+        should_notify = true;
+    } else if (is_cut) {
+        if (diff_kbps * 20u >= abr->last_notified_kbps &&
+            (abr->last_notify_us == 0u || now_us >= abr->last_notify_us + 250000u)) {
+            should_notify = true;
+        }
+    } else if (is_rise) {
+        bool hit_top = (abr->target_kbps == eff_max_kbps && diff_kbps * 20u >= abr->last_notified_kbps);
+        bool big_step = (diff_kbps * 100u >= abr->last_notified_kbps * 12u);
+        if ((big_step || hit_top) &&
+            (abr->last_notify_us == 0u || now_us >= abr->last_notify_us + 1500000ULL)) {
+            should_notify = true;
+        }
+    }
+
+    if (should_notify) {
         abr->last_notified_kbps = abr->target_kbps;
         abr->last_notified_fps = abr->target_fps;
         abr->last_notify_us = now_us;

@@ -114,6 +114,8 @@ typedef struct MdVideoReassembler {
     uint32_t loss_permille;
     uint32_t consecutive_drops;
     uint32_t rtt_us;
+    bool pending_idr_recovery;
+    uint32_t pending_idr_frame_id;
 } MdVideoReassembler;
 
 typedef void (*MdReasmEmitFrameFn)(void *ctx,
@@ -146,6 +148,13 @@ void md_video_reasm_tick(MdVideoReassembler *r,
                          uint64_t now_us,
                          MdReasmEmitNackFn on_nack,
                          void *nack_ctx);
+
+void md_video_reasm_tick_ex(MdVideoReassembler *r,
+                            uint64_t now_us,
+                            MdReasmEmitFrameFn on_frame,
+                            void *frame_ctx,
+                            MdReasmEmitNackFn on_nack,
+                            void *nack_ctx);
 
 /* ---- Priority Reliable-Ordered Control Channel ---- */
 
@@ -260,6 +269,8 @@ typedef struct MdAbrController {
     uint64_t last_update_us;
     uint64_t last_notify_us;
     uint64_t last_congestion_us;
+    uint32_t congestion_ceiling_kbps;
+    uint64_t congestion_ceiling_set_us;
     uint8_t congested_streak;
     uint8_t clean_streak;
     bool ceiling_clamped;

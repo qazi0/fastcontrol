@@ -329,10 +329,12 @@ public:
                                          MdVideoCodec codec,
                                          uint8_t flags,
                                          bool *out_is_keyframe,
-                                         bool *out_format_changed) {
+                                         bool *out_format_changed,
+                                         bool *out_is_config_only = NULL) {
         (void)pts_us;
         if (out_is_keyframe) *out_is_keyframe = false;
         if (out_format_changed) *out_format_changed = false;
+        if (out_is_config_only) *out_is_config_only = false;
         if (!annexb || len < 5u) return NULL;
         if (codec != MD_CODEC_HEVC && codec != MD_CODEC_H264) return NULL;
 
@@ -343,6 +345,7 @@ public:
 
         bool params_changed = false;
         bool is_keyframe = ((flags & MD_VIDEO_FLAG_KEYFRAME) != 0u);
+        bool has_vcl = false;
         scratch_.clear();
         scratch_.reserve(len + 64u);
 
@@ -379,8 +382,11 @@ public:
                         }
                     } else if (nt == 35u) {
                         skip_nalu = true; /* AUD */
-                    } else if (nt >= 16u && nt <= 21u) {
-                        is_keyframe = true;
+                    } else if (nt <= 31u) {
+                        has_vcl = true;
+                        if (nt >= 16u && nt <= 21u) {
+                            is_keyframe = true;
+                        }
                     }
                 } else {
                     uint8_t nt = (uint8_t)(nalu[0] & 0x1Fu);
@@ -398,8 +404,11 @@ public:
                         }
                     } else if (nt == 9u) {
                         skip_nalu = true; /* AUD */
-                    } else if (nt == 5u) {
-                        is_keyframe = true;
+                    } else if (nt >= 1u && nt <= 5u) {
+                        has_vcl = true;
+                        if (nt == 5u) {
+                            is_keyframe = true;
+                        }
                     }
                 }
 
@@ -418,13 +427,19 @@ public:
 
         if (params_changed || !fmt_desc_) {
             if (!rebuildFormatDesc()) {
+                if (!has_vcl && out_is_config_only) {
+                    *out_is_config_only = true;
+                }
                 return NULL;
             }
             pending_fmt_change_ = true;
         }
-        if (!fmt_desc_ || scratch_.empty()) {
-            /* Standalone SPS/PPS/VPS config packet (e.g. Android MediaCodec CODEC_CONFIG):
-             * preserve pending_fmt_change_ so the next VCL frame flushes the renderer cleanly. */
+        if (!has_vcl || !fmt_desc_ || scratch_.empty()) {
+            /* Standalone SPS/PPS/VPS config packet or SEI-only non-VCL packet:
+             * never enqueue non-VCL sample buffers into AVSampleBufferVideoRenderer. */
+            if (!has_vcl && out_is_config_only) {
+                *out_is_config_only = true;
+            }
             return NULL;
         }
         if (out_format_changed) {
@@ -569,12 +584,17 @@ static bool is_loopback_host_str(const char *host) {
     return false;
 }
 
-static bool resolve_host_to_ip(const char *host, char out_ip[MD_MAX_HOST_LEN]) {
+static bool resolve_host_to_ip(const char *host,
+                               bool allow_dns,
+                               char out_ip[MD_MAX_HOST_LEN]) {
     if (!host || !host[0] || !out_ip) return false;
     struct in_addr v4;
     if (inet_pton(AF_INET, host, &v4) == 1) {
         std::snprintf(out_ip, MD_MAX_HOST_LEN, "%s", host);
         return true;
+    }
+    if (!allow_dns) {
+        return false;
     }
     struct addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));
@@ -603,10 +623,11 @@ static void append_unique_endpoint(MdEndpoint *paths,
                                    const char *host,
                                    uint16_t port,
                                    MdPathKind kind,
-                                   bool allow_loopback) {
+                                   bool allow_loopback,
+                                   bool allow_dns) {
     if (!paths || !count || *count >= MD_MAX_PATHS || !host || !host[0] || port == 0u) return;
     char resolved[MD_MAX_HOST_LEN];
-    if (!resolve_host_to_ip(host, resolved)) return;
+    if (!resolve_host_to_ip(host, allow_dns, resolved)) return;
     if (!allow_loopback && is_loopback_host_str(resolved)) return;
     for (size_t i = 0u; i < *count; ++i) {
         if (paths[i].port == port && std::strcmp(paths[i].host, resolved) == 0) {
@@ -1052,49 +1073,65 @@ MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
     sess->host_max_fps = max_fps;
     pthread_mutex_unlock(&sess->mu);
 
-    /* Build prioritized, deduplicated parallel UDP endpoints (base_url host first, then LAN, then Tailscale). */
+    /* Build prioritized, deduplicated parallel UDP endpoints:
+     * First pass collects literal numeric IPv4 addresses with zero blocking DNS;
+     * second pass only falls back to getaddrinfo() if zero literal IPs exist,
+     * eliminating 1-5 s .local / .ts.net DNS stalls before UDP connect starts. */
     MdEndpoint paths[MD_MAX_PATHS];
     size_t path_count = 0u;
     bool base_is_loopback = false;
+    std::string base_host_str;
     @autoreleasepool {
         NSURL *bu = [NSURL URLWithString:[NSString stringWithUTF8String:base_clean.c_str()]];
         NSString *bhost = bu.host;
         if (bhost.length > 0) {
-            base_is_loopback = is_loopback_host_str(bhost.UTF8String);
-            MdPathKind bk = is_tailscale_ip_str(bhost.UTF8String) ? MD_PATH_TAILSCALE : MD_PATH_LAN;
-            append_unique_endpoint(paths, &path_count, bhost.UTF8String, udp_port, bk, base_is_loopback);
+            base_host_str = bhost.UTF8String;
+            base_is_loopback = is_loopback_host_str(base_host_str.c_str());
         }
     }
 
-    if (v_eps && yyjson_is_arr(v_eps)) {
-        size_t idx = 0u, max_i = 0u;
-        yyjson_val *item = NULL;
-        /* Pass 1: LAN endpoints */
-        yyjson_arr_foreach(v_eps, idx, max_i, item) {
-            if (!yyjson_is_obj(item)) continue;
-            yyjson_val *vh = yyjson_obj_get(item, "host");
-            yyjson_val *vp = yyjson_obj_get(item, "port");
-            yyjson_val *vk = yyjson_obj_get(item, "kind");
-            if (!vh || !yyjson_is_str(vh)) continue;
-            uint16_t ep_port = (vp && yyjson_is_uint(vp)) ? (uint16_t)yyjson_get_uint(vp) : udp_port;
-            const char *kstr = (vk && yyjson_is_str(vk)) ? yyjson_get_str(vk) : "lan";
-            if (std::strcmp(kstr, "tailscale") != 0 && !is_tailscale_ip_str(yyjson_get_str(vh))) {
-                append_unique_endpoint(paths, &path_count, yyjson_get_str(vh), ep_port, MD_PATH_LAN, base_is_loopback);
+    auto collect_endpoints = [&](bool allow_dns) {
+        if (!base_host_str.empty()) {
+            MdPathKind bk = is_tailscale_ip_str(base_host_str.c_str()) ? MD_PATH_TAILSCALE : MD_PATH_LAN;
+            append_unique_endpoint(paths, &path_count, base_host_str.c_str(), udp_port,
+                                   bk, base_is_loopback, allow_dns);
+        }
+        if (v_eps && yyjson_is_arr(v_eps)) {
+            size_t idx = 0u, max_i = 0u;
+            yyjson_val *item = NULL;
+            /* Pass 1: LAN endpoints */
+            yyjson_arr_foreach(v_eps, idx, max_i, item) {
+                if (!yyjson_is_obj(item)) continue;
+                yyjson_val *vh = yyjson_obj_get(item, "host");
+                yyjson_val *vp = yyjson_obj_get(item, "port");
+                yyjson_val *vk = yyjson_obj_get(item, "kind");
+                if (!vh || !yyjson_is_str(vh)) continue;
+                uint16_t ep_port = (vp && yyjson_is_uint(vp)) ? (uint16_t)yyjson_get_uint(vp) : udp_port;
+                const char *kstr = (vk && yyjson_is_str(vk)) ? yyjson_get_str(vk) : "lan";
+                if (std::strcmp(kstr, "tailscale") != 0 && !is_tailscale_ip_str(yyjson_get_str(vh))) {
+                    append_unique_endpoint(paths, &path_count, yyjson_get_str(vh), ep_port,
+                                           MD_PATH_LAN, base_is_loopback, allow_dns);
+                }
+            }
+            /* Pass 2: Tailscale endpoints */
+            yyjson_arr_foreach(v_eps, idx, max_i, item) {
+                if (!yyjson_is_obj(item)) continue;
+                yyjson_val *vh = yyjson_obj_get(item, "host");
+                yyjson_val *vp = yyjson_obj_get(item, "port");
+                yyjson_val *vk = yyjson_obj_get(item, "kind");
+                if (!vh || !yyjson_is_str(vh)) continue;
+                uint16_t ep_port = (vp && yyjson_is_uint(vp)) ? (uint16_t)yyjson_get_uint(vp) : udp_port;
+                const char *kstr = (vk && yyjson_is_str(vk)) ? yyjson_get_str(vk) : "lan";
+                if (std::strcmp(kstr, "tailscale") == 0 || is_tailscale_ip_str(yyjson_get_str(vh))) {
+                    append_unique_endpoint(paths, &path_count, yyjson_get_str(vh), ep_port,
+                                           MD_PATH_TAILSCALE, base_is_loopback, allow_dns);
+                }
             }
         }
-        /* Pass 2: Tailscale endpoints */
-        yyjson_arr_foreach(v_eps, idx, max_i, item) {
-            if (!yyjson_is_obj(item)) continue;
-            yyjson_val *vh = yyjson_obj_get(item, "host");
-            yyjson_val *vp = yyjson_obj_get(item, "port");
-            yyjson_val *vk = yyjson_obj_get(item, "kind");
-            if (!vh || !yyjson_is_str(vh)) continue;
-            uint16_t ep_port = (vp && yyjson_is_uint(vp)) ? (uint16_t)yyjson_get_uint(vp) : udp_port;
-            const char *kstr = (vk && yyjson_is_str(vk)) ? yyjson_get_str(vk) : "lan";
-            if (std::strcmp(kstr, "tailscale") == 0 || is_tailscale_ip_str(yyjson_get_str(vh))) {
-                append_unique_endpoint(paths, &path_count, yyjson_get_str(vh), ep_port, MD_PATH_TAILSCALE, base_is_loopback);
-            }
-        }
+    };
+    collect_endpoints(false);
+    if (path_count == 0u) {
+        collect_endpoints(true);
     }
     yyjson_doc_free(rdoc);
 
@@ -2119,6 +2156,10 @@ enum FcViewerResMode : NSInteger {
     FcMacViewerSession *_session;
     FcAnnexBConverter _converter;
     pthread_mutex_t _decodeMu;
+    dispatch_queue_t _decodeQueue;
+    std::atomic<uint32_t> _decodeQueued;
+    std::atomic<uint32_t> _lastEnqueuedFrameId;
+    std::atomic<bool> _decodeForceFlush;
     std::atomic<bool> _awaitingKeyframe;
     std::atomic<uint64_t> _lastIdrReqUs;
     std::atomic<bool> _hasShownFirstFrame;
@@ -2217,7 +2258,7 @@ enum FcViewerResMode : NSInteger {
 - (void)handleAndroidStateScreenOff:(BOOL)screenOff
                         captureMode:(uint8_t)captureMode
                              locked:(BOOL)locked;
-- (void)fitWindowForAndroidVideoWidth:(uint16_t)vw height:(uint16_t)vh;
+- (void)fitWindowForAndroidVideoWidth:(uint16_t)vw height:(uint16_t)vh animate:(BOOL)animate;
 @end
 
 static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
@@ -2561,6 +2602,12 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _uiCtx = ctx;
         _session = NULL;
         pthread_mutex_init(&_decodeMu, NULL);
+        dispatch_queue_attr_t decAttr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        _decodeQueue = dispatch_queue_create("com.fastcontrol.viewer.decode", decAttr);
+        _decodeQueued.store(0u, std::memory_order_relaxed);
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        _decodeForceFlush.store(false, std::memory_order_relaxed);
         bool initAndroid = (cfg->host_platform[0] != '\0' &&
                             strcasecmp(cfg->host_platform, "android") == 0);
         if (initAndroid) {
@@ -2897,7 +2944,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     uint16_t kbps = 65000u;
     if (isAndroid) {
         kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 8000u :
-               (_cfg.preset == MD_QUALITY_BALANCED) ? 20000u : 65000u;
+               (_cfg.preset == MD_QUALITY_BALANCED) ? 16000u : 24000u;
     } else {
         kbps = (_cfg.preset == MD_QUALITY_LOW_BANDWIDTH) ? 12000u :
                (_cfg.preset == MD_QUALITY_BALANCED) ? 32000u : 65000u;
@@ -2994,7 +3041,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                     }
                 }];
 
-    _statsTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+    _statsTimer = [NSTimer scheduledTimerWithTimeInterval:0.4
                                                    target:self
                                                  selector:@selector(onStatsTick:)
                                                  userInfo:nil
@@ -3006,34 +3053,52 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     });
 }
 
-- (void)enqueueVideoFrame:(const uint8_t *)annexb
-                      len:(size_t)len
-                  frameId:(uint32_t)frameId
-                    ptsUs:(uint64_t)ptsUs
-                    codec:(MdVideoCodec)codec
-                    width:(uint16_t)width
-                   height:(uint16_t)height
-                    flags:(uint8_t)flags {
-    (void)frameId;
-    if (_closing.load(std::memory_order_acquire)) return;
+- (void)requestIdrThrottledUs:(uint64_t)minIntervalUs {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    uint64_t now_us = md_now_us();
+    uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
+    if (minIntervalUs == 0u || now_us >= prev_us + minIntervalUs) {
+        if (_lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
+            (void)fc_mac_viewer_session_request_idr(_session);
+        }
+    }
+}
+
+- (void)processVideoFrameOnDecodeQueue:(NSData *)frameData
+                               frameId:(uint32_t)frameId
+                                 ptsUs:(uint64_t)ptsUs
+                                 codec:(MdVideoCodec)codec
+                                 width:(uint16_t)width
+                                height:(uint16_t)height
+                                 flags:(uint8_t)flags {
+    if (_closing.load(std::memory_order_acquire) || !frameData || frameData.length == 0) return;
 
     pthread_mutex_lock(&_decodeMu);
     bool is_key = false;
     bool fmt_changed = false;
+    bool is_config_only = false;
     CMSampleBufferRef sb = _converter.createSampleBuffer(
-        annexb, len, ptsUs, codec, flags, &is_key, &fmt_changed);
+        (const uint8_t *)frameData.bytes, frameData.length, ptsUs, codec, flags,
+        &is_key, &fmt_changed, &is_config_only);
     uint16_t cw = _converter.width();
     uint16_t ch = _converter.height();
     pthread_mutex_unlock(&_decodeMu);
 
     if (!sb) {
-        if (_awaitingKeyframe.load(std::memory_order_acquire) && _session) {
-            uint64_t now_us = md_now_us();
-            uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
-            if (now_us >= prev_us + 250000u &&
-                _lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
-                (void)fc_mac_viewer_session_request_idr(_session);
+        if (is_config_only) {
+            /* Standalone VPS/SPS/PPS config or SEI-only packet: preserve contiguous frame_id
+             * tracking without firing a spurious IDR storm. */
+            uint32_t prevFid = _lastEnqueuedFrameId.load(std::memory_order_relaxed);
+            if (prevFid != 0u && frameId != 0u) {
+                uint32_t expFid = (prevFid == UINT32_MAX) ? 1u : (prevFid + 1u);
+                if (frameId == expFid) {
+                    _lastEnqueuedFrameId.store(frameId, std::memory_order_relaxed);
+                }
             }
+            return;
+        }
+        if (_awaitingKeyframe.load(std::memory_order_acquire)) {
+            [self requestIdrThrottledUs:250000u];
         }
         return;
     }
@@ -3041,17 +3106,68 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     if (_awaitingKeyframe.load(std::memory_order_acquire)) {
         if (!is_key) {
             CFRelease(sb);
-            if (_session) {
-                uint64_t now_us = md_now_us();
-                uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
-                if (now_us >= prev_us + 250000u &&
-                    _lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
-                    (void)fc_mac_viewer_session_request_idr(_session);
-                }
-            }
+            [self requestIdrThrottledUs:250000u];
             return;
         }
         _awaitingKeyframe.store(false, std::memory_order_release);
+    }
+
+    AVSampleBufferDisplayLayer *layer = _canvasView.displayLayer;
+    if (!layer) {
+        CFRelease(sb);
+        return;
+    }
+    AVSampleBufferVideoRenderer *renderer = layer.sampleBufferRenderer;
+    if (_decodeForceFlush.exchange(false, std::memory_order_acq_rel)) {
+        [renderer flush];
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+    }
+    if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [renderer flush];
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        if (!is_key) {
+            _awaitingKeyframe.store(true, std::memory_order_release);
+            CFRelease(sb);
+            [self requestIdrThrottledUs:0u];
+            return;
+        }
+    }
+    if (fmt_changed) {
+        [renderer flush];
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        if (!is_key) {
+            _awaitingKeyframe.store(true, std::memory_order_release);
+            CFRelease(sb);
+            [self requestIdrThrottledUs:0u];
+            return;
+        }
+    }
+    uint32_t prevFid = _lastEnqueuedFrameId.load(std::memory_order_relaxed);
+    if (!is_key && prevFid != 0u && frameId != 0u) {
+        uint32_t expFid = (prevFid == UINT32_MAX) ? 1u : (prevFid + 1u);
+        if (frameId != expFid) {
+            /* Network/host frame gap: flush broken reference chain and request fresh IDR immediately. */
+            [renderer flush];
+            _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+            _awaitingKeyframe.store(true, std::memory_order_release);
+            CFRelease(sb);
+            [self requestIdrThrottledUs:250000u];
+            return;
+        }
+    }
+    if (!renderer.isReadyForMoreMediaData) {
+        if (is_key) {
+            [renderer flush];
+            _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        } else {
+            /* Immediately flush and request IDR rather than feeding dependent P-frames against a dropped ref. */
+            [renderer flush];
+            _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+            _awaitingKeyframe.store(true, std::memory_order_release);
+            CFRelease(sb);
+            [self requestIdrThrottledUs:250000u];
+            return;
+        }
     }
 
     uint16_t eff_w = (cw > 0u) ? cw : width;
@@ -3063,53 +3179,17 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         dims_changed = (prev_w != eff_w || prev_h != eff_h);
     }
 
-    AVSampleBufferDisplayLayer *layer = _canvasView.displayLayer;
-    if (!layer) {
-        CFRelease(sb);
-        return;
-    }
-    AVSampleBufferVideoRenderer *renderer = layer.sampleBufferRenderer;
-    if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
-        [renderer flush];
-        _awaitingKeyframe.store(true, std::memory_order_release);
-        CFRelease(sb);
-        if (_session) (void)fc_mac_viewer_session_request_idr(_session);
-        return;
-    }
-    if (fmt_changed) {
-        [renderer flush];
-        if (!is_key) {
-            _awaitingKeyframe.store(true, std::memory_order_release);
-            CFRelease(sb);
-            if (_session) (void)fc_mac_viewer_session_request_idr(_session);
-            return;
-        }
-    }
-    if (!renderer.isReadyForMoreMediaData) {
-        if (is_key) {
-            [renderer flush];
-        } else {
-            CFRelease(sb);
-            if (_session) {
-                uint64_t now_us = md_now_us();
-                uint64_t prev_us = _lastIdrReqUs.load(std::memory_order_relaxed);
-                if (now_us >= prev_us + 500000u &&
-                    _lastIdrReqUs.compare_exchange_strong(prev_us, now_us, std::memory_order_acq_rel)) {
-                    [renderer flush];
-                    _awaitingKeyframe.store(true, std::memory_order_release);
-                    (void)fc_mac_viewer_session_request_idr(_session);
-                }
-            }
-            return;
-        }
-    }
     [renderer enqueueSampleBuffer:sb];
     CFRelease(sb);
+    if (frameId != 0u) {
+        _lastEnqueuedFrameId.store(frameId, std::memory_order_relaxed);
+    }
 
     bool first_frame = !_hasShownFirstFrame.exchange(true, std::memory_order_acq_rel);
     if (first_frame || (dims_changed && _isAndroidHost.load(std::memory_order_relaxed))) {
         uint16_t fit_w = eff_w;
         uint16_t fit_h = eff_h;
+        BOOL animateFit = first_frame ? NO : YES;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self->_closing.load(std::memory_order_acquire)) return;
             if (first_frame) {
@@ -3117,13 +3197,54 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                 [self scheduleToolbarAutoHide];
             }
             if (self->_isAndroidHost.load(std::memory_order_relaxed) && fit_w > 0u && fit_h > 0u) {
-                [self fitWindowForAndroidVideoWidth:fit_w height:fit_h];
+                [self fitWindowForAndroidVideoWidth:fit_w height:fit_h animate:animateFit];
             }
         });
     }
 }
 
-- (void)fitWindowForAndroidVideoWidth:(uint16_t)vw height:(uint16_t)vh {
+- (void)enqueueVideoFrame:(const uint8_t *)annexb
+                      len:(size_t)len
+                  frameId:(uint32_t)frameId
+                    ptsUs:(uint64_t)ptsUs
+                    codec:(MdVideoCodec)codec
+                    width:(uint16_t)width
+                   height:(uint16_t)height
+                    flags:(uint8_t)flags {
+    if (_closing.load(std::memory_order_acquire) || !annexb || len == 0u || !_decodeQueue) return;
+
+    bool keyOrConfig = ((flags & (MD_VIDEO_FLAG_KEYFRAME | MD_VIDEO_FLAG_CONFIG)) != 0u);
+    if (!keyOrConfig && _decodeQueued.load(std::memory_order_acquire) >= 2u) {
+        /* Keep decode queue strictly bounded so VideoToolbox never stalls md_io_thread_main
+         * or accumulates stale FIFO P-frame lag. */
+        _decodeForceFlush.store(true, std::memory_order_release);
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        _awaitingKeyframe.store(true, std::memory_order_release);
+        [self requestIdrThrottledUs:250000u];
+        return;
+    }
+
+    NSData *frameCopy = [NSData dataWithBytes:annexb length:len];
+    if (!frameCopy) return;
+    _decodeQueued.fetch_add(1u, std::memory_order_acq_rel);
+    __weak FcScreenViewerController *weakSelf = self;
+    dispatch_async(_decodeQueue, ^{
+        @autoreleasepool {
+            FcScreenViewerController *strong = weakSelf;
+            if (!strong) return;
+            [strong processVideoFrameOnDecodeQueue:frameCopy
+                                           frameId:frameId
+                                             ptsUs:ptsUs
+                                             codec:codec
+                                             width:width
+                                            height:height
+                                             flags:flags];
+            strong->_decodeQueued.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+    });
+}
+
+- (void)fitWindowForAndroidVideoWidth:(uint16_t)vw height:(uint16_t)vh animate:(BOOL)animate {
     if (!_window || vw == 0u || vh == 0u) return;
     if (_enteringFullScreen || _exitingFullScreen ||
         (_window.styleMask & NSWindowStyleMaskFullScreen) != 0) {
@@ -3173,7 +3294,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     if (target.origin.y < vis.origin.y) target.origin.y = vis.origin.y;
     if (NSMaxX(target) > NSMaxX(vis)) target.origin.x = NSMaxX(vis) - target.size.width;
     if (NSMaxY(target) > NSMaxY(vis)) target.origin.y = NSMaxY(vis) - target.size.height;
-    [_window setFrame:target display:YES animate:YES];
+    [_window setFrame:target display:YES animate:animate];
     [self layoutToolbar];
 }
 
@@ -3216,7 +3337,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         uint16_t vw = _videoW.load(std::memory_order_relaxed);
         uint16_t vh = _videoH.load(std::memory_order_relaxed);
         if (vw > 0u && vh > 0u) {
-            [self fitWindowForAndroidVideoWidth:vw height:vh];
+            [self fitWindowForAndroidVideoWidth:vw height:vh animate:NO];
         }
     }
 
@@ -3229,6 +3350,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                 _streamAudio.load(std::memory_order_acquire)) {
             [self applyStreamConfigNow];
         }
+        [self requestIdrThrottledUs:0u];
         if (_streamAudio.load(std::memory_order_acquire)) {
             _audioPlayer.start(48000u);
         }
@@ -3239,6 +3361,8 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _statsLabel.stringValue = @"Reconnecting";
         _hasAppliedStreamCfg = NO;
         _heldMouseButtons = 0u;
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        _decodeForceFlush.store(true, std::memory_order_release);
         _awaitingKeyframe.store(true, std::memory_order_release);
         [self revealToolbarAutoHide:NO];
     } else if ([phase isEqualToString:@"failed"]) {
@@ -3285,6 +3409,25 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     if (snap.session_state == MD_STATE_CONNECTED) {
         if (!_hasAppliedStreamCfg) {
             [self applyStreamConfigNow];
+        }
+        AVSampleBufferDisplayLayer *layer = _canvasView.displayLayer;
+        if (layer && layer.sampleBufferRenderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            __weak FcScreenViewerController *weakSelf = self;
+            if (_decodeQueue) {
+                dispatch_async(_decodeQueue, ^{
+                    FcScreenViewerController *strong = weakSelf;
+                    if (!strong || strong->_closing.load(std::memory_order_acquire)) return;
+                    AVSampleBufferDisplayLayer *dl = strong->_canvasView.displayLayer;
+                    if (dl && dl.sampleBufferRenderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+                        [dl.sampleBufferRenderer flush];
+                        strong->_lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+                        strong->_awaitingKeyframe.store(true, std::memory_order_release);
+                        [strong requestIdrThrottledUs:0u];
+                    }
+                });
+            }
+        } else if (_awaitingKeyframe.load(std::memory_order_acquire)) {
+            [self requestIdrThrottledUs:400000u];
         }
         uint16_t vw = _videoW.load(std::memory_order_relaxed);
         uint16_t vh = _videoH.load(std::memory_order_relaxed);
@@ -3822,9 +3965,10 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     _appliedStreamCfg = sc;
     _hasAppliedStreamCfg = YES;
     if (codecChanged) {
+        _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
+        _decodeForceFlush.store(true, std::memory_order_release);
         _awaitingKeyframe.store(true, std::memory_order_release);
-        _lastIdrReqUs.store(md_now_us(), std::memory_order_relaxed);
-        (void)fc_mac_viewer_session_request_idr(_session);
+        [self requestIdrThrottledUs:0u];
     }
 }
 
@@ -4245,14 +4389,25 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     [self releaseAllHeldMouseButtons];
     _audioPlayer.stop();
 
+    if (_decodeQueue) {
+        dispatch_sync(_decodeQueue, ^{});
+    }
+
+    FcMacViewerSession *sess = _session;
+    if (sess) {
+        fc_mac_viewer_session_disconnect(sess);
+    }
+
+    if (_decodeQueue) {
+        dispatch_sync(_decodeQueue, ^{});
+    }
+
     if (_canvasView.displayLayer) {
         [_canvasView.displayLayer.sampleBufferRenderer flush];
     }
 
-    FcMacViewerSession *sess = _session;
     _session = NULL;
     if (sess) {
-        fc_mac_viewer_session_disconnect(sess);
         FcScreenViewerController *retainedSelf = self;
         dispatch_group_notify(_connectGroup, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             fc_mac_viewer_session_destroy(sess);
@@ -4526,5 +4681,94 @@ void fc_mac_viewer_set_sync_clipboard(bool enabled) {
 void fc_mac_viewer_set_stream_audio(bool enabled) {
     for (FcScreenViewerController *v in fc_active_viewers().allValues) {
         [v setStreamAudioEnabled:enabled ? YES : NO];
+    }
+}
+
+bool fc_mac_viewer_selftest_perf_guards(void) {
+    @autoreleasepool {
+        /* 1. Non-blocking numeric IP connect: Pass 1 (allow_dns=false) must resolve literal IPv4
+         * immediately without stalling on an unresolvable mDNS hostname. */
+        MdEndpoint paths[MD_MAX_PATHS];
+        size_t count = 0u;
+        uint64_t t0 = md_now_us();
+        append_unique_endpoint(paths, &count, "definitely-nonexistent-slow-host.invalid.local",
+                               MD_DEFAULT_PORT, MD_PATH_LAN, false, false);
+        append_unique_endpoint(paths, &count, "192.168.1.16",
+                               MD_DEFAULT_PORT, MD_PATH_LAN, false, false);
+        append_unique_endpoint(paths, &count, "192.168.1.16",
+                               MD_DEFAULT_PORT, MD_PATH_LAN, false, false);
+        uint64_t dt_us = md_now_us() - t0;
+        if (count != 1u || std::strcmp(paths[0].host, "192.168.1.16") != 0 || dt_us > 50000u) {
+            return false;
+        }
+
+        /* 2. FcAnnexBConverter must treat SEI-only and VPS/SPS/PPS-only packets as config-only
+         * (returning NULL with is_config_only=true) instead of poisoning AVSampleBufferVideoRenderer,
+         * while still marking VCL frames without format descriptions as non-config decode misses. */
+        FcAnnexBConverter conv;
+        bool is_key = false;
+        bool fmt_changed = false;
+        bool is_config_only = false;
+
+        /* 2a. HEVC PREFIX_SEI (nt=39 -> header byte 0x4E = 39<<1) before fmt_desc_ */
+        static const uint8_t kHevcSeiOnly[] = {
+            0x00, 0x00, 0x00, 0x01, 0x4E, 0x01, 0x05, 0x04, 0xDE, 0xAD, 0xBE, 0xEF, 0x80
+        };
+        CMSampleBufferRef sb = conv.createSampleBuffer(
+            kHevcSeiOnly, sizeof(kHevcSeiOnly), 1000u, MD_CODEC_HEVC, 0u,
+            &is_key, &fmt_changed, &is_config_only);
+        if (sb != NULL || !is_config_only) {
+            if (sb) CFRelease(sb);
+            return false;
+        }
+
+        /* 2b. H.264 SEI (nt=6 -> header byte 0x06) before fmt_desc_ */
+        static const uint8_t kH264SeiOnly[] = {
+            0x00, 0x00, 0x00, 0x01, 0x06, 0x05, 0x02, 0xAA, 0xBB, 0x80
+        };
+        sb = conv.createSampleBuffer(
+            kH264SeiOnly, sizeof(kH264SeiOnly), 2000u, MD_CODEC_H264, 0u,
+            &is_key, &fmt_changed, &is_config_only);
+        if (sb != NULL || !is_config_only) {
+            if (sb) CFRelease(sb);
+            return false;
+        }
+
+        /* 2c. HEVC P-frame VCL (nt=1 -> header byte 0x02) before fmt_desc_ must NOT be config-only */
+        static const uint8_t kHevcPFrame[] = {
+            0x00, 0x00, 0x00, 0x01, 0x02, 0x01, 0xD0, 0x11, 0x22, 0x33
+        };
+        sb = conv.createSampleBuffer(
+            kHevcPFrame, sizeof(kHevcPFrame), 3000u, MD_CODEC_HEVC, 0u,
+            &is_key, &fmt_changed, &is_config_only);
+        if (sb != NULL || is_config_only) {
+            if (sb) CFRelease(sb);
+            return false;
+        }
+
+        /* 2d. Standalone HEVC VPS+SPS+PPS config packet (no VCL) -> NULL with is_config_only=true */
+        static const uint8_t kHevcConfigOnly[] = {
+            0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF,
+            0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62
+        };
+        sb = conv.createSampleBuffer(
+            kHevcConfigOnly, sizeof(kHevcConfigOnly), 4000u, MD_CODEC_HEVC, MD_VIDEO_FLAG_CONFIG,
+            &is_key, &fmt_changed, &is_config_only);
+        if (sb != NULL || !is_config_only) {
+            if (sb) CFRelease(sb);
+            return false;
+        }
+
+        /* 3. AVSampleBufferDisplayLayer renderer flush recovery sanity check. */
+        AVSampleBufferDisplayLayer *layer = [[AVSampleBufferDisplayLayer alloc] init];
+        if (!layer || !layer.sampleBufferRenderer) {
+            return false;
+        }
+        [layer.sampleBufferRenderer flush];
+        if (layer.sampleBufferRenderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            return false;
+        }
+        return true;
     }
 }

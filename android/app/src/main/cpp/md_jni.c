@@ -2645,6 +2645,49 @@ Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendVideo(JNIEnv *e
 }
 
 JNIEXPORT jint JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendVideoDirect(JNIEnv *env,
+                                                                             jclass clazz,
+                                                                             jlong handle,
+                                                                             jobject direct_buf,
+                                                                             jint offset,
+                                                                             jint length,
+                                                                             jint frame_id,
+                                                                             jlong pts_us,
+                                                                             jint codec,
+                                                                             jint width,
+                                                                             jint height,
+                                                                             jint flags) {
+    (void)clazz;
+    if (direct_buf == NULL || offset < 0 || length <= 0 || width <= 0 || width > 65535 ||
+        height <= 0 || height > 65535 || pts_us < 0 || (size_t)length > MD_MAX_VIDEO_FRAME_LEN) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint8_t *base = (uint8_t *)(*env)->GetDirectBufferAddress(env, direct_buf);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, direct_buf);
+    if (base == NULL || cap <= 0 ||
+        ((uint64_t)offset + (uint64_t)length) > (uint64_t)cap) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return (jint)MD_ERR_INVALID_ARG;
+    }
+    MdStatus st = md_transport_host_send_video(
+        ctx->transport,
+        base + (size_t)offset,
+        (size_t)length,
+        (uint32_t)frame_id,
+        (uint64_t)pts_us,
+        (MdVideoCodec)codec,
+        (uint16_t)width,
+        (uint16_t)height,
+        (uint8_t)(flags & 0xFF));
+    md_jni_release_host_ctx(slot_idx);
+    return (jint)st;
+}
+
+JNIEXPORT jint JNICALL
 Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSendAudio(JNIEnv *env,
                                                                        jclass clazz,
                                                                        jlong handle,

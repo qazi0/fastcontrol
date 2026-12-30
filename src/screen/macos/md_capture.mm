@@ -484,6 +484,36 @@ static uint32_t alloc_next_frame_id(MdCapturePipeline *pipe) {
     return id;
 }
 
+/* Allocate frame_id strictly on actual emitted frames so MD_ERR_BUSY / VT rate-control drops
+ * never create phantom frame_id gaps on the wire. */
+static void capture_on_encoded_frame(void *ctx,
+                                     const uint8_t *annexb_data,
+                                     size_t len,
+                                     uint32_t frame_id,
+                                     uint64_t pts_us,
+                                     MdVideoCodec codec,
+                                     uint16_t width,
+                                     uint16_t height,
+                                     bool is_keyframe,
+                                     uint32_t encode_us) {
+    (void)frame_id;
+    MdCapturePipeline *pipe = (MdCapturePipeline *)ctx;
+    if (!pipe || !pipe->cb) {
+        return;
+    }
+    uint32_t emitted_id = alloc_next_frame_id(pipe);
+    pipe->cb(pipe->cb_ctx,
+             annexb_data,
+             len,
+             emitted_id,
+             pts_us,
+             codec,
+             width,
+             height,
+             is_keyframe,
+             encode_us);
+}
+
 static const uint16_t kMacCaptureMaxW = 8192u;
 static const uint16_t kMacCaptureMaxH = 4320u;
 
@@ -958,15 +988,11 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
             return;
         }
 
+        /* Always use md_now_us() (CLOCK_MONOTONIC) so SCStream samples and force-keyframe
+         * re-encodes share one monotonic clock (preventing sleep-induced mach_absolute_time
+         * vs CLOCK_MONOTONIC PTS divergence that stalls VideoToolbox). */
         uint64_t capture_start_us = md_now_us();
-        CMTime pts_cm = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
         uint64_t pts_us = capture_start_us;
-        if (CMTIME_IS_NUMERIC(pts_cm) && pts_cm.timescale > 0) {
-            double sec = CMTimeGetSeconds(pts_cm);
-            if (sec > 0.0) {
-                pts_us = (uint64_t)(sec * 1000000.0);
-            }
-        }
 
         uint16_t pb_w = even_clamp((double)CVPixelBufferGetWidth(img_buf), 64u, kMacCaptureMaxW);
         uint16_t pb_h = even_clamp((double)CVPixelBufferGetHeight(img_buf), 64u, kMacCaptureMaxH);
@@ -1027,8 +1053,8 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
                                         req_fps,
                                         req_kbps,
                                         req_444,
-                                        pipe->cb,
-                                        pipe->cb_ctx,
+                                        capture_on_encoded_frame,
+                                        pipe,
                                         &next_enc) == MD_OK) {
                 MdHardwareEncoder *discard_enc = NULL;
                 pthread_mutex_lock(&pipe->lock);
@@ -1059,10 +1085,9 @@ static void handle_macos_audio_sample(MdCaptureCallbackContext *ctx, CMSampleBuf
         if (pipe->running.load(std::memory_order_acquire) && !pipe->reconfiguring && pipe->encoder) {
             bool want_idr = need_replace || pipe->force_next_idr;
             pipe->force_next_idr = false;
-            uint32_t frame_id = alloc_next_frame_id(pipe);
             MdStatus enc_st = md_hw_encoder_encode_pixel_buffer(pipe->encoder,
                                                                 img_buf,
-                                                                frame_id,
+                                                                0u,
                                                                 pts_us,
                                                                 capture_start_us,
                                                                 want_idr);
@@ -1745,8 +1770,8 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                                                               new_fps,
                                                               new_kbps,
                                                               req_444,
-                                                              pipe->cb,
-                                                              pipe->cb_ctx,
+                                                              capture_on_encoded_frame,
+                                                              pipe,
                                                               &validated_enc);
                     if (enc_st != MD_OK || validated_enc == NULL) {
                         st = (enc_st != MD_OK) ? enc_st : MD_ERR_UNSUPPORTED;
@@ -1940,10 +1965,9 @@ MdStatus md_capture_force_keyframe(MdCapturePipeline *pipe) {
                             uint16_t pb_h = even_clamp((double)CVPixelBufferGetHeight(p->last_pixel_buffer), 64u, kMacCaptureMaxH);
                             if (pb_w == p->enc_width && pb_h == p->enc_height) {
                                 uint64_t now_us = md_now_us();
-                                uint32_t frame_id = alloc_next_frame_id(p);
                                 p->force_next_idr = false;
                                 if (md_hw_encoder_encode_pixel_buffer(
-                                        p->encoder, p->last_pixel_buffer, frame_id, now_us, now_us, true) != MD_OK) {
+                                        p->encoder, p->last_pixel_buffer, 0u, now_us, now_us, true) != MD_OK) {
                                     p->force_next_idr = true;
                                 }
                             }

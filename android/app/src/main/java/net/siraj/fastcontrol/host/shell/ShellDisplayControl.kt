@@ -31,6 +31,8 @@ internal class MirrorDisplayHandle(
     private val surfaceControlToken: IBinder?,
 ) {
     val usingDisplayManager: Boolean get() = virtualDisplay != null
+    val refreshRateHz: Int
+        get() = runCatching { virtualDisplay?.display?.refreshRate?.roundToInt() ?: 0 }.getOrDefault(0)
 
     fun release() {
         try {

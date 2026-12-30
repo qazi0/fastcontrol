@@ -660,16 +660,30 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
         tr->shard_pace_counter = 0u;
         tr->shard_pace_accum_us = 0u;
     }
+    bool is_key = (hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
+    bool large_key = (is_key && hdr->data_shards > 128u);
+    uint32_t frame_pace_budget_us = 1200u;
+    if (large_key) {
+        uint32_t scaled = (uint32_t)hdr->data_shards * 20u;
+        if (scaled < 6000u) {
+            scaled = 6000u;
+        }
+        if (scaled > 25000u) {
+            scaled = 25000u;
+        }
+        frame_pace_budget_us = scaled;
+    } else if (is_key) {
+        frame_pace_budget_us = 4000u;
+    }
+
     st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
     if (st == MD_ERR_BUSY) {
-        /* Briefly retry transient ENOBUFS/EAGAIN within a bounded per-frame budget (4000 us for
-         * multi-MB 3.5K/5K/6K keyframes, 1200 us for P-frames) so IDR keyframes never truncate.
-         * If a shard still hits ENOBUFS, treat it like a single air drop so remaining data + FEC
-         * parity shards stay in the ring and transmit. */
-        bool is_key = (hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
-        int retries = is_key ? 6 : 1;
-        uint32_t busy_budget_us = is_key ? 4000u : 1200u;
-        for (int r = 0; r < retries && st == MD_ERR_BUSY && tr->shard_pace_accum_us < busy_budget_us; ++r) {
+        /* Briefly retry transient ENOBUFS/EAGAIN within the bounded per-frame budget so
+         * multi-MB 3.5K/5K/6K keyframes drain cleanly through the 512 KiB SO_SNDBUF without
+         * dropping tail shards. If a shard still hits ENOBUFS, treat it like a single air drop
+         * so remaining data + FEC parity shards stay in the ring and transmit. */
+        int retries = large_key ? 8 : (is_key ? 6 : 1);
+        for (int r = 0; r < retries && st == MD_ERR_BUSY && tr->shard_pace_accum_us < frame_pace_budget_us; ++r) {
             struct timespec ts;
             ts.tv_sec = 0;
             ts.tv_nsec = 250000L;
@@ -681,27 +695,57 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
             return MD_OK;
         }
     }
-    /* Light ABR-scaled micro-pacing on large frames (> 24 shards) capped at 1200 us/frame so
-     * Wi-Fi bursts stay smooth without blocking tx_mu or the VideoToolbox callback thread.
-     * On clean sub-2.5 ms gigabit LAN with <0.5% loss, bypass artificial sleep to shave ~1 ms. */
+
+    /* Bitrate-aware micro-pacing:
+     * - Normal frames (> 24 shards) pace lightly up to 1200 us on non-wired LAN.
+     * - Large keyframes (> 128 shards) pace smoothly across the entire keyframe after the
+     *   initial 64-shard burst so 500 KB - 2 MB IDRs drain through 512 KiB SO_SNDBUF cleanly. */
     uint32_t cur_rtt = atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
     uint32_t cur_loss = atomic_load_explicit(&tr->t_packet_loss_permille, memory_order_relaxed);
     uint32_t cur_path = atomic_load_explicit(&tr->t_active_path, memory_order_relaxed);
     bool fast_clean_lan = (cur_path == (uint32_t)MD_PATH_LAN &&
                            cur_rtt > 0u && cur_rtt < 2500u && cur_loss < 5u);
-    if (st == MD_OK && hdr->data_shards > 24u && !fast_clean_lan) {
+    if (st == MD_OK && (large_key || (hdr->data_shards > 24u && !fast_clean_lan))) {
         tr->shard_pace_counter += 1u;
         uint32_t cur_kbps = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
-        uint32_t burst_shards = (cur_kbps == 0u || cur_kbps >= 10000u) ? 8u : 6u;
-        uint32_t pace_us = (cur_kbps == 0u || cur_kbps >= 10000u) ? 40u : 75u;
-        if ((tr->shard_pace_counter % burst_shards) == 0u &&
-            tr->shard_pace_accum_us < 1200u) {
-            uint32_t remain_us = 1200u - tr->shard_pace_accum_us;
+        uint32_t burst_shards = large_key ? 16u : ((cur_kbps == 0u || cur_kbps >= 10000u) ? 8u : 6u);
+        uint32_t pace_us = 0u;
+        if (large_key) {
+            if (tr->shard_pace_counter > 64u) {
+                if (fast_clean_lan) {
+                    pace_us = 80u;
+                } else {
+                    uint32_t eff_kbps = (cur_kbps >= 8000u) ? cur_kbps : 24000u;
+                    /* Target ~4x active bitrate burst rate (bounded 120..350 us per 16 shards). */
+                    uint32_t wire_us = (uint32_t)((16ULL * 1400ULL * 8000ULL) / ((uint64_t)eff_kbps * 4ULL));
+                    if (wire_us < 120u) {
+                        wire_us = 120u;
+                    }
+                    if (wire_us > 350u) {
+                        wire_us = 350u;
+                    }
+                    pace_us = wire_us;
+                }
+            }
+        } else {
+            pace_us = (cur_kbps == 0u || cur_kbps >= 10000u) ? 40u : 75u;
+        }
+        if (pace_us > 0u &&
+            (tr->shard_pace_counter % burst_shards) == 0u &&
+            tr->shard_pace_accum_us < frame_pace_budget_us) {
+            uint32_t remain_us = frame_pace_budget_us - tr->shard_pace_accum_us;
             uint32_t wait_us = (pace_us <= remain_us) ? pace_us : remain_us;
             uint64_t start_us = md_now_us();
-            uint64_t deadline = start_us + (uint64_t)wait_us;
-            while (md_now_us() < deadline) {
-                sched_yield();
+            if (wait_us >= 150u) {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = (long)wait_us * 1000L;
+                (void)nanosleep(&ts, NULL);
+            } else {
+                uint64_t deadline = start_us + (uint64_t)wait_us;
+                while (md_now_us() < deadline) {
+                    sched_yield();
+                }
             }
             uint64_t end_us = md_now_us();
             uint64_t actual = (end_us >= start_us) ? (end_us - start_us) : (uint64_t)wait_us;
@@ -709,7 +753,7 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
                 actual = (uint64_t)wait_us;
             }
             if (actual >= (uint64_t)remain_us) {
-                tr->shard_pace_accum_us = 1200u;
+                tr->shard_pace_accum_us = frame_pace_budget_us;
             } else {
                 tr->shard_pace_accum_us += (uint32_t)actual;
             }
@@ -2556,7 +2600,9 @@ static void *md_io_thread_main(void *arg) {
             }
         } else {
             md_client_drive_pending_op(tr, now_us);
-            md_video_reasm_tick(&tr->reassembler, now_us, md_client_emit_nack_cb, tr);
+            md_video_reasm_tick_ex(&tr->reassembler, now_us,
+                                   md_client_emit_frame_cb, tr,
+                                   md_client_emit_nack_cb, tr);
             atomic_store_explicit(&tr->t_fec_recovered, tr->reassembler.fec_recovered_total,
                                   memory_order_relaxed);
             atomic_store_explicit(&tr->t_frames_dropped, tr->reassembler.frames_dropped_total,

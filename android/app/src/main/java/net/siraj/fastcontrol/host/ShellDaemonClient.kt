@@ -1,5 +1,7 @@
 package net.siraj.fastcontrol.host
 
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -69,6 +71,31 @@ internal data class ShellAudioFrame(
 
 internal interface ShellDaemonListener {
     fun onVideoFrame(frame: ShellVideoFrame)
+
+    /**
+     * Zero-copy video frame callback backed by a reusable direct ByteBuffer valid only
+     * during this callback invocation. Default delegates to [onVideoFrame].
+     */
+    fun onVideoFrameDirect(
+        directBuf: ByteBuffer,
+        offset: Int,
+        length: Int,
+        frameId: Int,
+        ptsUs: Long,
+        width: Int,
+        height: Int,
+        codec: Int,
+        flags: Int,
+        rotation: Int,
+    ) {
+        val copy = ByteArray(length)
+        val dup = directBuf.duplicate()
+        dup.position(offset)
+        dup.limit(offset + length)
+        dup.get(copy)
+        onVideoFrame(ShellVideoFrame(frameId, ptsUs, width, height, codec, flags, rotation, copy))
+    }
+
     fun onAudioFrame(frame: ShellAudioFrame)
     fun onDisplayInfo(info: ShellDisplayInfo)
     fun onClipboardData(source: Int, text: String)
@@ -378,6 +405,9 @@ internal class ShellDaemonClient(
         val sock = Socket()
         try {
             sock.tcpNoDelay = true
+            // Keep loopback socket buffers tight (128 KiB) to prevent multi-frame FIFO bufferbloat.
+            runCatching { sock.sendBufferSize = LOOPBACK_SOCKET_BUFFER_BYTES }
+            runCatching { sock.receiveBufferSize = LOOPBACK_SOCKET_BUFFER_BYTES }
             val addr = if (ipcHost == ShellIpcWire.DEFAULT_IPC_HOST) {
                 InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
             } else {
@@ -609,12 +639,86 @@ internal class ShellDaemonClient(
     }
 
     private fun readLoop(inp: InputStream, listener: ShellDaemonListener) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val dis = DataInputStream(inp)
+        val hdrBytes = ByteArray(ShellIpcWire.HEADER_BYTES)
+        val hdrBuf = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val chunkScratch = ByteArray(65_536)
+        var videoDirectBuf = ByteBuffer.allocateDirect(INITIAL_DIRECT_VIDEO_BUF_BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+        var awaitingFreshIdr = false
+        var lastStaleIdrReqUs = 0L
+
         try {
             while (running.get()) {
-                val (type, payload) = ShellIpcWire.readFrame(dis)
+                dis.readFully(hdrBytes)
+                hdrBuf.clear()
+                val magic = hdrBuf.short.toInt() and 0xFFFF
+                val ver = hdrBuf.get().toInt() and 0xFF
+                val type = hdrBuf.get().toInt() and 0xFF
+                val len = hdrBuf.int
+                if (magic != ShellIpcWire.MAGIC || ver != ShellIpcWire.VERSION ||
+                    len < 0 || len > ShellIpcWire.MAX_PAYLOAD_BYTES
+                ) {
+                    throw IOException("Invalid shell IPC frame magic=0x${magic.toString(16)} ver=$ver len=$len")
+                }
+
+                if (type == ShellIpcWire.S2C_VIDEO_FRAME) {
+                    if (len < 20) {
+                        if (len > 0) skipFully(dis, len, chunkScratch)
+                        continue
+                    }
+                    if (len > videoDirectBuf.capacity()) {
+                        val nextCap = maxOf(len, videoDirectBuf.capacity() * 2)
+                            .coerceAtMost(ShellIpcWire.MAX_PAYLOAD_BYTES)
+                        videoDirectBuf = ByteBuffer.allocateDirect(nextCap)
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                    }
+                    readFullyIntoDirectBuffer(dis, videoDirectBuf, len, chunkScratch)
+
+                    val frameId = videoDirectBuf.getInt(0)
+                    val ptsUs = videoDirectBuf.getLong(4)
+                    val width = videoDirectBuf.getShort(12).toInt() and 0xFFFF
+                    val height = videoDirectBuf.getShort(14).toInt() and 0xFFFF
+                    val codec = videoDirectBuf.get(16).toInt() and 0xFF
+                    val flags = videoDirectBuf.get(17).toInt() and 0xFF
+                    val rotation = videoDirectBuf.get(18).toInt() and 0xFF
+                    val annexBLen = len - 20
+                    if (annexBLen <= 0) continue
+
+                    val isKey = (flags and 0x01) != 0
+                    val nowUs = SystemClock.elapsedRealtimeNanos() / 1_000L
+                    if (isKey) {
+                        awaitingFreshIdr = false
+                    } else if (awaitingFreshIdr || isStaleDeltaFrame(nowUs, ptsUs)) {
+                        awaitingFreshIdr = true
+                        if (nowUs > 0L && nowUs - lastStaleIdrReqUs >= STALE_IDR_COALESCE_US) {
+                            lastStaleIdrReqUs = nowUs
+                            requestKeyframe()
+                        }
+                        continue
+                    }
+
+                    listener.onVideoFrameDirect(
+                        directBuf = videoDirectBuf,
+                        offset = 20,
+                        length = annexBLen,
+                        frameId = frameId,
+                        ptsUs = ptsUs,
+                        width = width,
+                        height = height,
+                        codec = codec,
+                        flags = flags,
+                        rotation = rotation,
+                    )
+                    continue
+                }
+
+                val payload = ByteArray(len)
+                if (len > 0) {
+                    dis.readFully(payload)
+                }
                 when (type) {
-                    ShellIpcWire.S2C_VIDEO_FRAME -> listener.onVideoFrame(ShellIpcWire.decodeVideoFrame(payload))
                     ShellIpcWire.S2C_AUDIO_FRAME -> listener.onAudioFrame(ShellIpcWire.decodeAudioFrame(payload))
                     ShellIpcWire.S2C_DISPLAY_INFO -> listener.onDisplayInfo(ShellIpcWire.decodeDisplayInfo(payload))
                     ShellIpcWire.S2C_CLIPBOARD_DATA -> {
@@ -653,7 +757,47 @@ internal class ShellDaemonClient(
         }
     }
 
+    private fun readFullyIntoDirectBuffer(
+        dis: DataInputStream,
+        dst: ByteBuffer,
+        totalBytes: Int,
+        scratch: ByteArray,
+    ) {
+        dst.clear()
+        dst.limit(totalBytes)
+        var remaining = totalBytes
+        while (remaining > 0) {
+            val chunk = minOf(remaining, scratch.size)
+            dis.readFully(scratch, 0, chunk)
+            dst.put(scratch, 0, chunk)
+            remaining -= chunk
+        }
+        dst.flip()
+    }
+
+    private fun skipFully(dis: DataInputStream, totalBytes: Int, scratch: ByteArray) {
+        var remaining = totalBytes
+        while (remaining > 0) {
+            val chunk = minOf(remaining, scratch.size)
+            dis.readFully(scratch, 0, chunk)
+            remaining -= chunk
+        }
+    }
+
     companion object {
         private const val TAG = "FastControlShellIpc"
+        private const val LOOPBACK_SOCKET_BUFFER_BYTES = 128 * 1024
+        private const val INITIAL_DIRECT_VIDEO_BUF_BYTES = 512 * 1024
+        internal const val STALE_DELTA_THRESHOLD_US = 80_000L
+        private const val STALE_IDR_COALESCE_US = 150_000L
+
+        internal fun isStaleDeltaFrame(
+            nowUs: Long,
+            framePtsUs: Long,
+            thresholdUs: Long = STALE_DELTA_THRESHOLD_US,
+        ): Boolean {
+            if (nowUs <= 0L || framePtsUs <= 0L || nowUs <= framePtsUs) return false
+            return (nowUs - framePtsUs) > thresholdUs
+        }
     }
 }

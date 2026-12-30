@@ -1,6 +1,7 @@
 package net.siraj.fastcontrol.host
 
 import net.siraj.fastcontrol.host.shell.ShellProtocol
+import net.siraj.fastcontrol.session.ScreenCryptoProvider
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,9 +9,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Verifies exact byte-for-byte wire compatibility between our app-side ShellIpcWire codec
@@ -252,6 +259,148 @@ class ShellIpcWireTest {
         } finally {
             runCatching { ss.close() }
             runCatching { serverThread.join(1_000L) }
+        }
+    }
+
+    @Test
+    fun directBufferZeroCopyVideoDeliveryAndStaleDeltaDetection() {
+        // Stale delta detection thresholds (including JVM 0-clock safety).
+        assertFalse(ShellDaemonClient.isStaleDeltaFrame(0L, 1_000_000L))
+        assertFalse(ShellDaemonClient.isStaleDeltaFrame(1_050_000L, 1_000_000L))
+        assertFalse(ShellDaemonClient.isStaleDeltaFrame(1_080_000L, 1_000_000L))
+        assertTrue(ShellDaemonClient.isStaleDeltaFrame(1_080_001L, 1_000_000L))
+        assertTrue(ShellDaemonClient.isStaleDeltaFrame(1_250_000L, 1_000_000L))
+
+        val secret = ByteArray(32) { (it * 19 + 1).toByte() }
+        val expectedSps = byteArrayOf(0, 0, 0, 1, 0x40, 0x01, 0x0C)
+        val expectedIdr = byteArrayOf(0, 0, 0, 1, 0x26, 0x01, 0xAF.toByte(), 0x11)
+        val ss = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val serverThread = Thread {
+            try {
+                ss.accept().use { sock ->
+                    val inp = sock.getInputStream()
+                    val out = sock.getOutputStream()
+                    val hello = ShellProtocol.decodeHello(ShellProtocol.readFrame(inp)!!.payload)
+                    assertArrayEquals(secret, hello.secret)
+                    val ack = ShellProtocol.HelloAckMsg(1, 36, ShellProtocol.CAP_VIDEO_HEVC, 1080, 2400, 0, true, false, false, 60, "SM-A736B")
+                    val writer = ShellProtocol.FrameWriter(out)
+                    writer.writeFrame(ShellProtocol.S2C_HELLO_ACK, ShellProtocol.encodeHelloAck(ack))
+                    writer.writeVideoFrame(
+                        frameId = 99,
+                        ptsUs = 555_000L,
+                        width = 1080,
+                        height = 2400,
+                        codec = ShellProtocol.CODEC_HEVC,
+                        flags = ShellProtocol.VIDEO_FLAG_KEYFRAME or ShellProtocol.VIDEO_FLAG_CONFIG,
+                        rotation = 0,
+                        prefix = expectedSps,
+                        data = expectedIdr,
+                        dataOffset = 0,
+                        dataLength = expectedIdr.size,
+                    )
+                    // Hold socket briefly until client reads and disconnects.
+                    runCatching { Thread.sleep(250L) }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val gotDirect = CountDownLatch(1)
+        val directIsDirect = AtomicReference(false)
+        val directOffset = AtomicReference(-1)
+        val directBytes = AtomicReference<ByteArray?>(null)
+        val directMeta = AtomicReference<Triple<Int, Long, Int>?>(null)
+
+        val client = ShellDaemonClient(ipcHost = "127.0.0.1", ipcPort = ss.localPort)
+        try {
+            val ack = client.connect(
+                secret,
+                object : ShellDaemonListener {
+                    override fun onVideoFrame(frame: ShellVideoFrame) = Unit
+                    override fun onVideoFrameDirect(
+                        directBuf: ByteBuffer,
+                        offset: Int,
+                        length: Int,
+                        frameId: Int,
+                        ptsUs: Long,
+                        width: Int,
+                        height: Int,
+                        codec: Int,
+                        flags: Int,
+                        rotation: Int,
+                    ) {
+                        directIsDirect.set(directBuf.isDirect)
+                        directOffset.set(offset)
+                        val out = ByteArray(length)
+                        val dup = directBuf.duplicate()
+                        dup.position(offset)
+                        dup.limit(offset + length)
+                        dup.get(out)
+                        directBytes.set(out)
+                        directMeta.set(Triple(frameId, ptsUs, flags))
+                        gotDirect.countDown()
+                    }
+                    override fun onAudioFrame(frame: ShellAudioFrame) = Unit
+                    override fun onDisplayInfo(info: ShellDisplayInfo) = Unit
+                    override fun onClipboardData(source: Int, text: String) = Unit
+                    override fun onError(code: Int, message: String) = Unit
+                    override fun onDisconnected() = Unit
+                },
+            )
+            assertEquals("SM-A736B", ack?.deviceName)
+            assertTrue("Direct video callback fired", gotDirect.await(2L, TimeUnit.SECONDS))
+            assertEquals(true, directIsDirect.get())
+            assertEquals(20, directOffset.get())
+            assertArrayEquals(expectedSps + expectedIdr, directBytes.get())
+            assertEquals(Triple(99, 555_000L, 3), directMeta.get())
+        } finally {
+            client.disconnect()
+            runCatching { ss.close() }
+            runCatching { serverThread.join(1_000L) }
+        }
+    }
+
+    @Test
+    fun shellSecretRotationAcrossHostIdentityStoreInstancesRefreshesImmediately() {
+        val dir = Files.createTempDirectory("fc-host-store-test").toFile()
+        val passthroughCrypto = object : ScreenCryptoProvider {
+            override fun encrypt(plaintext: ByteArray): ByteArray = plaintext.copyOf()
+            override fun decrypt(blob: ByteArray): ByteArray = blob.copyOf()
+        }
+        try {
+            val serviceStore = HostIdentityStore(
+                storeDir = dir,
+                externalFilesDirProvider = { null },
+                crypto = passthroughCrypto,
+                udpSeedGenerator = { ByteArray(64) { 1 } },
+            )
+            val receiverStore = HostIdentityStore(
+                storeDir = dir,
+                externalFilesDirProvider = { null },
+                crypto = passthroughCrypto,
+                udpSeedGenerator = { ByteArray(64) { 1 } },
+            )
+
+            val secret1Hex = "11".repeat(32)
+            val secret2Hex = "22".repeat(32)
+            serviceStore.saveShellIpcSecretHex(secret1Hex)
+            assertArrayEquals(ByteArray(32) { 0x11 }, serviceStore.loadShellIpcSecretBytes())
+
+            // Simulate HostShellBootstrapReceiver writing rotated secret via a separate instance
+            // and calling invalidateShellSecretCache() (same-ms write on release APK with no extFile).
+            receiverStore.saveShellIpcSecretHex(secret2Hex)
+            serviceStore.invalidateShellSecretCache()
+            assertArrayEquals(ByteArray(32) { 0x22 }, serviceStore.loadShellIpcSecretBytes())
+
+            // Also verify mtime-based reload even without explicit invalidate call.
+            val secret3Hex = "33".repeat(32)
+            receiverStore.saveShellIpcSecretHex(secret3Hex)
+            val secFile = File(dir, "host_secrets.enc")
+            secFile.setLastModified(secFile.lastModified() + 2_000L)
+            assertArrayEquals(ByteArray(32) { 0x33 }, serviceStore.loadShellIpcSecretBytes())
+        } finally {
+            dir.listFiles()?.forEach { it.delete() }
+            dir.delete()
         }
     }
 }

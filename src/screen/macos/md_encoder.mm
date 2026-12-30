@@ -31,6 +31,7 @@ struct MdHardwareEncoder {
     std::atomic<bool> force_idr;
     std::atomic<bool> destroyed;
     std::atomic<uint32_t> in_flight;
+    std::atomic<uint64_t> last_pts_us;
     bool using_hardware;
     bool chroma_444;
 
@@ -44,6 +45,7 @@ struct MdHardwareEncoder {
 
 static const uint16_t kMacEncMaxW = 8192u;
 static const uint16_t kMacEncMaxH = 4320u;
+static const uint64_t kNoLastPts = UINT64_MAX;
 
 static uint16_t align_even_dim(uint16_t v, uint16_t max_v) {
     uint16_t max_even = (uint16_t)(max_v & ~1u);
@@ -525,6 +527,7 @@ MdStatus md_hw_encoder_create_ex(MdVideoCodec codec,
         enc->force_idr.store(true, std::memory_order_relaxed);
         enc->destroyed.store(false, std::memory_order_relaxed);
         enc->in_flight.store(0u, std::memory_order_relaxed);
+        enc->last_pts_us.store(kNoLastPts, std::memory_order_relaxed);
         enc->using_hardware = false;
         enc->chroma_444 = (chroma_444 && codec == MD_CODEC_HEVC);
         enc->annexb_buf = NULL;
@@ -651,12 +654,32 @@ MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
             frame_props = @{ (id)kVTEncodeFrameOptionKey_ForceKeyFrame : @YES };
         }
 
+        /* Enforce strictly monotonic PTS across sleep/wake, forced keyframes, and synthetic frames
+         * so VideoToolbox never stalls on backward or duplicate timestamps. Preserve 0-based
+         * first-frame timestamps (kNoLastPts sentinel) and step backward jumps smoothly so VT's
+         * rate controller never sees compressed sub-millisecond intervals. */
+        uint64_t frame_step_us = (enc->fps > 0u) ? (1000000ULL / (uint64_t)enc->fps) : 16667ULL;
+        uint64_t mono_pts_us = pts_us;
+        uint64_t prev_pts = enc->last_pts_us.load(std::memory_order_relaxed);
+        for (;;) {
+            uint64_t next_pts = mono_pts_us;
+            if (prev_pts != kNoLastPts && mono_pts_us <= prev_pts) {
+                uint64_t back_delta = prev_pts - mono_pts_us;
+                uint64_t step = (back_delta >= frame_step_us) ? frame_step_us : 1000ULL;
+                next_pts = prev_pts + step;
+            }
+            if (enc->last_pts_us.compare_exchange_weak(prev_pts, next_pts, std::memory_order_acq_rel)) {
+                mono_pts_us = next_pts;
+                break;
+            }
+        }
+
         EncodeFrameMeta *meta = new EncodeFrameMeta();
-        meta->pts_us = pts_us;
+        meta->pts_us = mono_pts_us;
         meta->capture_start_us = capture_start_us;
         meta->frame_id = (frame_id != 0u) ? frame_id : 1u;
 
-        CMTime pts = CMTimeMake((int64_t)pts_us, 1000000);
+        CMTime pts = CMTimeMake((int64_t)mono_pts_us, 1000000);
         CMTime dur = CMTimeMake(1, (int32_t)enc->fps);
         VTEncodeInfoFlags info_flags = 0u;
 

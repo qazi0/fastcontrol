@@ -8,19 +8,27 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import java.io.IOException
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Zero-copy hardware `MediaCodec` Surface encoder targeting up to 120 fps.
- * Tears down VirtualDisplay and MediaCodec completely when stopped (0% idle CPU).
+ * Zero-copy hardware `MediaCodec` Surface encoder with:
+ * - Hardware `VideoCapabilities` size + frame-rate validation (prevents frame-0 Venus crashes)
+ * - Qualcomm Codec2 low-latency tuning (`vendor.qti-ext-enc-low-latency.enable`, `prepend-header`)
+ * - Bounded 2-slot async IPC sender dropping stale delta frames under backpressure (zero TCP bufferbloat)
+ * - Bitrate update hysteresis and rate-limiting (eliminates `CCodecConfig` / `coded.init-data` storms)
+ * - Complete teardown at idle (0% idle CPU)
  */
 internal class ShellVideoEncoder(
     private val writer: ShellProtocol.FrameWriter,
@@ -33,6 +41,14 @@ internal class ShellVideoEncoder(
     private val activeConfig = AtomicReference<ShellProtocol.VideoStartMsg?>(null)
     private val liveCodec = AtomicReference<MediaCodec?>(null)
     private val frameCounter = AtomicInteger(0)
+
+    private val bitrateLock = Any()
+    @Volatile
+    private var lastAppliedBitrateBps: Int = 0
+    @Volatile
+    private var lastBitrateUpdateMs: Long = 0L
+    @Volatile
+    private var lastAutoIdrRequestMs: Long = 0L
 
     @Volatile
     private var lastPtsUs: Long = 0L
@@ -126,13 +142,22 @@ internal class ShellVideoEncoder(
             activeConfig.set(prev.copy(bitrateBps = clamped))
         }
         val codec = liveCodec.get() ?: return
-        try {
-            val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(bitrateLock) {
+            val elapsedMs = nowMs - lastBitrateUpdateMs
+            if (!shouldApplyBitrateUpdate(lastAppliedBitrateBps, clamped, elapsedMs)) {
+                return
             }
-            codec.setParameters(params)
-        } catch (t: Throwable) {
-            ShellLog.w("setBitrate failed: ${t.message}")
+            try {
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+                }
+                codec.setParameters(params)
+                lastAppliedBitrateBps = clamped
+                lastBitrateUpdateMs = nowMs
+            } catch (t: Throwable) {
+                ShellLog.w("setBitrate failed: ${t.message}")
+            }
         }
     }
 
@@ -171,13 +196,16 @@ internal class ShellVideoEncoder(
     }
 
     private fun runEncodeLoop() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         // Prepare a Looper on this thread to prevent OEM MediaCodec deadlocks (e.g. Meizu).
         if (Looper.myLooper() == null) {
             Looper.prepare()
         }
 
         var maxSizeCapOverride = 0
+        var maxFpsCapOverride = 0
         var lastAttemptEdge = 0
+        var lastAttemptFps = 0
         var consecutiveErrors = 0
 
         try {
@@ -185,6 +213,7 @@ internal class ShellVideoEncoder(
                 val wasReset = resetPending.getAndSet(false)
                 if (wasReset) {
                     maxSizeCapOverride = 0
+                    maxFpsCapOverride = 0
                     consecutiveErrors = 0
                 }
                 val cfg = activeConfig.get() ?: break
@@ -199,8 +228,8 @@ internal class ShellVideoEncoder(
                     ShellProtocol.CODEC_H264
                 }
                 val mime = if (codecType == ShellProtocol.CODEC_HEVC) MIME_HEVC else MIME_AVC
-                val targetFps = (if (cfg.targetFps > 0) cfg.targetFps else dispInfo.maxRefreshHz).coerceIn(15, 120)
-                val requestedBitrate = (if (cfg.bitrateBps > 0) cfg.bitrateBps else 8_000_000)
+                val requestedFps = (if (cfg.targetFps > 0) cfg.targetFps else dispInfo.maxRefreshHz).coerceIn(15, 120)
+                val requestedBitrate = (if (cfg.bitrateBps > 0) cfg.bitrateBps else DEFAULT_BITRATE_BPS)
                     .coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
                 val lowLatency = (cfg.flags and ShellProtocol.VIDEO_START_FLAG_LOW_LATENCY) != 0
 
@@ -215,10 +244,12 @@ internal class ShellVideoEncoder(
                 var codec: MediaCodec? = null
                 var inputSurface: Surface? = null
                 var mirrorHandle: MirrorDisplayHandle? = null
+                var sender: AsyncVideoSender? = null
                 var started = false
 
                 try {
                     codec = createPreferredEncoder(mime)
+                    val codecName = codec.name
                     val caps = runCatching {
                         codec.codecInfo.getCapabilitiesForType(mime).videoCapabilities
                     }.getOrNull()
@@ -249,14 +280,33 @@ internal class ShellVideoEncoder(
                         encW = clamped.first
                         encH = clamped.second
                     }
+
+                    val hwMaxFpsForSize = runCatching {
+                        if (caps != null && caps.isSizeSupported(encW, encH)) {
+                            caps.getSupportedFrameRatesFor(encW, encH).upper
+                        } else {
+                            0.0
+                        }
+                    }.getOrDefault(0.0)
+                    val sizeAndRateSupported = runCatching {
+                        caps?.areSizeAndRateSupported(encW, encH, requestedFps.toDouble()) ?: true
+                    }.getOrDefault(true)
+                    val targetFps = selectSupportedFps(
+                        requestedFps = if (maxFpsCapOverride > 0) min(requestedFps, maxFpsCapOverride) else requestedFps,
+                        hwMaxFps = hwMaxFpsForSize,
+                        sizeAndRateSupported = sizeAndRateSupported,
+                        isQtiCodec = codecName.startsWith("c2.qti.", ignoreCase = true),
+                    )
+
                     lastAttemptEdge = max(encW, encH)
+                    lastAttemptFps = targetFps
 
                     val bitrate = runCatching {
                         val maxHwBps = caps?.bitrateRange?.upper ?: MAX_BITRATE_BPS
                         requestedBitrate.coerceAtMost(max(MIN_BITRATE_BPS, maxHwBps))
                     }.getOrDefault(requestedBitrate)
 
-                    configureEncoderWithFallbacks(codec, mime, encW, encH, bitrate, targetFps, lowLatency)
+                    configureEncoderWithFallbacks(codec, codecName, mime, encW, encH, bitrate, targetFps, lowLatency)
                     inputSurface = codec.createInputSurface()
                     mirrorHandle = ShellDisplayControl.createMirrorDisplay(
                         name = "fastcontrol_shell",
@@ -269,12 +319,26 @@ internal class ShellVideoEncoder(
                     codec.start()
                     started = true
                     liveCodec.set(codec)
+                    synchronized(bitrateLock) {
+                        lastAppliedBitrateBps = bitrate
+                        lastBitrateUpdateMs = SystemClock.elapsedRealtime()
+                    }
+                    // Guarantee frame 0 is an immediate IDR with parameter sets.
+                    requestKeyframe()
+
                     ShellLog.i(
                         "Video started: ${encW}x${encH} @ ${targetFps}fps ${bitrate / 1000}kbps " +
-                            "codec=${codec.name} dm=${mirrorHandle.usingDisplayManager}",
+                            "codec=$codecName dm=${mirrorHandle.usingDisplayManager} vdHz=${mirrorHandle.refreshRateHz}",
                     )
 
-                    val producedFrame = drainEncoder(codec, encW, encH, codecType, dispInfo.rotation)
+                    sender = AsyncVideoSender(writer)
+                    sender.start()
+
+                    val producedFrame = drainEncoder(codec, sender, encW, encH, codecType, dispInfo.rotation)
+                    val writeErr = sender.failure
+                    if (writeErr != null) {
+                        throw writeErr
+                    }
                     if (producedFrame) {
                         consecutiveErrors = 0
                     }
@@ -286,20 +350,27 @@ internal class ShellVideoEncoder(
                     if (!running.get()) break
                     consecutiveErrors++
                     ShellLog.e("Video encode error (attempt=$consecutiveErrors)", t)
-                    val currentEdge = if (lastAttemptEdge > 0) lastAttemptEdge else max(dispInfo.width, dispInfo.height)
-                    val nextCap = pickSmallerSizeCap(dispInfo.width, dispInfo.height, maxSizeCapOverride, currentEdge)
-                    if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS && nextCap > 0) {
-                        maxSizeCapOverride = nextCap
-                        SystemClock.sleep(50L)
-                    } else if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
-                        SystemClock.sleep(100L)
+                    if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS && lastAttemptFps > 60) {
+                        // Prefer dropping >60 fps to 60 fps BEFORE sacrificing native resolution.
+                        maxFpsCapOverride = 60
+                        SystemClock.sleep(30L)
                     } else {
-                        onError(ShellProtocol.ERR_VIDEO_FAILED, "Video encoder failed: ${t.message}")
-                        running.set(false)
-                        break
+                        val currentEdge = if (lastAttemptEdge > 0) lastAttemptEdge else max(dispInfo.width, dispInfo.height)
+                        val nextCap = pickSmallerSizeCap(dispInfo.width, dispInfo.height, maxSizeCapOverride, currentEdge)
+                        if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS && nextCap > 0) {
+                            maxSizeCapOverride = nextCap
+                            SystemClock.sleep(50L)
+                        } else if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
+                            SystemClock.sleep(100L)
+                        } else {
+                            onError(ShellProtocol.ERR_VIDEO_FAILED, "Video encoder failed: ${t.message}")
+                            running.set(false)
+                            break
+                        }
                     }
                 } finally {
                     liveCodec.set(null)
+                    sender?.stop()
                     try {
                         mirrorHandle?.release()
                     } catch (_: Throwable) {
@@ -324,6 +395,7 @@ internal class ShellVideoEncoder(
     @Throws(IOException::class)
     private fun drainEncoder(
         codec: MediaCodec,
+        sender: AsyncVideoSender,
         width: Int,
         height: Int,
         codecType: Int,
@@ -331,10 +403,12 @@ internal class ShellVideoEncoder(
     ): Boolean {
         val info = MediaCodec.BufferInfo()
         var cachedConfig: ByteArray? = null
-        var scratch = ByteArray(256 * 1024)
         var sentPicture = false
 
         while (running.get() && !resetPending.get()) {
+            val writeErr = sender.failure
+            if (writeErr != null) throw writeErr
+
             val outIdx = codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
             if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                 continue
@@ -354,19 +428,18 @@ internal class ShellVideoEncoder(
                 if (info.size > 0) {
                     val buf = codec.getOutputBuffer(outIdx)
                     if (buf != null) {
-                        if (scratch.size < info.size) {
-                            scratch = ByteArray(max(info.size, scratch.size * 2))
-                        }
+                        val copyBuf = sender.acquireBuffer(info.size)
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
-                        buf.get(scratch, 0, info.size)
+                        buf.get(copyBuf, 0, info.size)
 
                         if (isConfig && !isKey) {
-                            cachedConfig = scratch.copyOf(info.size)
+                            cachedConfig = copyBuf.copyOf(info.size)
+                            sender.recycleBuffer(copyBuf)
                         } else {
-                            val hasEmbeddedConfig = isConfig || containsConfigNal(codecType, scratch, 0, info.size)
+                            val hasEmbeddedConfig = isConfig || containsConfigNal(codecType, copyBuf, 0, info.size)
                             if (isConfig) {
-                                cachedConfig = extractConfigNals(codecType, scratch, info.size) ?: cachedConfig
+                                cachedConfig = extractConfigNals(codecType, copyBuf, info.size) ?: cachedConfig
                             }
 
                             var prefix: ByteArray? = null
@@ -388,20 +461,31 @@ internal class ShellVideoEncoder(
                             lastPtsUs = ptsUs
                             val frameId = frameCounter.incrementAndGet()
 
-                            writer.writeVideoFrame(
-                                frameId = frameId,
-                                ptsUs = ptsUs,
-                                width = width,
-                                height = height,
-                                codec = codecType,
-                                flags = outFlags,
-                                rotation = rotation,
-                                prefix = prefix,
-                                data = scratch,
-                                dataOffset = 0,
-                                dataLength = info.size,
+                            val enqueued = sender.offer(
+                                PendingVideoFrame(
+                                    frameId = frameId,
+                                    ptsUs = ptsUs,
+                                    width = width,
+                                    height = height,
+                                    codec = codecType,
+                                    flags = outFlags,
+                                    rotation = rotation,
+                                    prefix = prefix,
+                                    data = copyBuf,
+                                    dataLength = info.size,
+                                    isKey = isKey,
+                                ),
                             )
-                            sentPicture = true
+                            if (enqueued) {
+                                sentPicture = true
+                            } else {
+                                // Stale delta frame was dropped under IPC backpressure; request fresh IDR (coalesced).
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (nowMs - lastAutoIdrRequestMs >= AUTO_IDR_COALESCE_MS) {
+                                    lastAutoIdrRequestMs = nowMs
+                                    requestKeyframe()
+                                }
+                            }
                         }
                     }
                 }
@@ -415,6 +499,7 @@ internal class ShellVideoEncoder(
 
     private fun configureEncoderWithFallbacks(
         codec: MediaCodec,
+        codecName: String,
         mime: String,
         width: Int,
         height: Int,
@@ -423,17 +508,36 @@ internal class ShellVideoEncoder(
         lowLatency: Boolean,
     ) {
         try {
-            val fullFormat = buildFormat(mime, width, height, bitrate, targetFps, lowLatency, includeAdvancedKeys = true)
+            val fullFormat = buildFormat(
+                codecName = codecName,
+                mime = mime,
+                width = width,
+                height = height,
+                bitrate = bitrate,
+                targetFps = targetFps,
+                lowLatency = lowLatency,
+                includeAdvancedKeys = true,
+            )
             codec.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (firstErr: Throwable) {
             ShellLog.w("Encoder rejected full low-latency keys, retrying safe profile: ${firstErr.message}")
             runCatching { codec.reset() }
-            val safeFormat = buildFormat(mime, width, height, bitrate, targetFps, lowLatency = false, includeAdvancedKeys = false)
+            val safeFormat = buildFormat(
+                codecName = codecName,
+                mime = mime,
+                width = width,
+                height = height,
+                bitrate = bitrate,
+                targetFps = targetFps,
+                lowLatency = false,
+                includeAdvancedKeys = false,
+            )
             codec.configure(safeFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
     }
 
     private fun buildFormat(
+        codecName: String,
         mime: String,
         width: Int,
         height: Int,
@@ -455,26 +559,208 @@ internal class ShellVideoEncoder(
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            fmt.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
         if (includeAdvancedKeys) {
             fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
             if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
+            if (lowLatency && codecName.startsWith("c2.qti.", ignoreCase = true)) {
+                // Qualcomm Codec2 vendor low-latency switch prevents 6-frame Venus output.delay batching.
+                fmt.setInteger(KEY_QTI_LOW_LATENCY, 1)
+            }
         }
         return fmt
+    }
+
+    internal data class PendingVideoFrame(
+        val frameId: Int,
+        val ptsUs: Long,
+        val width: Int,
+        val height: Int,
+        val codec: Int,
+        val flags: Int,
+        val rotation: Int,
+        val prefix: ByteArray?,
+        val data: ByteArray,
+        val dataLength: Int,
+        val isKey: Boolean,
+    )
+
+    /**
+     * Bounded 2-slot queue decoupling MediaCodec output drain from blocking loopback TCP writes.
+     * - Under normal flow (no backpressure): 0 queued frames, immediate write on URGENT_DISPLAY thread.
+     * - Under backpressure: drops stale non-IDR deltas so GraphicBufferSource never fills 16 slots,
+     *   and purges stale queued frames immediately when a fresh IDR arrives.
+     */
+    internal class VideoFrameQueue(private val maxPending: Int = MAX_PENDING_VIDEO_FRAMES) {
+        private val queue = ArrayDeque<PendingVideoFrame>(maxPending + 1)
+        private val bufferPool = ArrayDeque<ByteArray>(maxPending + 2)
+        private var awaitingFreshIdr = false
+        private var closed = false
+        private val lock = Object()
+
+        fun acquireBuffer(minSize: Int): ByteArray {
+            synchronized(lock) {
+                val iter = bufferPool.iterator()
+                while (iter.hasNext()) {
+                    val b = iter.next()
+                    if (b.size >= minSize) {
+                        iter.remove()
+                        return b
+                    }
+                }
+            }
+            val alloc = max(minSize, 65536)
+            return ByteArray(alloc)
+        }
+
+        fun recycleBuffer(buf: ByteArray) {
+            if (buf.size > 2 * 1024 * 1024) return
+            synchronized(lock) {
+                if (bufferPool.size < maxPending + 2) {
+                    bufferPool.addLast(buf)
+                }
+            }
+        }
+
+        /**
+         * Returns `true` if queued for send, or `false` if dropped due to backpressure
+         * (caller should request a fresh IDR).
+         */
+        fun offer(frame: PendingVideoFrame): Boolean {
+            synchronized(lock) {
+                if (closed) {
+                    recycleBufferLocked(frame.data)
+                    return false
+                }
+                if (frame.isKey) {
+                    // Fresh IDR supersedes all older queued frames so the viewer jumps straight to live.
+                    while (queue.isNotEmpty()) {
+                        val dropped = queue.removeFirst()
+                        recycleBufferLocked(dropped.data)
+                    }
+                    awaitingFreshIdr = false
+                    queue.addLast(frame)
+                    lock.notifyAll()
+                    return true
+                }
+                if (awaitingFreshIdr || queue.size >= maxPending) {
+                    awaitingFreshIdr = true
+                    recycleBufferLocked(frame.data)
+                    return false
+                }
+                queue.addLast(frame)
+                lock.notifyAll()
+                return true
+            }
+        }
+
+        fun take(): PendingVideoFrame? {
+            synchronized(lock) {
+                while (!closed && queue.isEmpty()) {
+                    try {
+                        lock.wait()
+                    } catch (_: InterruptedException) {
+                        return null
+                    }
+                }
+                if (closed && queue.isEmpty()) return null
+                return queue.removeFirst()
+            }
+        }
+
+        fun close() {
+            synchronized(lock) {
+                closed = true
+                while (queue.isNotEmpty()) {
+                    recycleBufferLocked(queue.removeFirst().data)
+                }
+                lock.notifyAll()
+            }
+        }
+
+        private fun recycleBufferLocked(buf: ByteArray) {
+            if (buf.size <= 2 * 1024 * 1024 && bufferPool.size < maxPending + 2) {
+                bufferPool.addLast(buf)
+            }
+        }
+    }
+
+    private class AsyncVideoSender(private val writer: ShellProtocol.FrameWriter) {
+        private val queue = VideoFrameQueue(MAX_PENDING_VIDEO_FRAMES)
+        @Volatile
+        var failure: IOException? = null
+            private set
+        @Volatile
+        private var txThread: Thread? = null
+
+        fun acquireBuffer(minSize: Int): ByteArray = queue.acquireBuffer(minSize)
+        fun recycleBuffer(buf: ByteArray) = queue.recycleBuffer(buf)
+        fun offer(frame: PendingVideoFrame): Boolean = queue.offer(frame)
+
+        fun start() {
+            val t = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+                try {
+                    while (true) {
+                        val f = queue.take() ?: break
+                        try {
+                            writer.writeVideoFrame(
+                                frameId = f.frameId,
+                                ptsUs = f.ptsUs,
+                                width = f.width,
+                                height = f.height,
+                                codec = f.codec,
+                                flags = f.flags,
+                                rotation = f.rotation,
+                                prefix = f.prefix,
+                                data = f.data,
+                                dataOffset = 0,
+                                dataLength = f.dataLength,
+                            )
+                        } finally {
+                            queue.recycleBuffer(f.data)
+                        }
+                    }
+                } catch (ioe: IOException) {
+                    failure = ioe
+                    queue.close()
+                }
+            }, "fc-shell-vtx")
+            t.priority = Thread.MAX_PRIORITY
+            txThread = t
+            t.start()
+        }
+
+        fun stop() {
+            queue.close()
+            val t = txThread
+            txThread = null
+            if (t != null && t !== Thread.currentThread()) {
+                t.interrupt()
+                runCatching { t.join(500L) }
+            }
+        }
     }
 
     companion object {
         const val MIME_AVC = "video/avc"
         const val MIME_HEVC = "video/hevc"
         const val MIN_BITRATE_BPS = 500_000
+        const val DEFAULT_BITRATE_BPS = 20_000_000
         const val MAX_BITRATE_BPS = 65_000_000
         private const val KEY_MAX_FPS_TO_ENCODER = "max-fps-to-encoder"
+        private const val KEY_QTI_LOW_LATENCY = "vendor.qti-ext-enc-low-latency.enable"
         private const val DEFAULT_I_FRAME_INTERVAL_SEC = 10
-        private const val REPEAT_FRAME_DELAY_US = 100_000L
+        private const val REPEAT_FRAME_DELAY_US = 33_333L
         private const val DEQUEUE_TIMEOUT_US = 25_000L
         private const val MAX_CONSECUTIVE_ERRORS = 4
+        private const val MAX_PENDING_VIDEO_FRAMES = 2
+        private const val AUTO_IDR_COALESCE_MS = 120L
+        private const val BITRATE_UP_MIN_INTERVAL_MS = 1_500L
+        private const val BITRATE_DOWN_SMALL_INTERVAL_MS = 500L
         private val SIZE_FALLBACKS = intArrayOf(7680, 5120, 3840, 2560, 1920, 1600, 1280, 1024, 800)
 
         fun hasHardwareEncoder(mime: String): Boolean = findBestEncoderName(mime, requireHardware = true) != null
@@ -522,6 +808,54 @@ internal class ShellVideoEncoder(
                 MediaCodec.createByCodecName(best)
             } else {
                 MediaCodec.createEncoderByType(mime)
+            }
+        }
+
+        /**
+         * Selects an encoder FPS guaranteed not to exceed the hardware VideoCapabilities
+         * macroblock/pixel-rate ceiling for the chosen native size. On Qualcomm `c2.qti.*`
+         * encoders where native 120 fps is unsupported (e.g. SM7325 `1080x2400`, max ~102 fps),
+         * snaps cleanly to 60 fps instead of triggering HFR 6-frame `output.delay` batching.
+         */
+        internal fun selectSupportedFps(
+            requestedFps: Int,
+            hwMaxFps: Double,
+            sizeAndRateSupported: Boolean,
+            isQtiCodec: Boolean,
+        ): Int {
+            var fps = requestedFps.coerceIn(15, 120)
+            if (hwMaxFps > 0.0) {
+                val maxSupported = floor(hwMaxFps).toInt().coerceAtLeast(15)
+                if (!sizeAndRateSupported || fps > maxSupported) {
+                    fps = if (isQtiCodec && maxSupported in 60 until 120) {
+                        60
+                    } else {
+                        min(fps, maxSupported)
+                    }
+                }
+            } else if (!sizeAndRateSupported && fps > 60) {
+                fps = 60
+            }
+            return fps.coerceIn(15, 120)
+        }
+
+        /**
+         * Hysteresis and rate-limit gate preventing ABR bitrate jitter from spamming
+         * `MediaCodec.setParameters(VIDEO_BITRATE)` and triggering Qualcomm `coded.init-data` stalls.
+         */
+        internal fun shouldApplyBitrateUpdate(
+            currentBps: Int,
+            requestedBps: Int,
+            elapsedSinceLastMs: Long,
+        ): Boolean {
+            if (currentBps <= 0) return true
+            if (requestedBps == currentBps) return false
+            val deltaRatio = abs(requestedBps - currentBps).toDouble() / currentBps.toDouble()
+            if (deltaRatio < 0.15) return false
+            return if (requestedBps < currentBps) {
+                deltaRatio >= 0.20 || elapsedSinceLastMs >= BITRATE_DOWN_SMALL_INTERVAL_MS
+            } else {
+                elapsedSinceLastMs >= BITRATE_UP_MIN_INTERVAL_MS
             }
         }
 

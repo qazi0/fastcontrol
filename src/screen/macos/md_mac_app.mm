@@ -2840,7 +2840,7 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     vcfg.target_width = 0u;
     vcfg.target_height = 0u;
     vcfg.target_fps = 120u;
-    vcfg.max_bitrate_kbps = isAndroid ? 40000u : 65000u;
+    vcfg.max_bitrate_kbps = isAndroid ? 24000u : 65000u;
     vcfg.codec = MD_CODEC_HEVC;
     vcfg.preset = MD_QUALITY_CRISP_TEXT;
     vcfg.open_fullscreen = isAndroid ? false : ((_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue]);

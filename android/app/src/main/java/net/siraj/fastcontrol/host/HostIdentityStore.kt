@@ -21,6 +21,7 @@ import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -166,11 +167,23 @@ class HostIdentityStore internal constructor(
         },
     )
 
+    private data class FileStamp(val mtime: Long = -1L, val length: Long = -1L)
+
     private val lock = Any()
     private val rng = SecureRandom()
     private val secretsFile = File(storeDir, "host_secrets.enc")
     private val tlsFile = File(storeDir, "host_tls.enc")
     private val peersFile = File(storeDir, "host_peers.enc")
+
+    @Volatile private var cachedShellSecret: ByteArray? = null
+    private var cachedShellSecretHex: String = ""
+    private var cachedExtFileMtime: Long = -1L
+    @Volatile private var cachedSecretsStamp = FileStamp()
+    @Volatile private var cachedPairedClients: List<PairedHostClient>? = null
+    @Volatile private var cachedPeersStamp = FileStamp()
+
+    private fun currentFileStamp(file: File): FileStamp =
+        if (file.isFile) FileStamp(file.lastModified(), file.length()) else FileStamp()
 
     fun loadSettings(): AndroidHostSettings {
         val p = prefsStorage?.invoke()
@@ -207,67 +220,127 @@ class HostIdentityStore internal constructor(
     }
 
     fun loadOrCreateBearerToken(): String = synchronized(lock) {
-        val obj = readSecretsJsonLocked()
-        val existing = obj.optString("bearerToken").trim()
-        if (existing.length >= 32) return existing
-        val fresh = randomHex(32)
-        obj.put("bearerToken", fresh)
-        writeSecretsJsonLocked(obj)
-        fresh
+        synchronized(diskLock) {
+            val obj = readSecretsJsonLocked()
+            val existing = obj.optString("bearerToken").trim()
+            if (existing.length >= 32) return existing
+            val fresh = randomHex(32)
+            obj.put("bearerToken", fresh)
+            writeSecretsJsonLocked(obj)
+            cachedSecretsStamp = currentFileStamp(secretsFile)
+            fresh
+        }
     }
 
     fun rotateBearerToken(): String = synchronized(lock) {
-        val obj = readSecretsJsonLocked()
-        val fresh = randomHex(32)
-        obj.put("bearerToken", fresh)
-        writeSecretsJsonLocked(obj)
-        fresh
+        synchronized(diskLock) {
+            val obj = readSecretsJsonLocked()
+            val fresh = randomHex(32)
+            obj.put("bearerToken", fresh)
+            writeSecretsJsonLocked(obj)
+            cachedSecretsStamp = currentFileStamp(secretsFile)
+            fresh
+        }
     }
 
     fun loadOrCreateUdpIdentitySeeds(): ByteArray = synchronized(lock) {
-        val obj = readSecretsJsonLocked()
-        val existingB64 = obj.optString("udpSeedsB64").trim()
-        if (existingB64.isNotEmpty()) {
-            val decoded = runCatching { Base64.getUrlDecoder().decode(existingB64) }.getOrNull()
-            if (decoded != null && decoded.size == 64) return decoded
+        synchronized(diskLock) {
+            val obj = readSecretsJsonLocked()
+            val existingB64 = obj.optString("udpSeedsB64").trim()
+            if (existingB64.isNotEmpty()) {
+                val decoded = runCatching { Base64.getUrlDecoder().decode(existingB64) }.getOrNull()
+                if (decoded != null && decoded.size == 64) return decoded
+            }
+            val fresh = udpSeedGenerator()
+                ?: throw ScreenIdentityStoreException("Host UDP Identity Generation Failed")
+            if (fresh.size != 64) {
+                throw ScreenIdentityStoreException("Unexpected Host UDP Seed Length ${fresh.size}")
+            }
+            obj.put("udpSeedsB64", Base64.getUrlEncoder().withoutPadding().encodeToString(fresh))
+            writeSecretsJsonLocked(obj)
+            cachedSecretsStamp = currentFileStamp(secretsFile)
+            fresh
         }
-        val fresh = udpSeedGenerator()
-            ?: throw ScreenIdentityStoreException("Host UDP Identity Generation Failed")
-        if (fresh.size != 64) {
-            throw ScreenIdentityStoreException("Unexpected Host UDP Seed Length ${fresh.size}")
-        }
-        obj.put("udpSeedsB64", Base64.getUrlEncoder().withoutPadding().encodeToString(fresh))
-        writeSecretsJsonLocked(obj)
-        fresh
+    }
+
+    fun invalidateShellSecretCache() = synchronized(lock) {
+        cachedShellSecret = null
+        cachedShellSecretHex = ""
+        cachedExtFileMtime = -1L
+        cachedSecretsStamp = FileStamp()
     }
 
     fun saveShellIpcSecretHex(secretHex: String) = synchronized(lock) {
         val clean = secretHex.trim().lowercase()
         if (!HEX_64_REGEX.matches(clean)) return@synchronized
-        val obj = readSecretsJsonLocked()
-        obj.put("shellSecretHex", clean)
-        writeSecretsJsonLocked(obj)
+        synchronized(diskLock) {
+            val obj = readSecretsJsonLocked()
+            if (obj.optString("shellSecretHex") != clean) {
+                obj.put("shellSecretHex", clean)
+                writeSecretsJsonLocked(obj)
+            }
+            cachedSecretsStamp = currentFileStamp(secretsFile)
+        }
+        cachedShellSecretHex = clean
+        cachedShellSecret = hexToBytes(clean)
     }
 
     /**
-     * Loads the 32-byte shell IPC secret, checking the scoped external file written by
-     * setup-android-host.sh first (if newer/valid) and falling back to the encrypted store.
+     * Loads the 32-byte shell IPC secret using an in-memory cache so session connects never
+     * hit AndroidKeyStore binder IPC on the hot path, while reloading immediately whenever
+     * `host_secrets.enc` or `shell_ipc.secret` changes (or [invalidateShellSecretCache] is called).
+     * Lock order invariant: strictly `lock -> diskLock`; background persistence acquires only `diskLock`.
      */
     fun loadShellIpcSecretBytes(): ByteArray? = synchronized(lock) {
         val extFile = externalFilesDirProvider()?.let { File(it, SHELL_SECRET_FILE_NAME) }
         if (extFile != null && extFile.isFile) {
+            val mtime = extFile.lastModified()
+            val cur = cachedShellSecret
+            if (cur != null && mtime == cachedExtFileMtime) {
+                return cur.copyOf()
+            }
             val raw = runCatching { extFile.readText(Charsets.UTF_8).trim().lowercase() }.getOrNull()
             if (raw != null && HEX_64_REGEX.matches(raw)) {
-                val obj = readSecretsJsonLocked()
-                if (obj.optString("shellSecretHex") != raw) {
-                    obj.put("shellSecretHex", raw)
-                    runCatching { writeSecretsJsonLocked(obj) }
+                cachedExtFileMtime = mtime
+                val bytes = hexToBytes(raw)
+                cachedShellSecret = bytes
+                if (cachedShellSecretHex != raw) {
+                    cachedShellSecretHex = raw
+                    persistExecutor.execute {
+                        synchronized(diskLock) {
+                            val obj = readSecretsJsonLocked()
+                            if (obj.optString("shellSecretHex") != raw) {
+                                obj.put("shellSecretHex", raw)
+                                runCatching { writeSecretsJsonLocked(obj) }
+                            }
+                            cachedSecretsStamp = currentFileStamp(secretsFile)
+                        }
+                    }
                 }
-                return hexToBytes(raw)
+                return bytes.copyOf()
             }
         }
-        val stored = readSecretsJsonLocked().optString("shellSecretHex").trim().lowercase()
-        if (HEX_64_REGEX.matches(stored)) hexToBytes(stored) else null
+        val secStamp = currentFileStamp(secretsFile)
+        cachedShellSecret?.let { cur ->
+            if (secStamp == cachedSecretsStamp) {
+                return cur.copyOf()
+            }
+        }
+        val stored = synchronized(diskLock) {
+            val text = readSecretsJsonLocked().optString("shellSecretHex").trim().lowercase()
+            cachedSecretsStamp = currentFileStamp(secretsFile)
+            text
+        }
+        if (HEX_64_REGEX.matches(stored)) {
+            cachedShellSecretHex = stored
+            val bytes = hexToBytes(stored)
+            cachedShellSecret = bytes
+            bytes.copyOf()
+        } else {
+            cachedShellSecret = null
+            cachedShellSecretHex = ""
+            null
+        }
     }
 
     internal fun loadOrRefreshTlsMaterial(
@@ -299,35 +372,76 @@ class HostIdentityStore internal constructor(
     }
 
     fun loadPairedClients(): List<PairedHostClient> = synchronized(lock) {
-        val blob = readFile(peersFile) ?: return emptyList()
-        val raw = runCatching { crypto.decrypt(blob) }.getOrNull() ?: return emptyList()
-        val arr = runCatching { JSONArray(String(raw, Charsets.UTF_8)) }.getOrNull() ?: return emptyList()
-        val out = ArrayList<PairedHostClient>(arr.length())
-        for (i in 0 until arr.length()) {
-            val item = arr.optJSONObject(i) ?: continue
-            PairedHostClient.fromJson(item)?.let { out += it }
+        val stamp = currentFileStamp(peersFile)
+        cachedPairedClients?.let { cur ->
+            if (stamp == cachedPeersStamp) {
+                return cur
+            }
         }
-        out
+        synchronized(diskLock) {
+            cachedPeersStamp = currentFileStamp(peersFile)
+            val blob = readFile(peersFile) ?: return emptyList<PairedHostClient>().also { cachedPairedClients = it }
+            val raw = runCatching { crypto.decrypt(blob) }.getOrNull()
+                ?: return emptyList<PairedHostClient>().also { cachedPairedClients = it }
+            val arr = runCatching { JSONArray(String(raw, Charsets.UTF_8)) }.getOrNull()
+                ?: return emptyList<PairedHostClient>().also { cachedPairedClients = it }
+            val out = ArrayList<PairedHostClient>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                PairedHostClient.fromJson(item)?.let { out += it }
+            }
+            val snapshot = out.toList()
+            cachedPairedClients = snapshot
+            snapshot
+        }
     }
 
-    fun upsertPairedClient(client: PairedHostClient) = synchronized(lock) {
-        val list = loadPairedClients().toMutableList()
-        val idx = list.indexOfFirst { it.clientX25519PkB64 == client.clientX25519PkB64 }
-        if (idx >= 0) {
-            val prev = list[idx]
-            list[idx] = client.copy(
-                handshakeSeqFloor = maxOf(prev.handshakeSeqFloor, client.handshakeSeqFloor),
-            )
-        } else {
-            list.add(client)
+    /**
+     * Updates the in-memory paired client cache immediately and persists encrypted disk state
+     * asynchronously via the shared single-writer executor (strictly acquiring `diskLock` only,
+     * never re-entering `lock`, preventing any AB-BA lock inversion).
+     */
+    fun upsertPairedClient(client: PairedHostClient) {
+        val toPersist: List<PairedHostClient>? = synchronized(lock) {
+            val list = loadPairedClients().toMutableList()
+            val idx = list.indexOfFirst { it.clientX25519PkB64 == client.clientX25519PkB64 }
+            val next = if (idx >= 0) {
+                val prev = list[idx]
+                val merged = client.copy(
+                    handshakeSeqFloor = maxOf(prev.handshakeSeqFloor, client.handshakeSeqFloor),
+                )
+                if (merged == prev) return@synchronized null
+                list[idx] = merged
+                list.toList()
+            } else {
+                list.add(client)
+                list.toList()
+            }
+            cachedPairedClients = next
+            next
         }
-        savePairedClientsLocked(list)
+        if (toPersist != null) {
+            persistExecutor.execute {
+                synchronized(diskLock) {
+                    val latest = cachedPairedClients ?: toPersist
+                    runCatching { savePairedClientsLocked(latest) }
+                    cachedPeersStamp = currentFileStamp(peersFile)
+                }
+            }
+        }
     }
 
     fun revokePairedClient(clientX25519PkB64: String): Boolean = synchronized(lock) {
         val list = loadPairedClients().toMutableList()
         val removed = list.removeAll { it.clientX25519PkB64 == clientX25519PkB64 }
-        if (removed) savePairedClientsLocked(list)
+        if (removed) {
+            val snapshot = list.toList()
+            cachedPairedClients = snapshot
+            synchronized(diskLock) {
+                savePairedClientsLocked(snapshot)
+                cachedPeersStamp = currentFileStamp(peersFile)
+            }
+        }
         removed
     }
 
@@ -412,6 +526,10 @@ class HostIdentityStore internal constructor(
 
     companion object {
         private const val PREFS_FILE = "fastcontrol_android_host_prefs"
+        private val diskLock = Any()
+        private val persistExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "fc-host-store-io").apply { isDaemon = true }
+        }
         private const val KEY_ENABLED = "host_enabled"
         private const val KEY_HOST_NAME = "host_name"
         private const val KEY_HTTP_PORT = "http_port"

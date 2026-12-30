@@ -364,6 +364,8 @@ void md_video_reasm_reset(MdVideoReassembler *r) {
     r->loss_permille = 0u;
     r->consecutive_drops = 0u;
     r->rtt_us = 0u;
+    r->pending_idr_recovery = false;
+    r->pending_idr_frame_id = 0u;
 }
 
 void md_video_reasm_set_rtt_us(MdVideoReassembler *r, uint32_t rtt_us) {
@@ -479,17 +481,21 @@ static void md_reasm_discard_slot(MdVideoReassembler *r,
     md_reasm_record_discarded(r, dropped_id);
     md_reasm_update_loss(r, now_us);
 
-    if (allow_idr && on_nack && (was_key || r->consecutive_drops >= 1u)) {
-        uint64_t idr_cooldown_us = md_reasm_idr_cooldown_us(r);
-        if (r->last_idr_nack_us == 0u || now_us >= r->last_idr_nack_us + idr_cooldown_us) {
-            MdVideoNack idr;
-            idr.frame_id = dropped_id;
-            idr.base_shard = 0u;
-            idr.flags = (uint16_t)MD_NACK_FLAG_FORCE_IDR;
-            idr.missing_mask = 0u;
-            r->last_idr_nack_us = now_us;
-            r->consecutive_drops = 0u;
-            on_nack(nack_ctx, &idr);
+    if (allow_idr && (was_key || r->consecutive_drops >= 1u)) {
+        r->pending_idr_recovery = true;
+        r->pending_idr_frame_id = dropped_id;
+        if (on_nack) {
+            uint64_t idr_cooldown_us = md_reasm_idr_cooldown_us(r);
+            if (r->last_idr_nack_us == 0u || now_us >= r->last_idr_nack_us + idr_cooldown_us) {
+                MdVideoNack idr;
+                idr.frame_id = dropped_id;
+                idr.base_shard = 0u;
+                idr.flags = (uint16_t)MD_NACK_FLAG_FORCE_IDR;
+                idr.missing_mask = 0u;
+                r->last_idr_nack_us = now_us;
+                r->consecutive_drops = 0u;
+                on_nack(nack_ctx, &idr);
+            }
         }
     }
 }
@@ -561,41 +567,58 @@ static void md_reasm_try_fec_group(MdVideoReassembler *r, MdRxFrameSlot *slot, u
 static bool md_reasm_emit_nack_for_slot(MdRxFrameSlot *slot,
                                         uint64_t now_us,
                                         bool force_idr,
+                                        uint16_t scan_limit,
                                         MdReasmEmitNackFn on_nack,
                                         void *nack_ctx) {
     if (!on_nack || !slot->active || slot->completed) {
         return false;
     }
-    uint16_t first_missing = slot->data_shards;
-    for (uint16_t idx = 0u; idx < slot->data_shards; ++idx) {
-        if (!md_bit_get(slot->data_present, idx)) {
-            first_missing = idx;
+    uint16_t limit = (scan_limit < slot->data_shards) ? scan_limit : slot->data_shards;
+    const uint8_t max_windows = 8u; /* Up to 8 x 64 = 512 missing shards requested per RTT. */
+    uint8_t emitted = 0u;
+    uint16_t cursor = 0u;
+
+    while (cursor < limit && emitted < max_windows) {
+        while (cursor < limit && md_bit_get(slot->data_present, cursor)) {
+            ++cursor;
+        }
+        if (cursor >= limit) {
             break;
         }
-    }
-    if (first_missing >= slot->data_shards && !force_idr) {
-        return false;
-    }
-
-    uint64_t mask = 0u;
-    if (first_missing < slot->data_shards) {
-        for (uint16_t off = 0u; off < 64u && (uint32_t)first_missing + off < slot->data_shards; ++off) {
-            uint16_t idx = (uint16_t)(first_missing + off);
+        uint64_t mask = 0u;
+        for (uint16_t off = 0u; off < 64u && (uint32_t)cursor + off < (uint32_t)limit; ++off) {
+            uint16_t idx = (uint16_t)(cursor + off);
             if (!md_bit_get(slot->data_present, idx)) {
                 mask |= (1ULL << off);
             }
         }
+        if (mask != 0u) {
+            MdVideoNack nack;
+            nack.frame_id = slot->frame_id;
+            nack.base_shard = cursor;
+            nack.flags = (force_idr && emitted == 0u) ? (uint16_t)MD_NACK_FLAG_FORCE_IDR : 0u;
+            nack.missing_mask = mask;
+            on_nack(nack_ctx, &nack);
+            ++emitted;
+        }
+        uint32_t next_cursor = (uint32_t)cursor + 64u;
+        cursor = (next_cursor >= (uint32_t)limit) ? limit : (uint16_t)next_cursor;
     }
 
-    MdVideoNack nack;
-    nack.frame_id = slot->frame_id;
-    nack.base_shard = (first_missing < slot->data_shards) ? first_missing : 0u;
-    nack.flags = force_idr ? (uint16_t)MD_NACK_FLAG_FORCE_IDR : 0u;
-    nack.missing_mask = mask;
+    if (emitted == 0u) {
+        if (!force_idr) {
+            return false;
+        }
+        MdVideoNack nack;
+        nack.frame_id = slot->frame_id;
+        nack.base_shard = 0u;
+        nack.flags = (uint16_t)MD_NACK_FLAG_FORCE_IDR;
+        nack.missing_mask = 0u;
+        on_nack(nack_ctx, &nack);
+    }
 
     slot->last_nack_us = now_us;
     slot->nack_rounds += 1u;
-    on_nack(nack_ctx, &nack);
     return true;
 }
 
@@ -658,6 +681,9 @@ static void md_reasm_flush_ready(MdVideoReassembler *r,
         r->last_emitted_frame_id = done_id;
         r->frames_completed_total += 1u;
         r->consecutive_drops = 0u;
+        if ((done_flags & MD_VIDEO_FLAG_KEYFRAME) != 0u) {
+            r->pending_idr_recovery = false;
+        }
         md_reasm_update_loss(r, now_us);
 
         if (on_frame && total_len > 0u) {
@@ -871,13 +897,14 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
                     }
                 }
                 if (miss >= 2u) {
-                    (void)md_reasm_emit_nack_for_slot(slot, now_us, false, on_nack, nack_ctx);
+                    uint16_t gap_limit = is_parity ? slot->data_shards : slot->highest_shard_seen;
+                    (void)md_reasm_emit_nack_for_slot(slot, now_us, false, gap_limit, on_nack, nack_ctx);
                 }
             }
         } else if (!is_parity && slot->highest_shard_seen >= 2u) {
             for (uint16_t idx = 0u; idx + 2u <= slot->highest_shard_seen; ++idx) {
                 if (!md_bit_get(slot->data_present, idx)) {
-                    (void)md_reasm_emit_nack_for_slot(slot, now_us, false, on_nack, nack_ctx);
+                    (void)md_reasm_emit_nack_for_slot(slot, now_us, false, slot->highest_shard_seen, on_nack, nack_ctx);
                     break;
                 }
             }
@@ -885,16 +912,19 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
     }
 }
 
-void md_video_reasm_tick(MdVideoReassembler *r,
-                         uint64_t now_us,
-                         MdReasmEmitNackFn on_nack,
-                         void *nack_ctx) {
+void md_video_reasm_tick_ex(MdVideoReassembler *r,
+                            uint64_t now_us,
+                            MdReasmEmitFrameFn on_frame,
+                            void *frame_ctx,
+                            MdReasmEmitNackFn on_nack,
+                            void *nack_ctx) {
     if (!r) {
         return;
     }
     uint64_t init_wait_us = md_reasm_initial_tick_wait_us(r);
     uint64_t nack_interval_us = md_reasm_nack_interval_us(r);
     uint8_t max_rounds = md_reasm_max_nack_rounds(r);
+    bool discarded_any = false;
     for (size_t i = 0u; i < MD_FEC_RX_SLOTS; ++i) {
         MdRxFrameSlot *slot = &r->slots[i];
         if (!slot->active || slot->completed) {
@@ -903,10 +933,33 @@ void md_video_reasm_tick(MdVideoReassembler *r,
         uint64_t age_us = (now_us >= slot->first_rx_us) ? (now_us - slot->first_rx_us) : 0u;
         if (age_us >= MD_FEC_FRAME_DEADLINE_US) {
             md_reasm_discard_slot(r, slot, now_us, true, on_nack, nack_ctx);
+            discarded_any = true;
         } else if (age_us >= init_wait_us && slot->nack_rounds < max_rounds &&
                    (slot->last_nack_us == 0u || now_us >= slot->last_nack_us + nack_interval_us)) {
-            (void)md_reasm_emit_nack_for_slot(slot, now_us, false, on_nack, nack_ctx);
+            (void)md_reasm_emit_nack_for_slot(slot, now_us, false, slot->data_shards, on_nack, nack_ctx);
+        }
+    }
+    if (discarded_any && on_frame) {
+        md_reasm_flush_ready(r, now_us, on_frame, frame_ctx);
+    }
+    if (r->pending_idr_recovery && on_nack) {
+        uint64_t idr_cooldown_us = md_reasm_idr_cooldown_us(r);
+        if (r->last_idr_nack_us == 0u || now_us >= r->last_idr_nack_us + idr_cooldown_us) {
+            MdVideoNack idr;
+            idr.frame_id = r->pending_idr_frame_id;
+            idr.base_shard = 0u;
+            idr.flags = (uint16_t)MD_NACK_FLAG_FORCE_IDR;
+            idr.missing_mask = 0u;
+            r->last_idr_nack_us = now_us;
+            on_nack(nack_ctx, &idr);
         }
     }
     md_reasm_update_loss(r, now_us);
+}
+
+void md_video_reasm_tick(MdVideoReassembler *r,
+                         uint64_t now_us,
+                         MdReasmEmitNackFn on_nack,
+                         void *nack_ctx) {
+    md_video_reasm_tick_ex(r, now_us, NULL, NULL, on_nack, nack_ctx);
 }

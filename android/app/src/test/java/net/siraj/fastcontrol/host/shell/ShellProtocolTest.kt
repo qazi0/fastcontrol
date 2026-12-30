@@ -289,6 +289,64 @@ class ShellProtocolTest {
     }
 
     @Test
+    fun supportedFpsSelectionAndBitrateHysteresis() {
+        // SM7325 1080x2400 reports maxHwFps ~102.4 (<120): QTI snaps to 60 fps instead of crashing or HFR batching
+        assertEquals(60, ShellVideoEncoder.selectSupportedFps(120, 102.4, sizeAndRateSupported = false, isQtiCodec = true))
+        // Flagship HW supporting true 120 fps keeps 120 fps
+        assertEquals(120, ShellVideoEncoder.selectSupportedFps(120, 120.0, sizeAndRateSupported = true, isQtiCodec = true))
+        // Non-QTI HW supporting 90 fps caps to 90 fps
+        assertEquals(90, ShellVideoEncoder.selectSupportedFps(120, 90.0, sizeAndRateSupported = false, isQtiCodec = false))
+
+        // Bitrate hysteresis: ignore <15% jitter, apply immediate >=20% drop, rate-limit upward steps >=1.5s
+        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(0, 20_000_000, 0L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 22_000_000, 2_000L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 25_000_000, 400L))
+        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 25_000_000, 1_500L))
+        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 15_500_000, 50L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 16_500_000, 100L))
+        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 16_500_000, 600L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 18_000_000, 2_000L))
+    }
+
+    @Test
+    fun videoFrameQueueDropsStaleDeltasAndPurgesOnFreshIdr() {
+        val q = ShellVideoEncoder.VideoFrameQueue(maxPending = 2)
+        fun mkFrame(id: Int, isKey: Boolean) = ShellVideoEncoder.PendingVideoFrame(
+            frameId = id,
+            ptsUs = id * 16_666L,
+            width = 1080,
+            height = 2400,
+            codec = ShellProtocol.CODEC_HEVC,
+            flags = if (isKey) ShellProtocol.VIDEO_FLAG_KEYFRAME else 0,
+            rotation = 0,
+            prefix = null,
+            data = q.acquireBuffer(64),
+            dataLength = 64,
+            isKey = isKey,
+        )
+
+        assertTrue(q.offer(mkFrame(1, isKey = true)))
+        assertTrue(q.offer(mkFrame(2, isKey = false)))
+        // Queue full (2): delta 3 dropped, enters awaitingFreshIdr
+        assertFalse(q.offer(mkFrame(3, isKey = false)))
+        // Even after draining one slot, subsequent delta 4 stays dropped until a fresh IDR arrives
+        val first = q.take()!!
+        assertEquals(1, first.frameId)
+        q.recycleBuffer(first.data)
+        assertFalse(q.offer(mkFrame(4, isKey = false)))
+        // Fresh IDR 5 clears awaitingFreshIdr and purges stale queued delta 2; IDR 6 supersedes IDR 5
+        assertTrue(q.offer(mkFrame(5, isKey = true)))
+        assertTrue(q.offer(mkFrame(6, isKey = true)))
+        // Subsequent delta 7 after fresh IDR 6 is accepted normally
+        assertTrue(q.offer(mkFrame(7, isKey = false)))
+        val a = q.take()!!
+        val b = q.take()!!
+        assertEquals(6, a.frameId)
+        assertEquals(7, b.frameId)
+        q.close()
+    }
+
+    @Test
     fun inputCoordinateAndScrollMappingBounds() {
         assertEquals(0f, ShellInputController.normToPixel(0, 1080), 0.001f)
         assertEquals(1079f, ShellInputController.normToPixel(65535, 1080), 0.001f)

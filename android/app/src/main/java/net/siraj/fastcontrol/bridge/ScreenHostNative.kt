@@ -1,5 +1,7 @@
 package net.siraj.fastcontrol.bridge
 
+import java.nio.ByteBuffer
+
 interface NativeHostListener {
     fun onSessionState(state: Int, telemetry: NativeTelemetry)
     fun onStreamConfig(
@@ -62,6 +64,20 @@ object ScreenHostNative {
     external fun nativeHostSendVideo(
         handle: Long,
         bitstream: ByteArray,
+        length: Int,
+        frameId: Int,
+        ptsUs: Long,
+        codec: Int,
+        width: Int,
+        height: Int,
+        flags: Int,
+    ): Int
+
+    @JvmStatic
+    external fun nativeHostSendVideoDirect(
+        handle: Long,
+        directBuf: ByteBuffer,
+        offset: Int,
         length: Int,
         frameId: Int,
         ptsUs: Long,

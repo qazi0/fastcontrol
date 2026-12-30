@@ -1,6 +1,7 @@
 package net.siraj.fastcontrol.host
 
 import net.siraj.fastcontrol.bridge.MdConstants
+import java.nio.ByteBuffer
 
 internal enum class HostCaptureMode(val wireCode: Int, val jsonValue: String) {
     NONE(0, "none"),
@@ -12,8 +13,8 @@ internal data class HostStreamRequest(
     val maxWidth: Int = 0,
     val maxHeight: Int = 0,
     val targetFps: Int = 120,
-    val bitrateBps: Int = 40_000_000,
-    val codec: Int = MdConstants.CODEC_H264,
+    val bitrateBps: Int = 20_000_000,
+    val codec: Int = MdConstants.CODEC_HEVC,
     val streamAudio: Boolean = false,
 )
 
@@ -28,6 +29,25 @@ internal interface HostBackendCallbacks {
         height: Int,
         flags: Int,
     )
+
+    fun onVideoFrameDirect(
+        directBuf: ByteBuffer,
+        offset: Int,
+        length: Int,
+        frameId: Int,
+        ptsUs: Long,
+        codec: Int,
+        width: Int,
+        height: Int,
+        flags: Int,
+    ) {
+        val copy = ByteArray(length)
+        val dup = directBuf.duplicate()
+        dup.position(offset)
+        dup.limit(offset + length)
+        dup.get(copy)
+        onVideoFrame(copy, length, frameId, ptsUs, codec, width, height, flags)
+    }
 
     fun onAudioFrame(
         pcm16: ByteArray,
@@ -128,6 +148,37 @@ internal class TurboShellHostBackend(
                 codec = frame.codec,
                 width = frame.width,
                 height = frame.height,
+                flags = mdFlags,
+            )
+        }
+
+        override fun onVideoFrameDirect(
+            directBuf: ByteBuffer,
+            offset: Int,
+            length: Int,
+            frameId: Int,
+            ptsUs: Long,
+            width: Int,
+            height: Int,
+            codec: Int,
+            flags: Int,
+            rotation: Int,
+        ) {
+            if (!active) return
+            if (width > 0 && height > 0) {
+                displayWidth = width
+                displayHeight = height
+            }
+            val mdFlags = mapShellVideoFlags(flags)
+            callbacks?.onVideoFrameDirect(
+                directBuf = directBuf,
+                offset = offset,
+                length = length,
+                frameId = frameId,
+                ptsUs = ptsUs,
+                codec = codec,
+                width = width,
+                height = height,
                 flags = mdFlags,
             )
         }

@@ -44,8 +44,9 @@ object ShellHostMain {
     private const val KEYGUARD_POLL_MS = 1_500L
     private const val MAX_CONCURRENT_HANDSHAKES = 4
     private const val AUTH_FAIL_BACKOFF_MS = 150L
-    private const val SEND_BUFFER_BYTES = 1024 * 1024
-    private const val RECV_BUFFER_BYTES = 256 * 1024
+    // Tight 128 KiB loopback TCP buffers prevent multi-frame FIFO bufferbloat under Wi-Fi stalls.
+    private const val SEND_BUFFER_BYTES = 128 * 1024
+    private const val RECV_BUFFER_BYTES = 128 * 1024
 
     private data class CliOptions(
         val port: Int = ShellProtocol.DEFAULT_PORT,
@@ -396,8 +397,8 @@ object ShellHostMain {
             runCatching { client.receiveBufferSize = RECV_BUFFER_BYTES }
             client.soTimeout = AUTH_TIMEOUT_MS
 
-            input = BufferedInputStream(client.getInputStream(), 65536)
-            val bufferedOut = BufferedOutputStream(client.getOutputStream(), 262144)
+            input = BufferedInputStream(client.getInputStream(), 32768)
+            val bufferedOut = BufferedOutputStream(client.getOutputStream(), 65536)
 
             val first = ShellProtocol.readFrame(input, maxPayloadLen = 1024)
             if (first == null || first.msgType != ShellProtocol.C2S_HELLO) {
