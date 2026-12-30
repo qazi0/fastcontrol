@@ -30,6 +30,7 @@
 extern char **environ;
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -190,6 +191,47 @@ struct FcDiscoveredRelay {
     FcBonjourCtx *addr_ctx;
 };
 
+@interface FcNativeWsEntry : NSObject {
+@public
+    NSString *socketId;
+    NSURLSessionWebSocketTask *task;
+    dispatch_source_t openTimeoutTimer;
+    dispatch_source_t pingTimer;
+    dispatch_source_t pongTimeoutTimer;
+    BOOL opened;
+    BOOL pingInFlight;
+    std::atomic<bool> closed;
+}
+- (void)cancelTimers;
+@end
+
+@implementation FcNativeWsEntry
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        closed.store(false, std::memory_order_relaxed);
+    }
+    return self;
+}
+- (void)cancelTimers {
+    if (openTimeoutTimer) {
+        dispatch_source_cancel(openTimeoutTimer);
+        openTimeoutTimer = nil;
+    }
+    if (pingTimer) {
+        dispatch_source_cancel(pingTimer);
+        pingTimer = nil;
+    }
+    if (pongTimeoutTimer) {
+        dispatch_source_cancel(pongTimeoutTimer);
+        pongTimeoutTimer = nil;
+    }
+}
+- (void)dealloc {
+    [self cancelTimers];
+}
+@end
+
 @interface FcMacAppController : NSObject <NSApplicationDelegate,
                                           NSWindowDelegate,
                                           WKScriptMessageHandler,
@@ -221,7 +263,8 @@ struct FcDiscoveredRelay {
     NSString *_stagedPin;
 
     NSURLSession *_netSession;
-    NSMutableDictionary<NSString *, NSURLSessionWebSocketTask *> *_wsTasks;
+    NSURLSession *_wsSession;
+    NSMutableDictionary<NSString *, FcNativeWsEntry *> *_wsTasks;
 
     /* Bonjour discovery on serial GCD queue (0.0% idle CPU). */
     dispatch_queue_t _bonjourQueue;
@@ -569,12 +612,25 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         scfg.timeoutIntervalForResource = 60.0;
         scfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         _netSession = [NSURLSession sessionWithConfiguration:scfg delegate:self delegateQueue:nil];
+
+        /* Dedicated session for long-lived WebSockets so idle sockets never hit the 15 s / 60 s
+         * HTTP fetch timeouts; connection health is actively monitored by 25 s native pings. */
+        NSURLSessionConfiguration *wscfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        wscfg.timeoutIntervalForRequest = 86400.0 * 30.0;
+        wscfg.timeoutIntervalForResource = 86400.0 * 30.0;
+        wscfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        _wsSession = [NSURLSession sessionWithConfiguration:wscfg delegate:self delegateQueue:nil];
     }
     return self;
 }
 
 - (void)dealloc {
     [self stopBonjour];
+    [self closeAllWebSockets];
+    [_wsSession invalidateAndCancel];
+    _wsSession = nil;
+    [_netSession invalidateAndCancel];
+    _netSession = nil;
     pthread_mutex_destroy(&_pinMu);
 }
 
@@ -868,6 +924,12 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     NSData *d = [json dataUsingEncoding:NSUTF8StringEncoding];
     NSString *b64 = [d base64EncodedStringWithOptions:0];
     NSString *call = [NSString stringWithFormat:@"window.%@ && window.%@('%@');", fnName, fnName, b64];
+    if ([NSThread isMainThread]) {
+        if (_webView) {
+            [_webView evaluateJavaScript:call completionHandler:nil];
+        }
+        return;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_webView) {
             [self->_webView evaluateJavaScript:call completionHandler:nil];
@@ -906,10 +968,9 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     (void)notification;
     fc_mac_viewer_close_window();
     [self stopBonjour];
-    for (NSURLSessionWebSocketTask *task in _wsTasks.allValues) {
-        [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
-    }
-    [_wsTasks removeAllObjects];
+    [self closeAllWebSockets];
+    [_wsSession invalidateAndCancel];
+    _wsSession = nil;
     [_netSession invalidateAndCancel];
     _netSession = nil;
     if (_webView) {
@@ -966,6 +1027,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 
 - (void)onMenuReload:(id)sender {
     (void)sender;
+    [self closeAllWebSockets];
     [self loadPersistedState];
     [self rebuildPinIndex];
     if (_webView) {
@@ -1058,10 +1120,34 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
  * WKNavigationDelegate
  * ========================================================================= */
 
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    _webLoaded = NO;
+    [self closeAllWebSockets];
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)webView; (void)navigation;
     _webLoaded = YES;
     [self bonjourNotifyUpdated];
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    _webLoaded = NO;
+    [self closeAllWebSockets];
+    if (webView) {
+        [self loadPersistedState];
+        [self rebuildPinIndex];
+        WKUserContentController *ucc = webView.configuration.userContentController;
+        [ucc removeAllUserScripts];
+        [ucc addUserScript:[self makeFreshBridgeUserScript]];
+        if (webView.URL) {
+            [webView reload];
+        } else {
+            NSURL *entryUrl = [NSURL URLWithString:@"fcapp://app/index.html"];
+            [webView loadRequest:[NSURLRequest requestWithURL:entryUrl]];
+        }
+    }
 }
 
 /* =========================================================================
@@ -1135,17 +1221,34 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     } else if ([op isEqualToString:@"sendRelaySocket"]) {
         NSString *sid = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : @"";
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
-        NSURLSessionWebSocketTask *task = _wsTasks[sid];
-        if (task) {
+        FcNativeWsEntry *entry = (sid.length > 0) ? _wsTasks[sid] : nil;
+        NSURLSessionWebSocketTask *task = entry ? entry->task : nil;
+        if (entry && !entry->closed.load(std::memory_order_acquire) && task) {
+            __weak FcMacAppController *weakSelf = self;
+            __weak FcNativeWsEntry *weakEntry = entry;
             [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:text]
-            completionHandler:^(NSError *err) { (void)err; }];
+            completionHandler:^(NSError *err) {
+                if (!err) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    FcMacAppController *st = weakSelf;
+                    FcNativeWsEntry *e = weakEntry;
+                    if (st && e && !e->closed.load(std::memory_order_acquire) && e->task == task) {
+                        [st teardownWebSocketEntry:e
+                                         closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                          notifyJs:YES];
+                    } else {
+                        [task cancel];
+                    }
+                });
+            }];
         }
     } else if ([op isEqualToString:@"closeRelaySocket"]) {
         NSString *sid = [body[@"id"] isKindOfClass:[NSString class]] ? body[@"id"] : @"";
-        NSURLSessionWebSocketTask *task = _wsTasks[sid];
-        [_wsTasks removeObjectForKey:sid];
-        if (task) {
-            [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
+        FcNativeWsEntry *entry = (sid.length > 0) ? _wsTasks[sid] : nil;
+        if (entry) {
+            [self teardownWebSocketEntry:entry
+                               closeCode:NSURLSessionWebSocketCloseCodeNormalClosure
+                                notifyJs:NO];
         }
     } else if ([op isEqualToString:@"openScreen"]) {
         NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
@@ -1253,7 +1356,153 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
  * Pinned WebSocket Bridge (PinnedRelaySocket -> NSURLSessionWebSocketTask)
  * ========================================================================= */
 
+- (void)teardownWebSocketEntry:(FcNativeWsEntry *)entry
+                     closeCode:(NSURLSessionWebSocketCloseCode)closeCode
+                      notifyJs:(BOOL)notifyJs {
+    if (!entry) return;
+    [entry cancelTimers];
+    bool wasClosed = entry->closed.exchange(true, std::memory_order_acq_rel);
+    entry->pingInFlight = NO;
+
+    NSString *sid = entry->socketId;
+    if (sid.length > 0 && _wsTasks[sid] == entry) {
+        [_wsTasks removeObjectForKey:sid];
+    }
+
+    NSURLSessionWebSocketTask *t = entry->task;
+    entry->task = nil;
+    if (t) {
+        if (closeCode != NSURLSessionWebSocketCloseCodeInvalid) {
+            [t cancelWithCloseCode:closeCode reason:nil];
+        }
+        /* Always hard-cancel the task so CFNetwork closes the underlying TCP socket immediately
+         * instead of keeping an orphaned socket alive replying to server pings. */
+        [t cancel];
+    }
+
+    if (notifyJs && !wasClosed && sid.length > 0) {
+        [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                   jsonObject:@{ @"id" : sid, @"event" : @"close" }];
+    }
+}
+
+- (void)closeAllWebSockets {
+    NSArray<FcNativeWsEntry *> *entries = _wsTasks.allValues;
+    [_wsTasks removeAllObjects];
+    for (FcNativeWsEntry *entry in entries) {
+        [self teardownWebSocketEntry:entry
+                           closeCode:NSURLSessionWebSocketCloseCodeGoingAway
+                            notifyJs:NO];
+    }
+}
+
+- (void)startOpenTimeoutForEntry:(FcNativeWsEntry *)entry {
+    if (!entry || entry->closed.load(std::memory_order_acquire)) return;
+    if (entry->openTimeoutTimer) {
+        dispatch_source_cancel(entry->openTimeoutTimer);
+        entry->openTimeoutTimer = nil;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!timer) return;
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER,
+                              (uint64_t)(500 * NSEC_PER_MSEC));
+    __weak FcMacAppController *weakSelf = self;
+    __weak FcNativeWsEntry *weakEntry = entry;
+    dispatch_source_set_event_handler(timer, ^{
+        FcMacAppController *strong = weakSelf;
+        FcNativeWsEntry *e = weakEntry;
+        if (!strong || !e || e->closed.load(std::memory_order_acquire) || e->opened) return;
+        [strong teardownWebSocketEntry:e
+                             closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                              notifyJs:YES];
+    });
+    entry->openTimeoutTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)startPingTimerForEntry:(FcNativeWsEntry *)entry {
+    if (!entry || entry->closed.load(std::memory_order_acquire)) return;
+    if (entry->pingTimer) {
+        dispatch_source_cancel(entry->pingTimer);
+        entry->pingTimer = nil;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!timer) return;
+    /* 25 s native WebSocket ping interval (matches Android OkHttp pingInterval=25s). */
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
+                              (uint64_t)(25 * NSEC_PER_SEC),
+                              (uint64_t)(1 * NSEC_PER_SEC));
+    __weak FcMacAppController *weakSelf = self;
+    __weak FcNativeWsEntry *weakEntry = entry;
+    dispatch_source_set_event_handler(timer, ^{
+        FcMacAppController *strong = weakSelf;
+        FcNativeWsEntry *e = weakEntry;
+        if (!strong || !e || e->closed.load(std::memory_order_acquire) || !e->task) return;
+        if (e->pingInFlight) {
+            [strong teardownWebSocketEntry:e
+                                 closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                  notifyJs:YES];
+            return;
+        }
+        e->pingInFlight = YES;
+        if (e->pongTimeoutTimer) {
+            dispatch_source_cancel(e->pongTimeoutTimer);
+            e->pongTimeoutTimer = nil;
+        }
+        dispatch_source_t pto = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        if (pto) {
+            dispatch_source_set_timer(pto,
+                                      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                                      DISPATCH_TIME_FOREVER,
+                                      (uint64_t)(500 * NSEC_PER_MSEC));
+            dispatch_source_set_event_handler(pto, ^{
+                FcMacAppController *st2 = weakSelf;
+                FcNativeWsEntry *e2 = weakEntry;
+                if (!st2 || !e2 || e2->closed.load(std::memory_order_acquire) || !e2->pingInFlight) return;
+                [st2 teardownWebSocketEntry:e2
+                                  closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                   notifyJs:YES];
+            });
+            e->pongTimeoutTimer = pto;
+            dispatch_resume(pto);
+        }
+        NSURLSessionWebSocketTask *t = e->task;
+        [t sendPingWithPongReceiveHandler:^(NSError *err) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FcMacAppController *st2 = weakSelf;
+                FcNativeWsEntry *e2 = weakEntry;
+                if (!st2 || !e2 || e2->closed.load(std::memory_order_acquire) || e2->task != t) return;
+                e2->pingInFlight = NO;
+                if (e2->pongTimeoutTimer) {
+                    dispatch_source_cancel(e2->pongTimeoutTimer);
+                    e2->pongTimeoutTimer = nil;
+                }
+                if (err) {
+                    [st2 teardownWebSocketEntry:e2
+                                      closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                       notifyJs:YES];
+                }
+            });
+        }];
+    });
+    entry->pingTimer = timer;
+    dispatch_resume(timer);
+}
+
 - (void)openNativeWebSocket:(NSString *)socketId serverId:(NSString *)serverId base:(NSString *)base {
+    if (socketId.length == 0) return;
+
+    /* Cancel any existing socket stored under the same socketId before opening a replacement. */
+    FcNativeWsEntry *existing = _wsTasks[socketId];
+    if (existing) {
+        [self teardownWebSocketEntry:existing
+                           closeCode:NSURLSessionWebSocketCloseCodeNormalClosure
+                            notifyJs:NO];
+    }
+
     NSDictionary *srv = nil;
     for (NSDictionary *s in _servers) {
         if ([s[@"id"] isKindOfClass:[NSString class]] && [s[@"id"] isEqualToString:serverId]) {
@@ -1262,7 +1511,7 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         }
     }
     NSString *token = [srv[@"token"] isKindOfClass:[NSString class]] ? srv[@"token"] : @"";
-    if (!srv || token.length == 0 || base.length == 0) {
+    if (!srv || token.length == 0 || base.length == 0 || !_wsSession) {
         [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
                    jsonObject:@{ @"id" : socketId, @"event" : @"close" }];
         return;
@@ -1283,25 +1532,33 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         return;
     }
 
-    NSURLSessionWebSocketTask *task = [_netSession webSocketTaskWithURL:wsUrl];
+    NSURLSessionWebSocketTask *task = [_wsSession webSocketTaskWithURL:wsUrl];
     task.maximumMessageSize = 8 * 1024 * 1024;
     task.taskDescription = socketId;
-    _wsTasks[socketId] = task;
+
+    FcNativeWsEntry *entry = [[FcNativeWsEntry alloc] init];
+    entry->socketId = [socketId copy];
+    entry->task = task;
+    _wsTasks[socketId] = entry;
+
+    [self startOpenTimeoutForEntry:entry];
     [task resume];
-    [self receiveLoopForWebSocket:task socketId:socketId];
 }
 
-- (void)receiveLoopForWebSocket:(NSURLSessionWebSocketTask *)task socketId:(NSString *)socketId {
+- (void)receiveLoopForWebSocket:(NSURLSessionWebSocketTask *)task entry:(FcNativeWsEntry *)entry {
     __weak FcMacAppController *weakSelf = self;
+    __weak FcNativeWsEntry *weakEntry = entry;
     [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
-        FcMacAppController *strong = weakSelf;
-        if (!strong) return;
         if (error) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (strong->_wsTasks[socketId] == task) {
-                    [strong->_wsTasks removeObjectForKey:socketId];
-                    [strong evalJsWithB64Fn:@"__fcRelaySocketEvent"
-                                 jsonObject:@{ @"id" : socketId, @"event" : @"close" }];
+                FcMacAppController *st2 = weakSelf;
+                FcNativeWsEntry *e2 = weakEntry;
+                if (st2 && e2 && !e2->closed.load(std::memory_order_acquire) && e2->task == task) {
+                    [st2 teardownWebSocketEntry:e2
+                                      closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                       notifyJs:YES];
+                } else {
+                    [task cancel];
                 }
             });
             return;
@@ -1312,26 +1569,37 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         } else if (message.data) {
             text = [[NSString alloc] initWithData:message.data encoding:NSUTF8StringEncoding];
         }
-        if (text) {
-            const NSUInteger kChunk = 128 * 1024;
-            if (text.length <= kChunk) {
-                [strong evalJsWithB64Fn:@"__fcRelaySocketEvent"
-                             jsonObject:@{ @"id" : socketId, @"event" : @"message", @"text" : text }];
-            } else {
-                for (NSUInteger off = 0; off < text.length; off += kChunk) {
-                    NSUInteger len = MIN(kChunk, text.length - off);
-                    BOOL last = (off + len >= text.length);
-                    [strong evalJsWithB64Fn:@"__fcRelaySocketEvent"
-                                 jsonObject:@{
-                                     @"id" : socketId,
-                                     @"event" : @"chunk",
-                                     @"text" : [text substringWithRange:NSMakeRange(off, len)],
-                                     @"last" : @(last)
-                                 }];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FcMacAppController *st2 = weakSelf;
+            FcNativeWsEntry *e2 = weakEntry;
+            if (!st2 || !e2 || e2->closed.load(std::memory_order_acquire) || e2->task != task) {
+                [task cancel];
+                return;
+            }
+            NSString *sid = e2->socketId;
+            if (text && sid.length > 0) {
+                const NSUInteger kChunk = 128 * 1024;
+                if (text.length <= kChunk) {
+                    [st2 evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                              jsonObject:@{ @"id" : sid, @"event" : @"message", @"text" : text }];
+                } else {
+                    for (NSUInteger off = 0; off < text.length; off += kChunk) {
+                        NSUInteger len = MIN(kChunk, text.length - off);
+                        BOOL last = (off + len >= text.length);
+                        [st2 evalJsWithB64Fn:@"__fcRelaySocketEvent"
+                                  jsonObject:@{
+                                      @"id" : sid,
+                                      @"event" : @"chunk",
+                                      @"text" : [text substringWithRange:NSMakeRange(off, len)],
+                                      @"last" : @(last)
+                                  }];
+                    }
                 }
             }
-        }
-        [strong receiveLoopForWebSocket:task socketId:socketId];
+            if (!e2->closed.load(std::memory_order_acquire) && e2->task == task) {
+                [st2 receiveLoopForWebSocket:task entry:e2];
+            }
+        });
     }];
 }
 
@@ -1340,10 +1608,22 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
 didOpenWithProtocol:(NSString *)protocol {
     (void)session; (void)protocol;
     NSString *sid = webSocketTask.taskDescription;
-    if (sid.length > 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        FcNativeWsEntry *entry = (sid.length > 0) ? self->_wsTasks[sid] : nil;
+        if (!entry || entry->closed.load(std::memory_order_acquire) || entry->task != webSocketTask) {
+            [webSocketTask cancel];
+            return;
+        }
+        entry->opened = YES;
+        if (entry->openTimeoutTimer) {
+            dispatch_source_cancel(entry->openTimeoutTimer);
+            entry->openTimeoutTimer = nil;
+        }
+        [self startPingTimerForEntry:entry];
         [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
                    jsonObject:@{ @"id" : sid, @"event" : @"open" }];
-    }
+        [self receiveLoopForWebSocket:webSocketTask entry:entry];
+    });
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -1352,32 +1632,34 @@ didOpenWithProtocol:(NSString *)protocol {
             reason:(NSData *)reason {
     (void)session; (void)closeCode; (void)reason;
     NSString *sid = webSocketTask.taskDescription;
-    if (sid.length > 0) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self->_wsTasks[sid] == webSocketTask) {
-                [self->_wsTasks removeObjectForKey:sid];
-                [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
-                           jsonObject:@{ @"id" : sid, @"event" : @"close" }];
-            }
-        });
-    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        FcNativeWsEntry *entry = (sid.length > 0) ? self->_wsTasks[sid] : nil;
+        if (entry && entry->task == webSocketTask) {
+            [self teardownWebSocketEntry:entry
+                               closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                notifyJs:YES];
+        } else {
+            [webSocketTask cancel];
+        }
+    });
 }
 
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
-    (void)session;
-    if ([task isKindOfClass:[NSURLSessionWebSocketTask class]] && error) {
+    (void)session; (void)error;
+    if ([task isKindOfClass:[NSURLSessionWebSocketTask class]]) {
         NSString *sid = task.taskDescription;
-        if (sid.length > 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (self->_wsTasks[sid] == task) {
-                    [self->_wsTasks removeObjectForKey:sid];
-                    [self evalJsWithB64Fn:@"__fcRelaySocketEvent"
-                               jsonObject:@{ @"id" : sid, @"event" : @"close" }];
-                }
-            });
-        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FcNativeWsEntry *entry = (sid.length > 0) ? self->_wsTasks[sid] : nil;
+            if (entry && entry->task == task) {
+                [self teardownWebSocketEntry:entry
+                                   closeCode:NSURLSessionWebSocketCloseCodeInvalid
+                                    notifyJs:YES];
+            } else {
+                [task cancel];
+            }
+        });
     }
 }
 

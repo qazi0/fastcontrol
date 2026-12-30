@@ -59,7 +59,8 @@ extern void ws_serve_connection_ex(
 #define MAX_LISTENERS 32u
 #define MAX_HDR_BYTES (64u * 1024u)
 #define MAX_CHUNKED_WIRE_BYTES (32u * 1024u * 1024u)
-#define MAX_ACTIVE_HTTP_CONNS 64u
+#define MAX_ACTIVE_HTTP_CONNS 128u
+#define MAX_ACTIVE_CONNS_PER_PEER 48u
 #define HEADER_READ_DEADLINE_MS 10000u
 #define RECONCILE_INTERVAL_MS 5000u
 #define STREAM_CHUNK_BYTES (64u * 1024u)
@@ -83,6 +84,7 @@ typedef struct FailLog {
 typedef struct ConnSlot {
     bool in_use;
     int fd;
+    char peer_ip[64];
 } ConnSlot;
 
 struct HttpServer {
@@ -112,6 +114,103 @@ struct HttpServer {
     size_t active_conns;
     ConnSlot slots[MAX_ACTIVE_HTTP_CONNS];
 };
+
+static void normalize_peer_ip(const struct sockaddr_storage *peer, char out_ip[64]) {
+    if (!out_ip) {
+        return;
+    }
+    out_ip[0] = '\0';
+    if (!peer) {
+        return;
+    }
+    if (peer->ss_family == AF_INET) {
+        const struct sockaddr_in *sin4 = (const struct sockaddr_in *)peer;
+        if (!inet_ntop(AF_INET, &sin4->sin_addr, out_ip, 64)) {
+            out_ip[0] = '\0';
+        }
+        return;
+    }
+    if (peer->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)peer;
+        const uint8_t *b = (const uint8_t *)sin6->sin6_addr.s6_addr;
+        bool is_v4mapped = (b[10] == 0xFFu && b[11] == 0xFFu);
+        if (is_v4mapped) {
+            for (size_t i = 0u; i < 10u; i++) {
+                if (b[i] != 0u) {
+                    is_v4mapped = false;
+                    break;
+                }
+            }
+        }
+        if (is_v4mapped) {
+            struct in_addr v4;
+            memcpy(&v4, b + 12, sizeof(v4));
+            if (!inet_ntop(AF_INET, &v4, out_ip, 64)) {
+                out_ip[0] = '\0';
+            }
+            return;
+        }
+        if (!inet_ntop(AF_INET6, &sin6->sin6_addr, out_ip, 64)) {
+            out_ip[0] = '\0';
+        }
+    }
+}
+
+static size_t claim_conn_slot_locked(
+    HttpServer *srv,
+    int cfd,
+    const char *peer_ip,
+    bool *out_peer_capped
+) {
+    if (out_peer_capped) {
+        *out_peer_capped = false;
+    }
+    size_t peer_conns = 0u;
+    size_t free_slot = MAX_ACTIVE_HTTP_CONNS;
+    bool has_peer = (peer_ip != NULL && peer_ip[0] != '\0');
+    for (size_t s = 0u; s < MAX_ACTIVE_HTTP_CONNS; s++) {
+        if (srv->slots[s].in_use) {
+            if (has_peer && strcmp(srv->slots[s].peer_ip, peer_ip) == 0) {
+                peer_conns++;
+            }
+        } else if (free_slot == MAX_ACTIVE_HTTP_CONNS) {
+            free_slot = s;
+        }
+    }
+    if (has_peer && peer_conns >= MAX_ACTIVE_CONNS_PER_PEER) {
+        if (out_peer_capped) {
+            *out_peer_capped = true;
+        }
+        return MAX_ACTIVE_HTTP_CONNS;
+    }
+    if (free_slot >= MAX_ACTIVE_HTTP_CONNS) {
+        return MAX_ACTIVE_HTTP_CONNS;
+    }
+    srv->slots[free_slot].in_use = true;
+    srv->slots[free_slot].fd = cfd;
+    if (has_peer) {
+        (void)snprintf(srv->slots[free_slot].peer_ip, sizeof(srv->slots[free_slot].peer_ip), "%s", peer_ip);
+    } else {
+        srv->slots[free_slot].peer_ip[0] = '\0';
+    }
+    srv->active_conns++;
+    return free_slot;
+}
+
+static void release_conn_slot_locked(HttpServer *srv, size_t slot_idx) {
+    if (!srv || slot_idx >= MAX_ACTIVE_HTTP_CONNS) {
+        return;
+    }
+    srv->slots[slot_idx].peer_ip[0] = '\0';
+    srv->slots[slot_idx].fd = -1;
+    srv->slots[slot_idx].in_use = false;
+    if (srv->active_conns > 0u) {
+        srv->active_conns--;
+    }
+    if (srv->active_conns == 0u) {
+        pthread_cond_broadcast(&srv->conn_cv);
+    }
+}
 
 typedef struct ConnJob {
     HttpServer *srv;
@@ -1911,13 +2010,7 @@ done:
     close(fd);
 
     pthread_mutex_lock(&srv->conn_mu);
-    srv->slots[slot_idx].in_use = false;
-    if (srv->active_conns > 0) {
-        srv->active_conns--;
-    }
-    if (srv->active_conns == 0) {
-        pthread_cond_broadcast(&srv->conn_cv);
-    }
+    release_conn_slot_locked(srv, slot_idx);
     pthread_mutex_unlock(&srv->conn_mu);
     return NULL;
 }
@@ -2309,6 +2402,7 @@ static void *accept_loop_main(void *arg) {
             }
             for (;;) {
                 struct sockaddr_storage peer;
+                memset(&peer, 0, sizeof(peer));
                 socklen_t peer_len = sizeof(peer);
                 int cfd = accept(srv->listeners[i].fd, (struct sockaddr *)&peer, &peer_len);
                 if (cfd < 0) {
@@ -2328,22 +2422,25 @@ static void *accept_loop_main(void *arg) {
                     (void)fcntl(cfd, F_SETFL, cfl & ~O_NONBLOCK);
                 }
 
-                /* P1 #1 + P2 #5: Enforce 64-connection cap and register slot BEFORE pthread_create */
+                char peer_ip[64];
+                normalize_peer_ip(&peer, peer_ip);
+                if (peer_ip[0] == '\0') {
+                    memset(&peer, 0, sizeof(peer));
+                    peer_len = sizeof(peer);
+                    if (getpeername(cfd, (struct sockaddr *)&peer, &peer_len) == 0) {
+                        normalize_peer_ip(&peer, peer_ip);
+                    }
+                }
+
+                /* Enforce global (128) and per-peer-IP (48) caps atomically BEFORE pthread_create */
                 size_t slot_idx = MAX_ACTIVE_HTTP_CONNS;
                 bool stopping_now = false;
+                bool peer_capped = false;
                 pthread_mutex_lock(&srv->conn_mu);
                 if (atomic_load_explicit(&srv->stop_flag, memory_order_acquire) != 0) {
                     stopping_now = true;
                 } else {
-                    for (size_t s = 0; s < MAX_ACTIVE_HTTP_CONNS; s++) {
-                        if (!srv->slots[s].in_use) {
-                            srv->slots[s].in_use = true;
-                            srv->slots[s].fd = cfd;
-                            srv->active_conns++;
-                            slot_idx = s;
-                            break;
-                        }
-                    }
+                    slot_idx = claim_conn_slot_locked(srv, cfd, peer_ip, &peer_capped);
                 }
                 pthread_mutex_unlock(&srv->conn_mu);
 
@@ -2351,7 +2448,7 @@ static void *accept_loop_main(void *arg) {
                     close(cfd);
                     break;
                 }
-                if (slot_idx >= MAX_ACTIVE_HTTP_CONNS) {
+                if (peer_capped || slot_idx >= MAX_ACTIVE_HTTP_CONNS) {
                     send_503_and_close(cfd, srv->listeners[i].use_tls);
                     continue;
                 }
@@ -2359,10 +2456,7 @@ static void *accept_loop_main(void *arg) {
                 ConnJob *job = (ConnJob *)calloc(1, sizeof(*job));
                 if (!job) {
                     pthread_mutex_lock(&srv->conn_mu);
-                    srv->slots[slot_idx].fd = -1;
-                    srv->slots[slot_idx].in_use = false;
-                    if (srv->active_conns > 0) srv->active_conns--;
-                    if (srv->active_conns == 0) pthread_cond_broadcast(&srv->conn_cv);
+                    release_conn_slot_locked(srv, slot_idx);
                     pthread_mutex_unlock(&srv->conn_mu);
                     close(cfd);
                     continue;
@@ -2379,10 +2473,7 @@ static void *accept_loop_main(void *arg) {
                 if (pthread_create(&th, &pattr, conn_worker_main, job) != 0) {
                     free(job);
                     pthread_mutex_lock(&srv->conn_mu);
-                    srv->slots[slot_idx].fd = -1;
-                    srv->slots[slot_idx].in_use = false;
-                    if (srv->active_conns > 0) srv->active_conns--;
-                    if (srv->active_conns == 0) pthread_cond_broadcast(&srv->conn_cv);
+                    release_conn_slot_locked(srv, slot_idx);
                     pthread_mutex_unlock(&srv->conn_mu);
                     close(cfd);
                 }
@@ -2424,6 +2515,7 @@ RelayStatus http_server_start(
     for (size_t s = 0; s < MAX_ACTIVE_HTTP_CONNS; s++) {
         srv->slots[s].in_use = false;
         srv->slots[s].fd = -1;
+        srv->slots[s].peer_ip[0] = '\0';
     }
 
 #ifdef _WIN32
@@ -2573,4 +2665,125 @@ void http_server_destroy(HttpServer *srv) {
     pthread_cond_destroy(&srv->conn_cv);
     pthread_mutex_destroy(&srv->conn_mu);
     free(srv);
+}
+
+/* --- Test hooks (unit tests only) --- */
+
+void http_test_normalize_peer_ip(const struct sockaddr_storage *peer, char out_ip[64]);
+size_t http_test_active_conns(HttpServer *srv);
+bool http_test_slot_cap_matrix(void);
+
+void http_test_normalize_peer_ip(const struct sockaddr_storage *peer, char out_ip[64]) {
+    normalize_peer_ip(peer, out_ip);
+}
+
+size_t http_test_active_conns(HttpServer *srv) {
+    if (!srv) {
+        return 0u;
+    }
+    pthread_mutex_lock(&srv->conn_mu);
+    size_t n = srv->active_conns;
+    pthread_mutex_unlock(&srv->conn_mu);
+    return n;
+}
+
+bool http_test_slot_cap_matrix(void) {
+    HttpServer *srv = (HttpServer *)calloc(1u, sizeof(*srv));
+    if (!srv) {
+        return false;
+    }
+    pthread_mutex_init(&srv->conn_mu, NULL);
+    pthread_cond_init(&srv->conn_cv, NULL);
+    for (size_t s = 0u; s < MAX_ACTIVE_HTTP_CONNS; s++) {
+        srv->slots[s].in_use = false;
+        srv->slots[s].fd = -1;
+        srv->slots[s].peer_ip[0] = '\0';
+    }
+
+    bool ok = true;
+    size_t claimed[MAX_ACTIVE_HTTP_CONNS];
+    size_t claimed_n = 0u;
+    bool capped = false;
+
+    /* Peer 1 fills all 48 per-peer slots */
+    for (size_t i = 0u; i < MAX_ACTIVE_CONNS_PER_PEER; i++) {
+        size_t idx = claim_conn_slot_locked(srv, (int)(100 + i), "127.0.0.1", &capped);
+        if (idx >= MAX_ACTIVE_HTTP_CONNS || capped) {
+            ok = false;
+            break;
+        }
+        claimed[claimed_n++] = idx;
+    }
+    /* 49th from same peer must be rejected with peer_capped = true */
+    if (ok) {
+        size_t rej = claim_conn_slot_locked(srv, 999, "127.0.0.1", &capped);
+        if (rej < MAX_ACTIVE_HTTP_CONNS || !capped || srv->active_conns != MAX_ACTIVE_CONNS_PER_PEER) {
+            ok = false;
+        }
+    }
+    /* Peer 2 fills 48 slots (total 96) */
+    for (size_t i = 0u; ok && i < MAX_ACTIVE_CONNS_PER_PEER; i++) {
+        size_t idx = claim_conn_slot_locked(srv, (int)(200 + i), "192.168.1.50", &capped);
+        if (idx >= MAX_ACTIVE_HTTP_CONNS || capped) {
+            ok = false;
+            break;
+        }
+        claimed[claimed_n++] = idx;
+    }
+    if (ok) {
+        size_t rej = claim_conn_slot_locked(srv, 998, "192.168.1.50", &capped);
+        if (rej < MAX_ACTIVE_HTTP_CONNS || !capped) {
+            ok = false;
+        }
+    }
+    /* Peer 3 fills remaining 32 slots to hit 128 global cap */
+    size_t rem = MAX_ACTIVE_HTTP_CONNS - claimed_n;
+    for (size_t i = 0u; ok && i < rem; i++) {
+        size_t idx = claim_conn_slot_locked(srv, (int)(300 + i), "100.67.66.88", &capped);
+        if (idx >= MAX_ACTIVE_HTTP_CONNS || capped) {
+            ok = false;
+            break;
+        }
+        claimed[claimed_n++] = idx;
+    }
+    /* 129th from a brand-new 4th peer must hit global cap (peer_capped == false) */
+    if (ok) {
+        size_t rej = claim_conn_slot_locked(srv, 997, "::1", &capped);
+        if (rej < MAX_ACTIVE_HTTP_CONNS || capped || srv->active_conns != MAX_ACTIVE_HTTP_CONNS) {
+            ok = false;
+        }
+    }
+    /* Releasing one slot from Peer 1 clears peer_ip/fd/in_use and lets Peer 1 re-claim 1 slot */
+    if (ok && claimed_n > 0u) {
+        size_t rel = claimed[0];
+        release_conn_slot_locked(srv, rel);
+        if (srv->slots[rel].in_use || srv->slots[rel].fd != -1 || srv->slots[rel].peer_ip[0] != '\0' ||
+            srv->active_conns != MAX_ACTIVE_HTTP_CONNS - 1u) {
+            ok = false;
+        } else {
+            size_t reclaimed = claim_conn_slot_locked(srv, 777, "127.0.0.1", &capped);
+            if (reclaimed >= MAX_ACTIVE_HTTP_CONNS || capped || srv->active_conns != MAX_ACTIVE_HTTP_CONNS) {
+                ok = false;
+            } else {
+                claimed[0] = reclaimed;
+            }
+        }
+    }
+    /* Releasing every slot returns active_conns to 0 with zero stale fields */
+    for (size_t i = 0u; i < claimed_n; i++) {
+        release_conn_slot_locked(srv, claimed[i]);
+    }
+    if (srv->active_conns != 0u) {
+        ok = false;
+    }
+    for (size_t s = 0u; ok && s < MAX_ACTIVE_HTTP_CONNS; s++) {
+        if (srv->slots[s].in_use || srv->slots[s].fd != -1 || srv->slots[s].peer_ip[0] != '\0') {
+            ok = false;
+        }
+    }
+
+    pthread_cond_destroy(&srv->conn_cv);
+    pthread_mutex_destroy(&srv->conn_mu);
+    free(srv);
+    return ok;
 }

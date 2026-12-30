@@ -2398,6 +2398,229 @@ static void test_antigravity_model_resolution(void) {
     }
 }
 
+extern void http_test_normalize_peer_ip(const struct sockaddr_storage *peer, char out_ip[64]);
+extern size_t http_test_active_conns(HttpServer *srv);
+extern bool http_test_slot_cap_matrix(void);
+
+static bool loopback_v6_http_exchange(int port, const char *req_str, char *out_buf, size_t out_cap) {
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv = {2, 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in6 sa6;
+    memset(&sa6, 0, sizeof(sa6));
+    sa6.sin6_family = AF_INET6;
+    if (inet_pton(AF_INET6, "::1", &sa6.sin6_addr) != 1) {
+        close(fd);
+        return false;
+    }
+    sa6.sin6_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&sa6, sizeof(sa6)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    size_t rlen = strlen(req_str);
+    size_t sent = 0u;
+    while (sent < rlen) {
+        ssize_t n = send(fd, req_str + sent, rlen - sent, 0);
+        if (n <= 0) {
+            close(fd);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t got = 0u;
+    while (got + 1u < out_cap) {
+        ssize_t n = recv(fd, out_buf + got, out_cap - 1u - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out_buf[got] = '\0';
+    close(fd);
+    return got > 0u;
+}
+
+static bool loopback_expect_immediate_resp(int port, char *out_buf, size_t out_cap) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv = {2, 0};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(fd);
+        return false;
+    }
+
+    size_t got = 0u;
+    while (got + 1u < out_cap) {
+        ssize_t n = recv(fd, out_buf + got, out_cap - 1u - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out_buf[got] = '\0';
+    close(fd);
+    return got > 0u;
+}
+
+static void test_http_peer_conn_caps(void) {
+    /* 1. Peer IP normalization: IPv4, IPv4-mapped IPv6 (::ffff:a.b.c.d), and pure IPv6 */
+    char ip[64];
+    {
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET;
+        CHECK(inet_pton(AF_INET, "127.0.0.1", &s4->sin_addr) == 1, "inet_pton v4 loopback failed");
+        http_test_normalize_peer_ip(&ss, ip);
+        CHECK(strcmp(ip, "127.0.0.1") == 0, "IPv4 loopback normalization mismatch");
+
+        CHECK(inet_pton(AF_INET, "192.168.1.101", &s4->sin_addr) == 1, "inet_pton v4 LAN failed");
+        http_test_normalize_peer_ip(&ss, ip);
+        CHECK(strcmp(ip, "192.168.1.101") == 0, "IPv4 LAN normalization mismatch");
+    }
+    {
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6;
+        CHECK(inet_pton(AF_INET6, "::ffff:127.0.0.1", &s6->sin6_addr) == 1,
+              "inet_pton v4-mapped loopback failed");
+        http_test_normalize_peer_ip(&ss, ip);
+        CHECK(strcmp(ip, "127.0.0.1") == 0, "::ffff:127.0.0.1 must normalize to 127.0.0.1");
+
+        CHECK(inet_pton(AF_INET6, "::ffff:10.20.30.40", &s6->sin6_addr) == 1,
+              "inet_pton v4-mapped LAN failed");
+        http_test_normalize_peer_ip(&ss, ip);
+        CHECK(strcmp(ip, "10.20.30.40") == 0, "::ffff:10.20.30.40 must normalize to 10.20.30.40");
+
+        CHECK(inet_pton(AF_INET6, "::1", &s6->sin6_addr) == 1, "inet_pton ::1 failed");
+        http_test_normalize_peer_ip(&ss, ip);
+        CHECK(strcmp(ip, "::1") == 0, "pure IPv6 ::1 normalization mismatch");
+
+        CHECK(inet_pton(AF_INET6, "2001:db8::1", &s6->sin6_addr) == 1, "inet_pton 2001:db8::1 failed");
+        http_test_normalize_peer_ip(&ss, ip);
+        CHECK(strcmp(ip, "2001:db8::1") == 0, "pure IPv6 2001:db8::1 normalization mismatch");
+    }
+
+    /* 2. Deterministic slot-cap matrix (48 per-peer, 128 global, atomic cleanup) */
+    CHECK(http_test_slot_cap_matrix(), "HTTP slot cap matrix (48/peer, 128 global) failed");
+
+    /* 3. Live loopback TCP test: 48 held 127.0.0.1 sockets -> 49th gets 503 while ::1 still gets 401 */
+    int port = find_free_tcp_port();
+    CHECK(port > 0, "find_free_tcp_port failed for peer cap test");
+    if (port <= 0) {
+        return;
+    }
+
+    RelayConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.port = port;
+    snprintf(cfg.bind_spec, sizeof(cfg.bind_spec), "127.0.0.1,::1");
+    snprintf(cfg.home_dir, sizeof(cfg.home_dir), "%s/relay_test_nohome", test_tmp_root());
+    snprintf(cfg.host_name, sizeof(cfg.host_name), "peer-cap-host");
+    snprintf(cfg.token, sizeof(cfg.token), "0123456789abcdef0123456789abcdef");
+
+    Hub *hub = hub_create(&cfg);
+    CHECK(hub != NULL, "hub_create failed for peer cap test");
+    if (!hub) {
+        return;
+    }
+
+    const char *bind_ips[] = {"127.0.0.1", "::1"};
+    HttpServer *srv = NULL;
+    CHECK(http_server_start(hub, NULL, bind_ips, 2u, port, &srv) == STATUS_OK && srv != NULL,
+          "http_server_start failed for peer cap test");
+    if (!srv) {
+        hub_destroy(hub);
+        return;
+    }
+
+    int held[48];
+    for (size_t i = 0u; i < 48u; i++) {
+        held[i] = -1;
+    }
+    size_t opened = 0u;
+    for (size_t i = 0u; i < 48u; i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) break;
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons((uint16_t)port);
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+            close(fd);
+            break;
+        }
+        /* Send partial HTTP headers so each worker holds its slot inside header read */
+        const char *partial = "GET /api/control-panel HTTP/1.1\r\n";
+        (void)send(fd, partial, strlen(partial), 0);
+        held[opened++] = fd;
+    }
+    CHECK(opened == 48u, "expected 48 held 127.0.0.1 connections");
+
+    /* Wait deterministically until accept_loop_main has registered all 48 slots */
+    for (int tries = 0; tries < 200 && http_test_active_conns(srv) < 48u; tries++) {
+        struct timespec ts = {0, 10000000L}; /* 10 ms */
+        (void)nanosleep(&ts, NULL);
+    }
+    CHECK(http_test_active_conns(srv) == 48u, "expected 48 active_conns registered");
+
+    /* 49th connection from 127.0.0.1 must immediately receive HTTP 503 Too Many Clients */
+    char wire_resp[1024];
+    CHECK(loopback_expect_immediate_resp(port, wire_resp, sizeof(wire_resp)),
+          "49th 127.0.0.1 connection did not receive immediate 503");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 503 Service Unavailable", 32) == 0,
+          "expected HTTP/1.1 503 for 49th connection from same peer IP");
+    CHECK(strstr(wire_resp, "Too Many Clients") != NULL,
+          "expected Too Many Clients body on 503");
+
+    /* Distinct peer IP (::1) must STILL be accepted (401 Unauthorized, NOT 503) when IPv6 loopback is available */
+    char v6_resp[1024];
+    if (loopback_v6_http_exchange(
+            port,
+            "GET /api/control-panel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            v6_resp, sizeof(v6_resp))) {
+        CHECK(strncmp(v6_resp, "HTTP/1.1 401 Unauthorized", 25) == 0,
+              "distinct peer ::1 must be accepted (401) while 127.0.0.1 is capped at 48");
+    }
+
+    /* Closing all 48 held sockets releases slots back to 0 and unblocks 127.0.0.1 */
+    for (size_t i = 0u; i < opened; i++) {
+        if (held[i] >= 0) {
+            close(held[i]);
+            held[i] = -1;
+        }
+    }
+    for (int tries = 0; tries < 200 && http_test_active_conns(srv) > 0u; tries++) {
+        struct timespec ts = {0, 10000000L}; /* 10 ms */
+        (void)nanosleep(&ts, NULL);
+    }
+    CHECK(http_test_active_conns(srv) == 0u, "closing all held sockets must release active_conns to 0");
+
+    CHECK(loopback_http_exchange(
+              port,
+              "GET /api/control-panel HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+              wire_resp, sizeof(wire_resp)),
+          "fresh 127.0.0.1 request after slot release failed");
+    CHECK(strncmp(wire_resp, "HTTP/1.1 401 Unauthorized", 25) == 0,
+          "127.0.0.1 must succeed (401) after releasing held connections");
+
+    http_server_stop(srv);
+    http_server_destroy(srv);
+    hub_destroy(hub);
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -2471,6 +2694,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_gui_http_304_409_and_wire);
     RUN_TEST(test_gui_ocr_core);
     RUN_TEST(test_antigravity_model_resolution);
+    RUN_TEST(test_http_peer_conn_caps);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
