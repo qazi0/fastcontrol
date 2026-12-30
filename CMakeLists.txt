@@ -247,7 +247,7 @@ set(RELAY_LIB_SOURCES
 )
 
 if(NOT ((APPLE OR WIN32) AND ENABLE_SCREEN_HOST))
-    list(APPEND RELAY_LIB_SOURCES src/screen/fc_screen_stub.c)
+    list(APPEND RELAY_LIB_SOURCES src/screen/fc_screen_stub.c src/screen/fc_gui_stub.c)
 endif()
 
 add_library(relay_lib STATIC ${RELAY_LIB_SOURCES})
