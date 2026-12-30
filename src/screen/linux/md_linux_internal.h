@@ -89,8 +89,13 @@ MdStatus md_linux_session_open(const char *data_dir,
 /* Descriptors to poll for reading and writing before calling md_linux_session_service(). */
 struct pollfd;
 size_t md_linux_session_poll_fds(MdLinuxSession *session, struct pollfd *fds, size_t cap);
-/* False once the compositor closed the session or the bus connection is gone. */
-bool md_linux_session_service(MdLinuxSession *session);
+typedef enum MdLinuxSessionState {
+    MD_LINUX_SESSION_OPEN = 0,
+    MD_LINUX_SESSION_CLOSED, /* closed by the compositor or by the person at the machine */
+    MD_LINUX_SESSION_LOST,   /* the service behind it or the bus connection is gone */
+    MD_LINUX_SESSION_STALE   /* the displays changed: close it and open another */
+} MdLinuxSessionState;
+MdLinuxSessionState md_linux_session_service(MdLinuxSession *session);
 void md_linux_session_close(MdLinuxSession *session);
 /* Pixel size of the stream, needed to place absolute pointer positions. */
 void md_linux_session_set_frame_size(MdLinuxSession *session, uint16_t width, uint16_t height);
