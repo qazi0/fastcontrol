@@ -182,6 +182,9 @@ adb_shell "appops set '$PKG' PROJECT_MEDIA allow" >/dev/null 2>&1 || echo "Warni
 adb_shell "pm grant '$PKG' android.permission.WRITE_SECURE_SETTINGS" >/dev/null 2>&1 || true
 adb_shell "dumpsys deviceidle whitelist +'$PKG'" >/dev/null 2>&1 || true
 adb_shell "appops set '$PKG' RUN_ANY_IN_BACKGROUND allow" >/dev/null 2>&1 || true
+adb_shell "settings put global settings_enable_monitor_phantom_procs false" >/dev/null 2>&1 || true
+adb_shell "device_config set_sync_disabled_for_tests persistent" >/dev/null 2>&1 || true
+adb_shell "device_config put activity_manager max_phantom_processes 2147483647" >/dev/null 2>&1 || true
 
 # 2. Safely append FastControlAccessibilityService without clobbering existing accessibility services.
 if [ "$ENABLE_A11Y" -eq 1 ]; then

@@ -273,6 +273,13 @@ class HostIdentityStore internal constructor(
     fun saveShellIpcSecretHex(secretHex: String) = synchronized(lock) {
         val clean = secretHex.trim().lowercase()
         if (!HEX_64_REGEX.matches(clean)) return@synchronized
+        externalFilesDirProvider()?.let { dir ->
+            val extFile = File(dir, SHELL_SECRET_FILE_NAME)
+            if (extFile.exists()) {
+                runCatching { extFile.delete() }
+            }
+        }
+        cachedExtFileMtime = -1L
         synchronized(diskLock) {
             val obj = readSecretsJsonLocked()
             if (obj.optString("shellSecretHex") != clean) {

@@ -455,6 +455,23 @@ class MainActivity : ComponentActivity() {
                             onStopTurboDaemon = {
                                 AndroidHostService.stopTurboDaemon(applicationContext)
                             },
+                            onStartTurboWireless = {
+                                AndroidHostService.startTurboWireless(applicationContext)
+                            },
+                            onBeginWirelessPair = {
+                                AndroidHostService.beginWirelessPairing(applicationContext)
+                                runCatching {
+                                    startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                                }.onFailure {
+                                    runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                                }
+                            },
+                            onSubmitWirelessPairCode = { raw ->
+                                AndroidHostService.submitWirelessPairCode(applicationContext, raw)
+                            },
+                            onCancelWirelessPair = {
+                                AndroidHostService.cancelWirelessPairing(applicationContext)
+                            },
                             onCopyPairingLink = { uri ->
                                 getSystemService(ClipboardManager::class.java)
                                     ?.setPrimaryClip(ClipData.newPlainText("FastControl Pairing", uri))

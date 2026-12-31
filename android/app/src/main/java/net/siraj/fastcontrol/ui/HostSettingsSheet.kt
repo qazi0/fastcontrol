@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -37,12 +39,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,6 +66,10 @@ fun HostSettingsSheet(
     state: AndroidHostUiState,
     onToggleEnabled: (Boolean) -> Unit,
     onStopTurboDaemon: () -> Unit = {},
+    onStartTurboWireless: () -> Unit = {},
+    onBeginWirelessPair: () -> Unit = {},
+    onSubmitWirelessPairCode: (String) -> Unit = {},
+    onCancelWirelessPair: () -> Unit = {},
     onCopyPairingLink: (String) -> Unit,
     onGenerateCode: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -72,6 +80,7 @@ fun HostSettingsSheet(
     val c = Fc.colors
     val t = Fc.type
     var copiedFeedback by remember { mutableStateOf(false) }
+    var pairCodeInput by remember { mutableStateOf("") }
 
     LaunchedEffect(copiedFeedback) {
         if (copiedFeedback) {
@@ -221,6 +230,123 @@ fun HostSettingsSheet(
                         style = t.bodyMedium.copy(color = c.error),
                         maxLines = 1,
                     )
+                }
+            } else if (state.running) {
+                if (state.wirelessPairListening) {
+                    val statusLabel = when {
+                        state.wirelessPairStatus.isNotEmpty() -> state.wirelessPairStatus
+                        state.wirelessPairPort > 0 -> "Pairing Port ${state.wirelessPairPort} Ready"
+                        else -> "Open Wireless Debugging > Pair With Code"
+                    }
+                    BasicText(
+                        text = statusLabel,
+                        style = t.meta.copy(color = c.muted),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(FcTouchTarget)
+                            .clip(FcRadius.Md)
+                            .background(c.raised)
+                            .padding(horizontal = FcSpace.S3),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (pairCodeInput.isEmpty()) {
+                            BasicText(
+                                text = if (state.wirelessPairPort > 0) "6-Digit Code" else "6-Digit Code Or Code:Port",
+                                style = t.body.copy(color = c.muted),
+                            )
+                        }
+                        BasicTextField(
+                            value = pairCodeInput,
+                            onValueChange = { pairCodeInput = it.take(16) },
+                            singleLine = true,
+                            textStyle = t.keyMono.copy(color = c.ink),
+                            cursorBrush = SolidColor(c.ink),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(FcSpace.S3),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(FcTouchTarget)
+                                .clip(FcRadius.Md)
+                                .background(c.raised)
+                                .clickable(role = Role.Button) {
+                                    if (!state.turboStarting && pairCodeInput.isNotBlank()) {
+                                        onSubmitWirelessPairCode(pairCodeInput)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = if (state.turboStarting) "Pairing..." else "Pair And Start",
+                                style = t.bodyMedium.copy(color = c.ink),
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(FcTouchTarget)
+                                .clip(FcRadius.Md)
+                                .background(c.raised)
+                                .clickable(role = Role.Button) {
+                                    pairCodeInput = ""
+                                    onCancelWirelessPair()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BasicText(
+                                text = "Cancel",
+                                style = t.bodyMedium.copy(color = c.muted),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                } else if (state.adbPaired) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(FcTouchTarget)
+                            .clip(FcRadius.Md)
+                            .background(c.raised)
+                            .clickable(role = Role.Button) {
+                                if (!state.turboStarting) onStartTurboWireless()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = if (state.turboStarting) "Starting Turbo..." else "Start Turbo Mode",
+                            style = t.bodyMedium.copy(color = c.ink),
+                            maxLines = 1,
+                        )
+                    }
+                    HostActionRow(
+                        label = "Re-Pair Wireless Debugging",
+                        onClick = onBeginWirelessPair,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(FcTouchTarget)
+                            .clip(FcRadius.Md)
+                            .background(c.raised)
+                            .clickable(role = Role.Button, onClick = onBeginWirelessPair),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BasicText(
+                            text = "Enable Wireless Turbo",
+                            style = t.bodyMedium.copy(color = c.ink),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 

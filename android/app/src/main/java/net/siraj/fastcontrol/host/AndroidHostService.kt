@@ -27,6 +27,8 @@ import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +43,7 @@ import net.siraj.fastcontrol.bridge.ScreenHostNative
 import net.siraj.fastcontrol.bridge.ScreenNative
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -56,6 +59,11 @@ data class AndroidHostUiState(
     val running: Boolean = false,
     val streaming: Boolean = false,
     val turboAvailable: Boolean = false,
+    val adbPaired: Boolean = false,
+    val turboStarting: Boolean = false,
+    val wirelessPairListening: Boolean = false,
+    val wirelessPairPort: Int = 0,
+    val wirelessPairStatus: String = "",
     val activeMode: String = "none", // "turbo", "tier2", "none"
     val screenOff: Boolean = false,
     val locked: Boolean = false,
@@ -107,6 +115,18 @@ class AndroidHostService : Service() {
         onMouse = { action, button, x, y -> activeBackend?.injectMouse(action, button, x, y) },
         onScroll = { dxPx, dyPx, phase -> activeBackend?.injectScroll(dxPx, dyPx, phase) },
     )
+    private val adbBootstrapExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "fc-adb-bootstrap").apply { isDaemon = true }
+    }
+    private val wirelessPairLock = Any()
+    @Volatile private var wirelessPairWatcher: Closeable? = null
+    @Volatile private var wirelessPairListening = false
+    @Volatile private var wirelessPairPort = 0
+    @Volatile private var wirelessPairStatus = ""
+    @Volatile private var turboStarting = false
+    private val autoBootAttempts = AtomicInteger(0)
+    private val lastAutoBootAttemptMs = AtomicLong(0L)
+    private lateinit var adbKeyStore: LocalAdbKeyStore
     private val running = AtomicBoolean(false)
     private val mediaProjectionFgsActive = AtomicBoolean(false)
     private val pendingIdrRequested = AtomicBoolean(false)
@@ -599,6 +619,7 @@ class AndroidHostService : Service() {
         super.onCreate()
         instance = this
         store = HostIdentityStore(this)
+        adbKeyStore = LocalAdbKeyStore(this)
         nsdAdvertiser = HostNsdAdvertiser(this)
         turboBackend = TurboShellHostBackend { store.loadShellIpcSecretBytes() }
         tier2Backend = Tier2MediaProjectionBackend(
@@ -649,6 +670,8 @@ class AndroidHostService : Service() {
         if (instance === this) instance = null
         networkMonitor?.stop()
         networkMonitor = null
+        cancelWirelessPairingInternal()
+        adbBootstrapExecutor.shutdownNow()
         nsdAdvertiser.stop()
         httpServer?.stop()
         httpServer = null
@@ -741,6 +764,8 @@ class AndroidHostService : Service() {
             )
 
             // 4. Watch Wi-Fi / Tailscale transitions to keep TLS SANs & mDNS fresh.
+            autoBootAttempts.set(0)
+            lastAutoBootAttemptMs.set(0L)
             mainHandler.post {
                 networkMonitor?.stop()
                 networkMonitor = NetworkMonitor(
@@ -749,6 +774,7 @@ class AndroidHostService : Service() {
                     onChange = {
                         worker.execute {
                             refreshTlsAndDiscoveryIfNeeded()
+                            maybeAutoArmTurboOnWifiReady()
                             publishUiState()
                         }
                     },
@@ -758,6 +784,12 @@ class AndroidHostService : Service() {
             lastError = ""
             publishUiState()
             updateNotification()
+
+            // 5. If Wireless Debugging was previously paired and Turbo is not running yet
+            //    (e.g. right after a phone reboot), automatically re-arm UID-2000 Turbo Mode
+            //    with zero USB and zero manual taps whenever WRITE_SECURE_SETTINGS or
+            //    Wireless Debugging is available.
+            maybeAutoArmTurboOnWifiReady()
         } catch (ex: Throwable) {
             Log.e(TAG, "Failed to start Android Host stack", ex)
             lastError = ex.message ?: "Failed to start host"
@@ -1995,12 +2027,248 @@ class AndroidHostService : Service() {
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT < 26) return
         val nm = getSystemService(NotificationManager::class.java) ?: return
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-        val ch = NotificationChannel(CHANNEL_ID, "Host Mode", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "Keeps FastControl reachable from your Mac"
-            setShowBadge(false)
+        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+            val ch = NotificationChannel(CHANNEL_ID, "Host Mode", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Keeps FastControl reachable from your Mac"
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(ch)
         }
-        nm.createNotificationChannel(ch)
+        if (nm.getNotificationChannel(PAIR_CHANNEL_ID) == null) {
+            val pairCh = NotificationChannel(
+                PAIR_CHANNEL_ID,
+                "Wireless Turbo Pairing",
+                NotificationManager.IMPORTANCE_HIGH,
+            ).apply {
+                description = "Enter the 6-digit Wireless Debugging pairing code without leaving Settings"
+                setShowBadge(false)
+            }
+            nm.createNotificationChannel(pairCh)
+        }
+    }
+
+    private fun postWirelessPairingNotification(statusText: String) {
+        mainHandler.post {
+            runCatching {
+                val nm = getSystemService(NotificationManager::class.java) ?: return@runCatching
+                val replyIntent = Intent(this, WirelessAdbPairReceiver::class.java).apply {
+                    action = WirelessAdbPairReceiver.ACTION_REPLY_PAIR_CODE
+                }
+                val replyFlags = if (Build.VERSION.SDK_INT >= 31) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val replyPi = PendingIntent.getBroadcast(this, 142, replyIntent, replyFlags)
+                val remoteInput = RemoteInput.Builder(WirelessAdbPairReceiver.KEY_PAIR_CODE)
+                    .setLabel(if (wirelessPairPort > 0) "6-Digit Code (Port $wirelessPairPort)" else "6-Digit Code Or Code:Port")
+                    .build()
+                val replyAction = NotificationCompat.Action.Builder(
+                    R.drawable.ic_stat_relay,
+                    "Enter Pairing Code",
+                    replyPi,
+                ).addRemoteInput(remoteInput).build()
+
+                val cancelIntent = Intent(this, WirelessAdbPairReceiver::class.java).apply {
+                    action = WirelessAdbPairReceiver.ACTION_CANCEL_PAIR
+                }
+                val cancelPi = PendingIntent.getBroadcast(
+                    this,
+                    143,
+                    cancelIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val notif = NotificationCompat.Builder(this, PAIR_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_relay)
+                    .setContentTitle("Pair Wireless Turbo")
+                    .setContentText(statusText)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .addAction(replyAction)
+                    .addAction(0, "Cancel", cancelPi)
+                    .build()
+                nm.notify(PAIR_NOTIFICATION_ID, notif)
+            }
+        }
+    }
+
+    private fun cancelWirelessPairingNotification() {
+        mainHandler.post {
+            runCatching {
+                getSystemService(NotificationManager::class.java)?.cancel(PAIR_NOTIFICATION_ID)
+            }
+        }
+    }
+
+    internal fun beginWirelessPairingInternal() {
+        synchronized(wirelessPairLock) {
+            runCatching { wirelessPairWatcher?.close() }
+            wirelessPairWatcher = null
+            wirelessPairPort = 0
+            wirelessPairListening = true
+            wirelessPairStatus = "Open Developer Options > Wireless Debugging > Pair With Code"
+            wirelessPairWatcher = LocalAdbDiscovery.watchPairingPort(this) { port ->
+                wirelessPairPort = port
+                wirelessPairStatus = "Found Pairing Port $port. Enter 6-Digit Code."
+                postWirelessPairingNotification("Pairing Port $port Ready. Tap Enter Pairing Code.")
+                publishUiState()
+            }
+        }
+        postWirelessPairingNotification("Tap Pair Device With Pairing Code, Then Enter The 6 Digits Here.")
+        publishUiState()
+    }
+
+    internal fun cancelWirelessPairingInternal() {
+        synchronized(wirelessPairLock) {
+            runCatching { wirelessPairWatcher?.close() }
+            wirelessPairWatcher = null
+            wirelessPairListening = false
+            wirelessPairPort = 0
+            wirelessPairStatus = ""
+        }
+        cancelWirelessPairingNotification()
+        publishUiState()
+    }
+
+    internal fun submitWirelessPairCodeInternal(rawInput: String) {
+        if (turboStarting) return
+        turboStarting = true
+        wirelessPairStatus = "Pairing Wireless Debugging..."
+        lastError = ""
+        postWirelessPairingNotification("Pairing Wireless Debugging...")
+        publishUiState()
+
+        runCatching {
+            adbBootstrapExecutor.execute {
+                try {
+                    var port = wirelessPairPort
+                    val parsedInitial = LocalTurboBootstrapper.parsePairingInput(rawInput, port)
+                    val (code, resolvedPort) = if (parsedInitial != null) {
+                        parsedInitial
+                    } else {
+                        val digits = rawInput.filter { it.isDigit() }
+                        if (digits.length != 6) {
+                            wirelessPairStatus = "Enter A 6-Digit Pairing Code (Or Code:Port)."
+                            lastError = wirelessPairStatus
+                            postWirelessPairingNotification(wirelessPairStatus)
+                            return@execute
+                        }
+                        port = LocalAdbDiscovery.discoverLocalPort(this, AdbProtocol.SERVICE_TYPE_PAIRING, 3_500L) ?: 0
+                        if (port !in 1..65535) {
+                            wirelessPairStatus = "Pairing Port Not Found. Keep The Pairing Dialog Open Or Enter Code:Port."
+                            lastError = wirelessPairStatus
+                            postWirelessPairingNotification(wirelessPairStatus)
+                            return@execute
+                        }
+                        wirelessPairPort = port
+                        digits to port
+                    }
+
+                    val pairResult = LocalTurboBootstrapper.pairWirelessDebugging(this, code, resolvedPort)
+                    if (!pairResult.ok) {
+                        wirelessPairStatus = pairResult.message
+                        lastError = pairResult.message
+                        postWirelessPairingNotification(pairResult.message)
+                        return@execute
+                    }
+
+                    // Pairing succeeded! Stop pairing watcher and immediately launch UID-2000 Turbo Mode.
+                    synchronized(wirelessPairLock) {
+                        runCatching { wirelessPairWatcher?.close() }
+                        wirelessPairWatcher = null
+                        wirelessPairListening = false
+                        wirelessPairPort = 0
+                        wirelessPairStatus = "Paired. Starting Turbo Mode..."
+                    }
+                    postWirelessPairingNotification("Paired. Starting Turbo Mode...")
+                    publishUiState()
+
+                    val bootResult = LocalTurboBootstrapper.startTurboViaLocalAdb(this, allowAutoToggleWifiAdb = true)
+                    if (bootResult.ok) {
+                        store.invalidateShellSecretCache()
+                        cancelWirelessPairingNotification()
+                        wirelessPairStatus = ""
+                        lastError = ""
+                        worker.execute {
+                            probeTurboStatus()
+                            ensureUdpPlaneUpgradedIfAvailableOnWorker()
+                            publishUiState()
+                            updateNotification()
+                            httpServer?.bumpAndBroadcastControlPanel()
+                        }
+                    } else {
+                        wirelessPairStatus = ""
+                        lastError = bootResult.message
+                        cancelWirelessPairingNotification()
+                    }
+                } finally {
+                    turboStarting = false
+                    publishUiState()
+                }
+            }
+        }.onFailure {
+            turboStarting = false
+            publishUiState()
+        }
+    }
+
+    private fun maybeAutoArmTurboOnWifiReady() {
+        if (!running.get() || turboAvailable || turboStarting) return
+        if (!runCatching { adbKeyStore.isPaired() }.getOrDefault(false)) return
+        val canToggle = LocalTurboBootstrapper.hasWriteSecureSettings(this) ||
+            LocalTurboBootstrapper.isWirelessDebuggingEnabled(this)
+        if (!canToggle) return
+        val hasLanIp = HostNetworkAddresses.discoverIpv4Addresses().any { it.kind == "lan" }
+        if (!hasLanIp) return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastAutoBootAttemptMs.get()
+        if (prev != 0L && now - prev < 20_000L) return
+        if (autoBootAttempts.get() >= 2) return
+        if (!lastAutoBootAttemptMs.compareAndSet(prev, now)) return
+        autoBootAttempts.incrementAndGet()
+        startTurboViaWirelessAdbInternal(autoFromBoot = true)
+    }
+
+    internal fun startTurboViaWirelessAdbInternal(autoFromBoot: Boolean = false) {
+        if (turboStarting || turboAvailable) return
+        turboStarting = true
+        if (!autoFromBoot) {
+            lastError = ""
+        }
+        publishUiState()
+
+        runCatching {
+            adbBootstrapExecutor.execute {
+                try {
+                    val result = LocalTurboBootstrapper.startTurboViaLocalAdb(
+                        context = this,
+                        allowAutoToggleWifiAdb = true,
+                    )
+                    if (result.ok) {
+                        store.invalidateShellSecretCache()
+                        lastError = ""
+                        worker.execute {
+                            probeTurboStatus()
+                            ensureUdpPlaneUpgradedIfAvailableOnWorker()
+                            publishUiState()
+                            updateNotification()
+                            httpServer?.bumpAndBroadcastControlPanel()
+                        }
+                    } else if (!autoFromBoot) {
+                        lastError = result.message
+                    } else {
+                        Log.i(TAG, "Auto-start Turbo on boot deferred: ${result.message}")
+                    }
+                } finally {
+                    turboStarting = false
+                    publishUiState()
+                }
+            }
+        }.onFailure {
+            turboStarting = false
+            publishUiState()
+        }
     }
 
     private fun buildNotification(): Notification {
@@ -2110,6 +2378,11 @@ class AndroidHostService : Service() {
                 peerConnected && activeBackend?.isActive == true
             },
             turboAvailable = turboAvailable,
+            adbPaired = runCatching { adbKeyStore.isPaired() }.getOrDefault(false),
+            turboStarting = turboStarting,
+            wirelessPairListening = wirelessPairListening,
+            wirelessPairPort = wirelessPairPort,
+            wirelessPairStatus = wirelessPairStatus,
             activeMode = currentCaptureMode().jsonValue,
             screenOff = screenOff,
             locked = locked,
@@ -2182,7 +2455,9 @@ class AndroidHostService : Service() {
     companion object {
         private const val TAG = "FastControlHostSvc"
         private const val CHANNEL_ID = "host_mode"
+        private const val PAIR_CHANNEL_ID = "wireless_turbo_pair"
         private const val FG_NOTIFICATION_ID = 41
+        private const val PAIR_NOTIFICATION_ID = 42
         private const val ACTION_START = "net.siraj.fastcontrol.host.START"
         private const val ACTION_STOP = "net.siraj.fastcontrol.host.STOP"
         private const val ACTION_REFRESH = "net.siraj.fastcontrol.host.REFRESH"
@@ -2347,6 +2622,46 @@ class AndroidHostService : Service() {
             }, "fc-host-turbo-stop").apply { isDaemon = true; start() }
         }
 
+        fun startTurboWireless(context: Context) {
+            val app = context.applicationContext
+            val svc = instance
+            if (svc != null) {
+                svc.startTurboViaWirelessAdbInternal(autoFromBoot = false)
+                return
+            }
+            start(app)
+        }
+
+        fun beginWirelessPairing(context: Context) {
+            val app = context.applicationContext
+            val svc = instance
+            if (svc != null) {
+                svc.beginWirelessPairingInternal()
+            } else {
+                start(app)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    instance?.beginWirelessPairingInternal()
+                }, 400L)
+            }
+        }
+
+        fun submitWirelessPairCode(context: Context, rawInput: String) {
+            val app = context.applicationContext
+            val svc = instance
+            if (svc != null) {
+                svc.submitWirelessPairCodeInternal(rawInput)
+            } else {
+                start(app)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    instance?.submitWirelessPairCodeInternal(rawInput)
+                }, 400L)
+            }
+        }
+
+        fun cancelWirelessPairing(context: Context) {
+            instance?.cancelWirelessPairingInternal()
+        }
+
         internal fun generatePairingCode(): HostPairingCode? = instance?.generateNewPairingCode()
 
         fun isAccessibilityEnabled(context: Context): Boolean {
@@ -2367,10 +2682,12 @@ class AndroidHostService : Service() {
             val s = store.loadSettings()
             val secret = store.loadShellIpcSecretBytes()
             val pairedCount = runCatching { store.loadPairedClients().size }.getOrDefault(0)
+            val adbPairedNow = runCatching { LocalAdbKeyStore(app).isPaired() }.getOrDefault(false)
             _stateFlow.value = _stateFlow.value.copy(
                 enabled = s.enabled,
                 running = instance != null,
                 streaming = false,
+                adbPaired = adbPairedNow,
                 activeMode = if (secret != null && _stateFlow.value.turboAvailable) "turbo" else "none",
                 accessibilityEnabled = isAccessibilityEnabled(app),
                 hasMediaProjectionGrant = mediaProjectionGrant != null,
