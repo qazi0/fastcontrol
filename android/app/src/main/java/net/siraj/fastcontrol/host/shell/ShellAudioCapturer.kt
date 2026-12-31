@@ -17,6 +17,7 @@ import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 /**
  * Internal Android audio capture under UID 2000 producing 48 kHz stereo PCM16
@@ -32,10 +33,25 @@ internal class ShellAudioCapturer(
     private val writer: ShellProtocol.FrameWriter,
     private val onError: (Int, String) -> Unit,
 ) {
+    internal interface DirectAudioSink {
+        fun sendAudio(
+            pcmData: ByteArray,
+            length: Int,
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            format: Int,
+            frameSamples: Int,
+        )
+    }
+
     private val running = AtomicBoolean(false)
     private val seqCounter = AtomicInteger(0)
     private val resourceLock = Any()
 
+    @Volatile
+    private var directAudioSink: DirectAudioSink? = null
     @Volatile
     private var workerThread: Thread? = null
     @Volatile
@@ -46,6 +62,12 @@ internal class ShellAudioCapturer(
     private var activeAudioPolicy: Any? = null
     @Volatile
     private var lastPtsUs: Long = 0L
+
+    fun setDirectAudioSink(sink: DirectAudioSink?) {
+        directAudioSink = sink
+    }
+
+    fun isRunning(): Boolean = running.get()
 
     @Synchronized
     fun start(config: ShellProtocol.AudioStartMsg) {
@@ -106,6 +128,7 @@ internal class ShellAudioCapturer(
             }
             recorder.startRecording()
             ShellLog.i("Audio capture started: ${sampleRate}Hz ch=$channels frameSamples=$frameSamples mode=$mode")
+            val silenceGate = SilenceGate()
 
             while (running.get()) {
                 var offset = 0
@@ -122,22 +145,41 @@ internal class ShellAudioCapturer(
                 }
                 if (!running.get() || offset < chunkBytes) break
 
+                val nowMs = SystemClock.elapsedRealtime()
+                if (!silenceGate.shouldTransmit(pcmBuf, chunkBytes, nowMs)) {
+                    continue
+                }
+
                 val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
                 val ptsUs = if (nowUs > lastPtsUs) nowUs else lastPtsUs + 1L
                 lastPtsUs = ptsUs
                 val seq = seqCounter.incrementAndGet()
 
-                writer.writeAudioFrame(
-                    seq = seq,
-                    ptsUs = ptsUs,
-                    sampleRate = sampleRate,
-                    channels = channels,
-                    format = ShellProtocol.AUDIO_FMT_PCM16,
-                    frameSamples = frameSamples,
-                    pcmData = pcmBuf,
-                    offset = 0,
-                    length = chunkBytes,
-                )
+                val directSink = directAudioSink
+                if (directSink != null) {
+                    directSink.sendAudio(
+                        pcmData = pcmBuf,
+                        length = chunkBytes,
+                        seq = seq,
+                        ptsUs = ptsUs,
+                        sampleRate = sampleRate,
+                        channels = channels,
+                        format = ShellProtocol.AUDIO_FMT_PCM16,
+                        frameSamples = frameSamples,
+                    )
+                } else {
+                    writer.tryWriteAudioFrame(
+                        seq = seq,
+                        ptsUs = ptsUs,
+                        sampleRate = sampleRate,
+                        channels = channels,
+                        format = ShellProtocol.AUDIO_FMT_PCM16,
+                        frameSamples = frameSamples,
+                        pcmData = pcmBuf,
+                        offset = 0,
+                        length = chunkBytes,
+                    )
+                }
             }
         } catch (ioe: IOException) {
             if (running.get()) {
@@ -554,10 +596,47 @@ internal class ShellAudioCapturer(
         }
     }
 
+    internal class SilenceGate(
+        private val hangoverMs: Long = SILENCE_HANGOVER_MS,
+        private val threshold: Int = SILENCE_PCM16_THRESHOLD,
+    ) {
+        private var lastSoundMs: Long = Long.MIN_VALUE
+
+        fun shouldTransmit(pcm: ByteArray, length: Int, nowMs: Long): Boolean {
+            if (!isSilentPcm16(pcm, length, threshold)) {
+                lastSoundMs = nowMs
+                return true
+            }
+            if (lastSoundMs != Long.MIN_VALUE && (nowMs - lastSoundMs) in 0L until hangoverMs) {
+                return true
+            }
+            return false
+        }
+    }
+
     companion object {
         const val DEFAULT_SAMPLE_RATE = 48_000
         const val DEFAULT_CHANNELS = 2
         const val DEFAULT_FRAME_SAMPLES = 240
+        internal const val SILENCE_PCM16_THRESHOLD = 4
+        internal const val SILENCE_HANGOVER_MS = 250L
+
+        internal fun isSilentPcm16(
+            pcm: ByteArray,
+            length: Int,
+            threshold: Int = SILENCE_PCM16_THRESHOLD,
+        ): Boolean {
+            val end = length.coerceAtMost(pcm.size) and 1.inv()
+            var i = 0
+            while (i < end) {
+                val sample = (pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)
+                if (abs(sample) > threshold) {
+                    return false
+                }
+                i += 2
+            }
+            return true
+        }
 
         fun supportsPlaybackPolicy(): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false

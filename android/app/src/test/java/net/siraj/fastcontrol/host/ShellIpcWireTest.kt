@@ -586,4 +586,178 @@ class ShellIpcWireTest {
             runCatching { ss.close() }
         }
     }
+
+    @Test
+    fun directUdpWireCodecsAndBlockingRpcRoundTrip() {
+        val secret = ByteArray(32) { (it * 11 + 7).toByte() }
+        val seed64 = ByteArray(64) { (it + 1).toByte() }
+        val xpk = ByteArray(32) { (it + 33).toByte() }
+        val epk = ByteArray(32) { (it + 65).toByte() }
+
+        // Verify exact 0x40..0x45 & 0xA0..0xA1 LE binary layouts matching #366/#367 contract.
+        val startBytes = ShellIpcWire.encodeUdpStart(
+            port = 47910,
+            maxBitrateKbps = 14_000,
+            defaultBitrateKbps = 12_000,
+            lanFloorKbps = 8_400,
+            seed64 = seed64,
+            hostName = "SM-A736B",
+            clients = listOf(ShellUdpClientEntry(xpk, epk, "Work Mac")),
+        )
+        val bb = ByteBuffer.wrap(startBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(47910, bb.short.toInt() and 0xFFFF)
+        assertEquals(14_000, bb.int)
+        assertEquals(12_000, bb.int)
+        assertEquals(8_400, bb.int)
+        val gotSeed = ByteArray(64).also { bb.get(it) }
+        assertArrayEquals(seed64, gotSeed)
+        val hnLen = bb.short.toInt() and 0xFFFF
+        val hn = ByteArray(hnLen).also { bb.get(it) }.toString(Charsets.UTF_8)
+        assertEquals("SM-A736B", hn)
+        assertEquals(1, bb.short.toInt() and 0xFFFF)
+        val gotX = ByteArray(32).also { bb.get(it) }
+        val gotE = ByteArray(32).also { bb.get(it) }
+        assertArrayEquals(xpk, gotX)
+        assertArrayEquals(epk, gotE)
+        val cnLen = bb.short.toInt() and 0xFFFF
+        assertEquals("Work Mac", ByteArray(cnLen).also { bb.get(it) }.toString(Charsets.UTF_8))
+        assertEquals(0, bb.remaining())
+
+        // Verify S2C_UDP_ACK (0xA0) and S2C_UDP_STATE (0xA1) decode cleanly.
+        val errBytes = "ok".toByteArray(Charsets.UTF_8)
+        val ackRaw = ByteBuffer.allocate(12 + errBytes.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .put(ShellIpcWire.C2S_UDP_UPSERT_CLIENT.toByte())
+            .put(1.toByte())
+            .putLong(42L)
+            .putShort(errBytes.size.toShort())
+            .put(errBytes)
+            .array()
+        val decodedAck = ShellIpcWire.decodeUdpAck(ackRaw)
+        assertEquals(ShellIpcWire.C2S_UDP_UPSERT_CLIENT, decodedAck.reqOp)
+        assertTrue(decodedAck.ok)
+        assertEquals(42L, decodedAck.value)
+        assertEquals("ok", decodedAck.error)
+
+        val ipB = "192.168.1.101".toByteArray(Charsets.UTF_8)
+        val nmB = "M5-MacBook-Pro".toByteArray(Charsets.UTF_8)
+        val stateRaw = ByteBuffer.allocate(22 + ipB.size + nmB.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            .put(MdConstants.STATE_CONNECTED.toByte())
+            .put(1.toByte())
+            .put(MdConstants.CODEC_HEVC.toByte())
+            .put(0.toByte())
+            .putShort(1080.toShort())
+            .putShort(2400.toShort())
+            .putShort(895.toShort())
+            .putInt(12_000)
+            .putInt(5_400)
+            .putShort(ipB.size.toShort()).put(ipB)
+            .putShort(nmB.size.toShort()).put(nmB)
+            .array()
+        val decodedState = ShellIpcWire.decodeUdpState(stateRaw)
+        assertEquals(MdConstants.STATE_CONNECTED, decodedState.state)
+        assertTrue(decodedState.streaming)
+        assertEquals(MdConstants.CODEC_HEVC, decodedState.codec)
+        assertEquals(1080, decodedState.width)
+        assertEquals(2400, decodedState.height)
+        assertEquals(895, decodedState.fpsX10)
+        assertEquals(12_000, decodedState.bitrateKbps)
+        assertEquals(5_400, decodedState.rttUs)
+        assertEquals("192.168.1.101", decodedState.peerIp)
+        assertEquals("M5-MacBook-Pro", decodedState.peerName)
+
+        // End-to-end loopback RPC test for START -> UPSERT -> BUDGET -> STATE -> CLIP_IMG -> STOP.
+        val ss = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val stateLatch = CountDownLatch(1)
+        val imgLatch = CountDownLatch(1)
+        val gotState = AtomicReference<ShellUdpState?>(null)
+        val gotImgPaste = AtomicBoolean(false)
+
+        val serverThread = Thread {
+            try {
+                ss.accept().use { sock ->
+                    val inp = sock.getInputStream()
+                    val out = sock.getOutputStream()
+                    val hello = ShellProtocol.decodeHello(ShellProtocol.readFrame(inp)!!.payload)
+                    assertArrayEquals(secret, hello.secret)
+                    val ack = ShellProtocol.HelloAckMsg(
+                        1, 36, ShellIpcWire.CAP_INPROCESS_UDP or ShellProtocol.CAP_VIDEO_HEVC,
+                        1080, 2400, 0, true, false, false, 120, "SM-A736B",
+                    )
+                    ShellProtocol.writeFrame(out, ShellProtocol.S2C_HELLO_ACK, ShellProtocol.encodeHelloAck(ack))
+
+                    fun sendAck(op: Int, ok: Boolean, value: Long) {
+                        val p = ByteBuffer.allocate(12).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                            .put(op.toByte()).put((if (ok) 1 else 0).toByte()).putLong(value).putShort(0).array()
+                        ShellProtocol.writeFrame(out, ShellIpcWire.S2C_UDP_ACK, p)
+                    }
+
+                    while (true) {
+                        val frame = ShellProtocol.readFrame(inp) ?: break
+                        when (frame.msgType) {
+                            ShellIpcWire.C2S_UDP_START -> {
+                                sendAck(ShellIpcWire.C2S_UDP_START, true, 47910L)
+                                ShellProtocol.writeFrame(out, ShellIpcWire.S2C_UDP_STATE, stateRaw)
+                                ShellProtocol.writeFrame(out, ShellIpcWire.S2C_UDP_CLIPBOARD_IMAGE, byteArrayOf(1, 0x89.toByte(), 0x50, 0x4E, 0x47))
+                            }
+                            ShellIpcWire.C2S_UDP_UPSERT_CLIENT -> sendAck(ShellIpcWire.C2S_UDP_UPSERT_CLIENT, true, 77L)
+                            ShellIpcWire.C2S_UDP_SET_LINK_BUDGET -> sendAck(ShellIpcWire.C2S_UDP_SET_LINK_BUDGET, true, 0L)
+                            ShellIpcWire.C2S_UDP_REMOVE_CLIENT -> sendAck(ShellIpcWire.C2S_UDP_REMOVE_CLIENT, true, 0L)
+                            ShellIpcWire.C2S_UDP_DISCONNECT_PEER -> sendAck(ShellIpcWire.C2S_UDP_DISCONNECT_PEER, true, 0L)
+                            ShellIpcWire.C2S_UDP_STOP -> {
+                                sendAck(ShellIpcWire.C2S_UDP_STOP, true, 0L)
+                                break
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        val client = ShellDaemonClient(ipcHost = "127.0.0.1", ipcPort = ss.localPort)
+        try {
+            val helloAck = client.connect(
+                secret,
+                object : ShellDaemonListener {
+                    override fun onVideoFrame(frame: ShellVideoFrame) = Unit
+                    override fun onAudioFrame(frame: ShellAudioFrame) = Unit
+                    override fun onDisplayInfo(info: ShellDisplayInfo) = Unit
+                    override fun onClipboardData(source: Int, text: String) = Unit
+                    override fun onDirectUdpState(state: ShellUdpState) {
+                        gotState.set(state)
+                        stateLatch.countDown()
+                    }
+                    override fun onDirectUdpClipboardImage(imageBytes: ByteArray, paste: Boolean) {
+                        gotImgPaste.set(paste && imageBytes.size == 4)
+                        imgLatch.countDown()
+                    }
+                    override fun onError(code: Int, message: String) = Unit
+                    override fun onDisconnected() = Unit
+                },
+            )
+            assertTrue(helloAck?.supportsInprocessUdp == true)
+
+            val rStart = client.startDirectUdp(47910, 14_000, 12_000, 8_400, seed64, "SM-A736B", listOf(ShellUdpClientEntry(xpk, epk, "Work Mac")))
+            assertTrue(rStart?.ok == true)
+            assertEquals(47910L, rStart?.value)
+
+            assertTrue(stateLatch.await(2L, TimeUnit.SECONDS))
+            assertEquals("M5-MacBook-Pro", gotState.get()?.peerName)
+            assertTrue(imgLatch.await(2L, TimeUnit.SECONDS))
+            assertTrue(gotImgPaste.get())
+
+            val rUpsert = client.upsertDirectUdpClient(xpk, epk, "Dev Mac")
+            assertTrue(rUpsert?.ok == true)
+            assertEquals(77L, rUpsert?.value)
+
+            assertTrue(client.setDirectUdpLinkBudget(8_000, 10_000, 6_000)?.ok == true)
+            assertTrue(client.removeDirectUdpClient(xpk)?.ok == true)
+            assertTrue(client.disconnectDirectUdpPeer()?.ok == true)
+            assertTrue(client.stopDirectUdp()?.ok == true)
+        } finally {
+            client.disconnect()
+            runCatching { ss.close() }
+            runCatching { serverThread.join(1_000L) }
+        }
+    }
 }

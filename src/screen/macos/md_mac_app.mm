@@ -815,6 +815,7 @@ struct FcDiscoveredRelay {
     DNSServiceRef _browseRef;
     std::map<std::string, FcDiscoveredRelay *> _discovered;
     id _viewerEndpointObserver;
+    id _viewerAudioPrefObserver;
 }
 - (instancetype)initWithHub:(Hub *)hub screenHost:(ScreenHost *)sh config:(const RelayConfig *)cfg;
 - (void)bonjourServiceChanged:(BOOL)added
@@ -960,7 +961,7 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "  }\n"
 "  const init = JSON.parse(b64ToStr('%@'));\n"
 "  let serversJson = JSON.stringify(init.servers || []);\n"
-"  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false, autoSyncClipboard: true, streamAudio: false });\n"
+"  let screenPrefsJson = JSON.stringify(init.screenPrefs || { openFullScreen: true, cursorHighlight: false, autoSyncClipboard: true, streamAudio: false, streamAudioAndroid: false });\n"
 "  let notifyPrefsJson = JSON.stringify(init.notifyPrefs || { completed: true, attention: true, failed: true });\n"
 "  let discoveredJson = JSON.stringify(init.discovered || []);\n"
 "  let pendingIntentJson = init.pendingIntent ? JSON.stringify(init.pendingIntent) : '';\n"
@@ -1052,6 +1053,13 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "    try {\n"
 "      const ev = JSON.parse(b64ToStr(b64));\n"
 "      if (typeof window.onRelaySocket === 'function') window.onRelaySocket(ev);\n"
+"    } catch {}\n"
+"  };\n"
+"  window.__fcUpdateScreenPrefs = (b64) => {\n"
+"    screenPrefsJson = b64ToStr(b64);\n"
+"    try {\n"
+"      const p = JSON.parse(screenPrefsJson);\n"
+"      if (typeof window.onScreenPrefs === 'function') window.onScreenPrefs(p);\n"
 "    } catch {}\n"
 "  };\n"
 "  window.__fcScreenStateEvent = (b64) => {\n"
@@ -1244,6 +1252,23 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
                             [strong mergeDiscoveredUrls:urls forServerId:sid];
                         }
                     }];
+        _viewerAudioPrefObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:@"FcViewerAudioPrefChangedNotification"
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        FcMacAppController *strong = weakSelf;
+                        if (!strong || !strong->_screenPrefs) return;
+                        NSDictionary *info = note.userInfo;
+                        BOOL isAndroid = [info[@"isAndroid"] boolValue];
+                        BOOL enabled = [info[@"enabled"] boolValue];
+                        NSString *key = isAndroid ? @"streamAudioAndroid" : @"streamAudio";
+                        strong->_screenPrefs[key] = @(enabled);
+                        write_file_string_0600(strong->_prefsPath,
+                                               json_encode_ns(strong->_screenPrefs, @"{}"));
+                        [strong evalJsWithB64Fn:@"__fcUpdateScreenPrefs"
+                                     jsonObject:strong->_screenPrefs];
+                    }];
     }
     return self;
 }
@@ -1252,6 +1277,10 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
     if (_viewerEndpointObserver) {
         [[NSNotificationCenter defaultCenter] removeObserver:_viewerEndpointObserver];
         _viewerEndpointObserver = nil;
+    }
+    if (_viewerAudioPrefObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_viewerAudioPrefObserver];
+        _viewerAudioPrefObserver = nil;
     }
     [self stopBonjour];
     [self closeAllWebSockets];
@@ -1279,10 +1308,14 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
             @"openFullScreen" : @YES,
             @"cursorHighlight" : @NO,
             @"autoSyncClipboard" : @YES,
-            @"streamAudio" : @NO
+            @"streamAudio" : @NO,
+            @"streamAudioAndroid" : @NO
         }];
     if (_screenPrefs[@"openFullScreen"] == nil) {
         _screenPrefs[@"openFullScreen"] = @YES;
+    }
+    if (_screenPrefs[@"streamAudioAndroid"] == nil) {
+        _screenPrefs[@"streamAudioAndroid"] = @NO;
     }
     _onboardingDismissed = [_screenPrefs[@"onboardingDismissed"] boolValue];
 
@@ -2282,7 +2315,11 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         NSString *j = [body[@"json"] isKindOfClass:[NSString class]] ? body[@"json"] : @"{}";
         id parsed = json_decode_ns(j);
         if ([parsed isKindOfClass:[NSDictionary class]]) {
+            BOOL prevAndroidAudio = [_screenPrefs[@"streamAudioAndroid"] boolValue];
             _screenPrefs = [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)parsed];
+            if (_screenPrefs[@"streamAudioAndroid"] == nil) {
+                _screenPrefs[@"streamAudioAndroid"] = @(prevAndroidAudio);
+            }
             if (_onboardingDismissed) {
                 _screenPrefs[@"onboardingDismissed"] = @YES;
             }
@@ -2295,6 +2332,9 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
             }
             if (_screenPrefs[@"streamAudio"] != nil) {
                 fc_mac_viewer_set_stream_audio([_screenPrefs[@"streamAudio"] boolValue]);
+            }
+            if (_screenPrefs[@"streamAudioAndroid"] != nil) {
+                fc_mac_viewer_set_stream_audio_android([_screenPrefs[@"streamAudioAndroid"] boolValue]);
             }
         }
     } else if ([op isEqualToString:@"refreshMacOnboardingState"]) {
@@ -2884,7 +2924,9 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     vcfg.open_fullscreen = isAndroid ? false : ((_screenPrefs[@"openFullScreen"] == nil) ? true : [_screenPrefs[@"openFullScreen"] boolValue]);
     vcfg.cursor_highlight = [_screenPrefs[@"cursorHighlight"] boolValue];
     vcfg.sync_clipboard = (_screenPrefs[@"autoSyncClipboard"] == nil) ? true : [_screenPrefs[@"autoSyncClipboard"] boolValue];
-    vcfg.stream_audio = [_screenPrefs[@"streamAudio"] boolValue];
+    vcfg.stream_audio = isAndroid
+        ? [_screenPrefs[@"streamAudioAndroid"] boolValue]
+        : [_screenPrefs[@"streamAudio"] boolValue];
 
     (void)fc_mac_viewer_open_window(&vcfg, mac_app_viewer_ui_cb, (__bridge void *)self);
 }

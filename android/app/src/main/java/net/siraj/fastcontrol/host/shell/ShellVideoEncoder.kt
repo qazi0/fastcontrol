@@ -12,6 +12,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.view.Surface
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,8 +29,9 @@ import kotlin.math.roundToInt
 /**
  * Zero-copy hardware `MediaCodec` Surface encoder with:
  * - Hardware `VideoCapabilities` size + frame-rate validation (unbounded up to 240 fps with QTI headroom)
- * - Qualcomm Codec2 low-latency tuning (`vendor.qti-ext-enc-low-latency.enable`, `prepend-header`)
- * - Bounded 4-slot async IPC sender with drop logging and capture-to-dequeue latency diagnostics
+ * - Full hardware `KEY_OPERATING_RATE` clock headroom + Qualcomm Codec2 low-latency tuning
+ * - Zero-copy direct `ByteBuffer` 2-slot async handoff for in-process UID-2000 UDP transport
+ * - Bounded 4-slot loopback TCP fallback sender with drop logging and capture-to-dequeue diagnostics
  * - Bitrate update hysteresis and cooldown on all upward/downward changes (eliminates `CCodecConfig` stalls)
  * - Complete teardown at idle (0% idle CPU)
  */
@@ -38,12 +40,32 @@ internal class ShellVideoEncoder(
     private val onDisplayInfoChanged: (ShellProtocol.DisplayInfoMsg) -> Unit,
     private val onError: (Int, String) -> Unit,
 ) {
+    internal interface DirectVideoSink {
+        fun sendVideoDirect(
+            directBuf: ByteBuffer,
+            offset: Int,
+            length: Int,
+            frameId: Int,
+            ptsUs: Long,
+            codec: Int,
+            width: Int,
+            height: Int,
+            flags: Int,
+            captureEncodeUs: Int,
+        )
+    }
+
     private val running = AtomicBoolean(false)
     private val resetPending = AtomicBoolean(false)
     private val pendingScreenOffOnStart = AtomicBoolean(false)
     private val activeConfig = AtomicReference<ShellProtocol.VideoStartMsg?>(null)
     private val liveCodec = AtomicReference<MediaCodec?>(null)
     private val frameCounter = AtomicInteger(0)
+
+    @Volatile
+    private var directVideoSink: DirectVideoSink? = null
+    @Volatile
+    private var activeCodecType: Int = ShellProtocol.CODEC_HEVC
 
     private val bitrateLock = Any()
     @Volatile
@@ -81,6 +103,12 @@ internal class ShellVideoEncoder(
     }
 
     fun isRunning(): Boolean = running.get()
+
+    fun activeCodec(): Int = activeCodecType
+
+    fun setDirectVideoSink(sink: DirectVideoSink?) {
+        directVideoSink = sink
+    }
 
     @Synchronized
     fun startOrReconfigure(config: ShellProtocol.VideoStartMsg) {
@@ -250,6 +278,7 @@ internal class ShellVideoEncoder(
                 } else {
                     ShellProtocol.CODEC_H264
                 }
+                activeCodecType = codecType
                 val mime = if (codecType == ShellProtocol.CODEC_HEVC) MIME_HEVC else MIME_AVC
                 val requestedFps = (if (cfg.targetFps > 0) cfg.targetFps else dispInfo.maxRefreshHz)
                     .coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
@@ -268,7 +297,8 @@ internal class ShellVideoEncoder(
                 var codec: MediaCodec? = null
                 var inputSurface: Surface? = null
                 var mirrorHandle: MirrorDisplayHandle? = null
-                var sender: AsyncVideoSender? = null
+                var tcpSender: AsyncVideoSender? = null
+                var directSender: DirectVideoSender? = null
                 var started = false
 
                 try {
@@ -321,6 +351,7 @@ internal class ShellVideoEncoder(
                         sizeAndRateSupported = sizeAndRateSupported,
                         isQtiCodec = codecName.startsWith("c2.qti.", ignoreCase = true),
                     )
+                    val operatingRate = selectOperatingRate(targetFps, hwMaxFpsForSize)
 
                     lastAttemptEdge = max(encW, encH)
                     lastAttemptFps = targetFps
@@ -336,7 +367,17 @@ internal class ShellVideoEncoder(
                         if (!running.get()) break
                     }
 
-                    configureEncoderWithFallbacks(codec, codecName, mime, encW, encH, bitrate, targetFps, lowLatency)
+                    val appliedOpRate = configureEncoderWithFallbacks(
+                        codec = codec,
+                        codecName = codecName,
+                        mime = mime,
+                        width = encW,
+                        height = encH,
+                        bitrate = bitrate,
+                        targetFps = targetFps,
+                        operatingRate = operatingRate,
+                        lowLatency = lowLatency,
+                    )
                     inputSurface = codec.createInputSurface()
                     codec.start()
                     started = true
@@ -360,20 +401,31 @@ internal class ShellVideoEncoder(
                     // Guarantee frame 0 is an immediate IDR with parameter sets.
                     requestKeyframe()
 
+                    val sinkSnapshot = directVideoSink
+                    val pathName = if (sinkSnapshot != null) "direct-udp" else "loopback-tcp"
                     ShellLog.i(
-                        "Video started: ${encW}x${encH} @ ${targetFps}fps " +
+                        "Video started: ${encW}x${encH} @ ${targetFps}fps opRate=$appliedOpRate " +
                             "(req=${requestedFps} hwMax=${String.format(Locale.US, "%.1f", hwMaxFpsForSize)}) " +
-                            "${bitrate / 1000}kbps codec=$codecName mirror=$mirrorName dm=${mirrorHandle.usingDisplayManager} " +
-                            "vdCfg=${mirrorHandle.usedRefreshConfig} vdHz=${String.format(Locale.US, "%.1f", mirrorHandle.refreshRateHz)}",
+                            "${bitrate / 1000}kbps codec=$codecName path=$pathName mirror=$mirrorName " +
+                            "dm=${mirrorHandle.usingDisplayManager} vdCfg=${mirrorHandle.usedRefreshConfig} " +
+                            "vdHz=${String.format(Locale.US, "%.1f", mirrorHandle.refreshRateHz)}",
                     )
 
-                    sender = AsyncVideoSender(writer)
-                    sender.start()
-
-                    val outcome = drainEncoder(codec, sender, encW, encH, codecType, dispInfo.rotation)
-                    val writeErr = sender.failure
-                    if (writeErr != null) {
-                        throw writeErr
+                    val outcome = if (sinkSnapshot != null) {
+                        val ds = DirectVideoSender(sinkSnapshot)
+                        directSender = ds
+                        ds.start()
+                        drainEncoderDirect(codec, ds, encW, encH, codecType)
+                    } else {
+                        val ts = AsyncVideoSender(writer)
+                        tcpSender = ts
+                        ts.start()
+                        val res = drainEncoderTcp(codec, ts, encW, encH, codecType, dispInfo.rotation)
+                        val writeErr = ts.failure
+                        if (writeErr != null) {
+                            throw writeErr
+                        }
+                        res
                     }
                     when (outcome) {
                         DrainOutcome.PRODUCED_FRAMES -> {
@@ -440,7 +492,9 @@ internal class ShellVideoEncoder(
                     }
                 } finally {
                     liveCodec.set(null)
-                    sender?.stop()
+                    directSender?.stop()
+                    tcpSender?.stop()
+                    writer.videoBackpressureActive = false
                     try {
                         mirrorHandle?.release()
                     } catch (_: Throwable) {
@@ -466,7 +520,7 @@ internal class ShellVideoEncoder(
     }
 
     @Throws(IOException::class)
-    private fun drainEncoder(
+    private fun drainEncoderTcp(
         codec: MediaCodec,
         sender: AsyncVideoSender,
         width: Int,
@@ -634,6 +688,187 @@ internal class ShellVideoEncoder(
         return if (sentPicture) DrainOutcome.PRODUCED_FRAMES else DrainOutcome.ENDED_WITHOUT_FRAMES
     }
 
+    private fun drainEncoderDirect(
+        codec: MediaCodec,
+        sender: DirectVideoSender,
+        width: Int,
+        height: Int,
+        codecType: Int,
+    ): DrainOutcome {
+        val info = MediaCodec.BufferInfo()
+        val encodeStartMs = SystemClock.elapsedRealtime()
+        var cachedConfig: ByteArray? = null
+        var sentPicture = false
+        var firstFrameNudgeSent = false
+        var diagFrames = 0L
+        var diagIdrs = 0L
+        var maxCapToDeqUs = -1L
+
+        while (running.get() && !resetPending.get()) {
+            val outIdx = codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
+            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!sentPicture) {
+                    val elapsedMs = SystemClock.elapsedRealtime() - encodeStartMs
+                    val action = evaluateFirstFrameWatchdog(
+                        elapsedMs = elapsedMs,
+                        sentPicture = false,
+                        screenInteractive = ShellServices.isScreenInteractive(0),
+                        nudgeSent = firstFrameNudgeSent,
+                    )
+                    when (action) {
+                        WatchdogAction.NUDGE -> {
+                            firstFrameNudgeSent = true
+                            ShellLog.w("First-frame nudge at ${elapsedMs}ms (0 frames emitted); requesting IDR + userActivity")
+                            requestKeyframe()
+                            ShellServices.userActivity(0, noChangeLights = true)
+                        }
+                        WatchdogAction.RECOVER -> {
+                            return DrainOutcome.FIRST_FRAME_STALLED
+                        }
+                        WatchdogAction.NONE -> Unit
+                    }
+                }
+                continue
+            }
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val outFmt = runCatching { codec.outputFormat }.getOrNull()
+                if (outFmt != null) {
+                    ShellLog.i("Encoder output format: $outFmt")
+                }
+                continue
+            }
+            if (outIdx < 0) {
+                continue
+            }
+
+            try {
+                val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                if (info.size > 0) {
+                    val buf = codec.getOutputBuffer(outIdx)
+                    if (buf != null) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+
+                        if (isConfig && !isKey) {
+                            val cfgBytes = ByteArray(info.size)
+                            buf.get(cfgBytes)
+                            cachedConfig = cfgBytes
+                        } else {
+                            var hasEmbeddedConfig = isConfig
+                            if (!hasEmbeddedConfig) {
+                                hasEmbeddedConfig = containsConfigNal(codecType, buf, info.offset, info.size)
+                            }
+                            if (isConfig) {
+                                val probe = ByteArray(info.size)
+                                buf.position(info.offset)
+                                buf.get(probe)
+                                cachedConfig = extractConfigNals(codecType, probe, info.size) ?: cachedConfig
+                                buf.position(info.offset)
+                                buf.limit(info.offset + info.size)
+                            }
+
+                            var prefix: ByteArray? = null
+                            var outFlags = 0
+                            if (isKey) {
+                                outFlags = outFlags or ShellProtocol.VIDEO_FLAG_KEYFRAME
+                                if (hasEmbeddedConfig) {
+                                    outFlags = outFlags or ShellProtocol.VIDEO_FLAG_CONFIG
+                                } else if (cachedConfig != null) {
+                                    prefix = cachedConfig
+                                    outFlags = outFlags or ShellProtocol.VIDEO_FLAG_CONFIG
+                                }
+                            } else if (hasEmbeddedConfig) {
+                                outFlags = outFlags or ShellProtocol.VIDEO_FLAG_CONFIG
+                            }
+
+                            val prefixLen = prefix?.size ?: 0
+                            val totalLen = prefixLen + info.size
+                            val directBuf = sender.acquireBuffer(totalLen)
+                            directBuf.clear()
+                            if (prefix != null && prefixLen > 0) {
+                                directBuf.put(prefix)
+                            }
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            directBuf.put(buf)
+                            directBuf.flip()
+
+                            val monoNowUs = System.nanoTime() / 1000L
+                            val bootNowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                            val capToDeqUs = computeCaptureToDequeueUs(info.presentationTimeUs, monoNowUs, bootNowUs)
+                            if (capToDeqUs > maxCapToDeqUs) {
+                                maxCapToDeqUs = capToDeqUs
+                            }
+
+                            val ptsUs = if (bootNowUs > lastPtsUs) bootNowUs else lastPtsUs + 1L
+                            lastPtsUs = ptsUs
+                            val frameId = frameCounter.incrementAndGet()
+                            diagFrames++
+                            if (isKey) diagIdrs++
+
+                            val offerRes = sender.offerDetailed(
+                                PendingDirectFrame(
+                                    frameId = frameId,
+                                    ptsUs = ptsUs,
+                                    width = width,
+                                    height = height,
+                                    codec = codecType,
+                                    flags = outFlags,
+                                    buffer = directBuf,
+                                    length = totalLen,
+                                    isKey = isKey,
+                                    captureEncodeUs = if (capToDeqUs > 0L) capToDeqUs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt() else 0,
+                                ),
+                            )
+                            val capMsStr = if (capToDeqUs >= 0L) String.format(Locale.US, "%.2f", capToDeqUs / 1000.0) else "n/a"
+                            if (offerRes.purgedCount > 0) {
+                                ShellLog.w(
+                                    "DirectVideoQueue drop: reason=superseded_by_idr purged=${offerRes.purgedCount} " +
+                                        "totalDrops=${offerRes.totalDrops} fid=$frameId bytes=$totalLen " +
+                                        "qDepth=${offerRes.queueDepth} capToDeqMs=$capMsStr",
+                                )
+                            }
+                            if (offerRes.enqueued) {
+                                sentPicture = true
+                                if (diagFrames == 1L || diagFrames % DIAG_LOG_FRAME_INTERVAL == 0L) {
+                                    val maxCapMsStr = if (maxCapToDeqUs >= 0L) {
+                                        String.format(Locale.US, "%.2f", maxCapToDeqUs / 1000.0)
+                                    } else {
+                                        "n/a"
+                                    }
+                                    ShellLog.i(
+                                        "Video diag (direct-udp): frames=$diagFrames idrs=$diagIdrs qDrops=${offerRes.totalDrops} " +
+                                            "qDepth=${offerRes.queueDepth} lastBytes=$totalLen " +
+                                            "capToDeqMs=$capMsStr maxCapToDeqMs=$maxCapMsStr",
+                                    )
+                                    maxCapToDeqUs = -1L
+                                }
+                            } else {
+                                ShellLog.w(
+                                    "DirectVideoQueue drop: reason=${offerRes.dropReason} totalDrops=${offerRes.totalDrops} " +
+                                        "fid=$frameId key=$isKey bytes=$totalLen qDepth=${offerRes.queueDepth} " +
+                                        "capToDeqMs=$capMsStr",
+                                )
+                                val nowMs = SystemClock.elapsedRealtime()
+                                if (nowMs - lastAutoIdrRequestMs >= AUTO_IDR_COALESCE_MS) {
+                                    lastAutoIdrRequestMs = nowMs
+                                    requestKeyframe()
+                                }
+                            }
+                        }
+                    }
+                }
+                if (isEos) break
+            } finally {
+                codec.releaseOutputBuffer(outIdx, false)
+            }
+        }
+        return if (sentPicture) DrainOutcome.PRODUCED_FRAMES else DrainOutcome.ENDED_WITHOUT_FRAMES
+    }
+
     private fun configureEncoderWithFallbacks(
         codec: MediaCodec,
         codecName: String,
@@ -642,8 +877,9 @@ internal class ShellVideoEncoder(
         height: Int,
         bitrate: Int,
         targetFps: Int,
+        operatingRate: Int,
         lowLatency: Boolean,
-    ) {
+    ): Int {
         try {
             val fullFormat = buildFormat(
                 codecName = codecName,
@@ -652,12 +888,36 @@ internal class ShellVideoEncoder(
                 height = height,
                 bitrate = bitrate,
                 targetFps = targetFps,
+                operatingRate = operatingRate,
                 lowLatency = lowLatency,
                 includeAdvancedKeys = true,
             )
             codec.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return operatingRate
         } catch (firstErr: Throwable) {
-            ShellLog.w("Encoder rejected low-latency keys, retrying safe profile: ${firstErr.message}")
+            if (operatingRate != targetFps) {
+                ShellLog.w("Encoder rejected opRate=$operatingRate, retrying low-latency with opRate=$targetFps: ${firstErr.message}")
+                runCatching { codec.reset() }
+                try {
+                    val targetRateFormat = buildFormat(
+                        codecName = codecName,
+                        mime = mime,
+                        width = width,
+                        height = height,
+                        bitrate = bitrate,
+                        targetFps = targetFps,
+                        operatingRate = targetFps,
+                        lowLatency = lowLatency,
+                        includeAdvancedKeys = true,
+                    )
+                    codec.configure(targetRateFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    return targetFps
+                } catch (secondErr: Throwable) {
+                    ShellLog.w("Encoder rejected low-latency keys, retrying safe profile: ${secondErr.message}")
+                }
+            } else {
+                ShellLog.w("Encoder rejected low-latency keys, retrying safe profile: ${firstErr.message}")
+            }
             runCatching { codec.reset() }
             val safeFormat = buildFormat(
                 codecName = codecName,
@@ -666,10 +926,12 @@ internal class ShellVideoEncoder(
                 height = height,
                 bitrate = bitrate,
                 targetFps = targetFps,
+                operatingRate = targetFps,
                 lowLatency = false,
                 includeAdvancedKeys = false,
             )
             codec.configure(safeFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return targetFps
         }
     }
 
@@ -680,6 +942,7 @@ internal class ShellVideoEncoder(
         height: Int,
         bitrate: Int,
         targetFps: Int,
+        operatingRate: Int,
         lowLatency: Boolean,
         includeAdvancedKeys: Boolean,
     ): MediaFormat {
@@ -701,7 +964,7 @@ internal class ShellVideoEncoder(
             fmt.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
         }
         if (includeAdvancedKeys) {
-            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, targetFps)
+            fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
             if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
@@ -884,8 +1147,11 @@ internal class ShellVideoEncoder(
 
         fun acquireBuffer(minSize: Int): ByteArray = queue.acquireBuffer(minSize)
         fun recycleBuffer(buf: ByteArray) = queue.recycleBuffer(buf)
-        fun offer(frame: PendingVideoFrame): Boolean = queue.offer(frame)
-        fun offerDetailed(frame: PendingVideoFrame): OfferResult = queue.offerDetailed(frame)
+        fun offerDetailed(frame: PendingVideoFrame): OfferResult {
+            val res = queue.offerDetailed(frame)
+            writer.videoBackpressureActive = res.queueDepth >= 1
+            return res
+        }
 
         fun start() {
             val t = Thread({
@@ -909,6 +1175,7 @@ internal class ShellVideoEncoder(
                             )
                         } finally {
                             queue.recycleBuffer(f.data)
+                            writer.videoBackpressureActive = false
                         }
                     }
                 } catch (ioe: IOException) {
@@ -923,11 +1190,156 @@ internal class ShellVideoEncoder(
 
         fun stop() {
             queue.close()
+            writer.videoBackpressureActive = false
             val t = txThread
             txThread = null
             if (t != null && t !== Thread.currentThread()) {
                 t.interrupt()
                 runCatching { t.join(500L) }
+            }
+        }
+    }
+
+    internal data class PendingDirectFrame(
+        val frameId: Int,
+        val ptsUs: Long,
+        val width: Int,
+        val height: Int,
+        val codec: Int,
+        val flags: Int,
+        val buffer: ByteBuffer,
+        val length: Int,
+        val isKey: Boolean,
+        val captureEncodeUs: Int,
+    )
+
+    /**
+     * Bounded 2-slot direct-ByteBuffer async handoff between MediaCodec dequeue and in-process
+     * C17 `nativeHostSendVideoDirect` so encoder drain never blocks on UDP pacing and retains
+     * 0 bytes when stopped.
+     */
+    private class DirectVideoSender(private val sink: DirectVideoSink) {
+        private val maxPending = DIRECT_UDP_QUEUE_SLOTS
+        private val queue = ArrayDeque<PendingDirectFrame>(maxPending + 1)
+        private val bufferPool = ArrayDeque<ByteBuffer>(maxPending + 2)
+        private var awaitingFreshIdr = false
+        private var closed = false
+        private var droppedCounter = 0L
+        private val lock = ReentrantLock()
+        private val notEmpty = lock.newCondition()
+
+        @Volatile
+        private var txThread: Thread? = null
+
+        fun acquireBuffer(minSize: Int): ByteBuffer {
+            lock.withLock {
+                val iter = bufferPool.iterator()
+                while (iter.hasNext()) {
+                    val b = iter.next()
+                    if (b.capacity() >= minSize) {
+                        iter.remove()
+                        b.clear()
+                        return b
+                    }
+                }
+            }
+            return ByteBuffer.allocateDirect(max(minSize, 131072))
+        }
+
+        private fun recycleLocked(buf: ByteBuffer) {
+            if (!closed && buf.capacity() <= 2 * 1024 * 1024 && bufferPool.size < maxPending + 2) {
+                buf.clear()
+                bufferPool.addLast(buf)
+            }
+        }
+
+        fun offerDetailed(frame: PendingDirectFrame): OfferResult {
+            lock.withLock {
+                if (closed) {
+                    droppedCounter++
+                    return OfferResult(false, "queue_closed", 0, droppedCounter, queue.size)
+                }
+                if (frame.isKey) {
+                    var purged = 0
+                    while (queue.isNotEmpty()) {
+                        recycleLocked(queue.removeFirst().buffer)
+                        purged++
+                    }
+                    if (purged > 0) droppedCounter += purged
+                    awaitingFreshIdr = false
+                    queue.addLast(frame)
+                    notEmpty.signalAll()
+                    return OfferResult(true, null, purged, droppedCounter, queue.size)
+                }
+                if (awaitingFreshIdr || queue.size >= maxPending) {
+                    val reason = if (awaitingFreshIdr) "awaiting_idr" else "queue_full"
+                    awaitingFreshIdr = true
+                    droppedCounter++
+                    recycleLocked(frame.buffer)
+                    return OfferResult(false, reason, 0, droppedCounter, queue.size)
+                }
+                queue.addLast(frame)
+                notEmpty.signalAll()
+                return OfferResult(true, null, 0, droppedCounter, queue.size)
+            }
+        }
+
+        fun start() {
+            val t = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+                while (true) {
+                    val f = lock.withLock {
+                        while (!closed && queue.isEmpty()) {
+                            try {
+                                notEmpty.await()
+                            } catch (_: InterruptedException) {
+                                return@Thread
+                            }
+                        }
+                        if (closed && queue.isEmpty()) return@Thread
+                        queue.removeFirst()
+                    }
+                    try {
+                        sink.sendVideoDirect(
+                            directBuf = f.buffer,
+                            offset = 0,
+                            length = f.length,
+                            frameId = f.frameId,
+                            ptsUs = f.ptsUs,
+                            codec = f.codec,
+                            width = f.width,
+                            height = f.height,
+                            flags = f.flags,
+                            captureEncodeUs = f.captureEncodeUs,
+                        )
+                    } catch (t: Throwable) {
+                        ShellLog.w("Direct UDP video send failed: ${t.message}")
+                    } finally {
+                        lock.withLock { recycleLocked(f.buffer) }
+                    }
+                }
+            }, "fc-shell-udpvtx")
+            t.priority = Thread.MAX_PRIORITY
+            txThread = t
+            t.start()
+        }
+
+        fun stop() {
+            lock.withLock {
+                closed = true
+                queue.clear()
+                bufferPool.clear()
+                notEmpty.signalAll()
+            }
+            val t = txThread
+            txThread = null
+            if (t != null && t !== Thread.currentThread()) {
+                t.interrupt()
+                runCatching { t.join(500L) }
+            }
+            lock.withLock {
+                queue.clear()
+                bufferPool.clear()
             }
         }
     }
@@ -941,6 +1353,7 @@ internal class ShellVideoEncoder(
         const val MIN_TARGET_FPS = 15
         const val MAX_TARGET_FPS = 240
         internal const val MAX_PENDING_VIDEO_FRAMES = 4
+        internal const val DIRECT_UDP_QUEUE_SLOTS = 2
         internal const val FIRST_FRAME_NUDGE_MS = 600L
         internal const val FIRST_FRAME_WATCHDOG_MS = 1_200L
         internal const val MAX_FIRST_FRAME_RECOVERIES = 2
@@ -1029,6 +1442,13 @@ internal class ShellVideoEncoder(
             if (!usedRefreshConfig) return false
             if (targetFps <= 60) return true
             return recoveryAttempt >= 2
+        }
+
+        internal fun selectOperatingRate(targetFps: Int, hwMaxFps: Double): Int {
+            val safeTarget = targetFps.coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
+            if (hwMaxFps <= 0.0) return safeTarget
+            val hwFloor = floor(hwMaxFps).toInt().coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
+            return max(safeTarget, hwFloor)
         }
 
         /**
@@ -1211,6 +1631,34 @@ internal class ShellVideoEncoder(
                     }
                     if (nalStart in (offset + 1) until end) {
                         val b0 = data[nalStart].toInt() and 0xFF
+                        if (codecType == ShellProtocol.CODEC_HEVC) {
+                            val nalType = (b0 shr 1) and 0x3F
+                            if (nalType == 32 || nalType == 33) return true
+                        } else {
+                            val nalType = b0 and 0x1F
+                            if (nalType == 7) return true
+                        }
+                        i = nalStart + 1
+                        continue
+                    }
+                }
+                i++
+            }
+            return false
+        }
+
+        internal fun containsConfigNal(codecType: Int, buf: ByteBuffer, offset: Int, len: Int): Boolean {
+            val end = offset + len
+            var i = offset
+            while (i + 3 < end) {
+                if (buf.get(i) == 0.toByte() && buf.get(i + 1) == 0.toByte()) {
+                    val nalStart = when {
+                        buf.get(i + 2) == 1.toByte() -> i + 3
+                        i + 3 < end && buf.get(i + 2) == 0.toByte() && buf.get(i + 3) == 1.toByte() -> i + 4
+                        else -> -1
+                    }
+                    if (nalStart in (offset + 1) until end) {
+                        val b0 = buf.get(nalStart).toInt() and 0xFF
                         if (codecType == ShellProtocol.CODEC_HEVC) {
                             val nalType = (b0 shr 1) and 0x3F
                             if (nalType == 32 || nalType == 33) return true

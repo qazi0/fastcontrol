@@ -311,6 +311,7 @@ bool fc_mac_viewer_is_window_open(void);
 void fc_mac_viewer_set_cursor_highlight(bool enabled);
 void fc_mac_viewer_set_sync_clipboard(bool enabled);
 void fc_mac_viewer_set_stream_audio(bool enabled);
+void fc_mac_viewer_set_stream_audio_android(bool enabled);
 bool fc_mac_viewer_selftest_perf_guards(void);
 
 /* Pure audio jitter/reorder buffer test interface (backed by FcMacAudioPlayer's DSP core). */

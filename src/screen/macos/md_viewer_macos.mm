@@ -2193,10 +2193,37 @@ enum FcViewerResMode : NSInteger {
 };
 
 @class FcScreenViewerController;
+@class FcAndroidNavButton;
 
-static const CGFloat kFcAndroidHeaderH = 48.0;
-static const CGFloat kFcAndroidDockH   = 52.0;
-static const CGFloat kFcAndroidChromeH = 100.0;
+static const CGFloat kFcAndroidHeaderH       = 48.0;
+static const CGFloat kFcAndroidDockH         = 52.0;
+static const CGFloat kFcAndroidChromeH       = 100.0;
+static const CGFloat kFcAndroidNavBtnW       = 44.0;
+static const CGFloat kFcAndroidNavBtnH       = 36.0;
+static const CGFloat kFcAndroidNavGap        = 12.0;
+static const CGFloat kFcAndroidNavGroupW     = 156.0; /* 3 * 44 + 2 * 12 */
+static const CGFloat kFcAndroidDockPadX      = 12.0;
+static const CGFloat kFcAndroidDockGap       = 8.0;
+static const CGFloat kFcAndroidScreenOffMinW = 380.0;
+
+static void fc_android_dock_layout(CGFloat w,
+                                   CGFloat screen_off_w,
+                                   CGFloat phone_w,
+                                   CGFloat *out_nav_x,
+                                   CGFloat *out_phone_x,
+                                   BOOL *out_show_screen_off) {
+    CGFloat phone_x = w - kFcAndroidDockPadX - phone_w;
+    CGFloat nav_x = std::round((w - kFcAndroidNavGroupW) * 0.5);
+    CGFloat nav_max_right = phone_x - kFcAndroidDockGap;
+    if (nav_x + kFcAndroidNavGroupW > nav_max_right) {
+        nav_x = std::max(kFcAndroidDockPadX, nav_max_right - kFcAndroidNavGroupW);
+    }
+    BOOL show_screen_off = (w >= kFcAndroidScreenOffMinW) &&
+                           ((kFcAndroidDockPadX + screen_off_w + kFcAndroidDockGap) <= nav_x);
+    if (out_nav_x) *out_nav_x = nav_x;
+    if (out_phone_x) *out_phone_x = phone_x;
+    if (out_show_screen_off) *out_show_screen_off = show_screen_off;
+}
 
 @interface FcDraggableHeaderView : NSView
 @end
@@ -2254,9 +2281,9 @@ static const CGFloat kFcAndroidChromeH = 100.0;
     NSView *_statusDot;
     NSTextField *_hostLabel;
     NSTextField *_statsLabel;
-    NSButton *_backBtn;
-    NSButton *_homeBtn;
-    NSButton *_recentsBtn;
+    FcAndroidNavButton *_backBtn;
+    FcAndroidNavButton *_homeBtn;
+    FcAndroidNavButton *_recentsBtn;
     NSButton *_screenOffBtn;
     NSButton *_phoneMenuBtn;
     NSButton *_streamMenuBtn;
@@ -2640,6 +2667,162 @@ static void ui_viewer_on_android_state(void *ctx,
                                        uint8_t capture_mode,
                                        bool locked);
 
+enum FcAndroidNavGlyph : NSInteger {
+    FC_ANDROID_NAV_BACK    = 0,
+    FC_ANDROID_NAV_HOME    = 1,
+    FC_ANDROID_NAV_RECENTS = 2,
+};
+
+static NSImage *make_android_nav_icon(FcAndroidNavGlyph glyph) {
+    const NSSize sz = NSMakeSize(18.0, 18.0);
+    NSImage *img = [NSImage imageWithSize:sz flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        (void)dstRect;
+        NSColor *ink = fc_rgb(237, 237, 237, 1.0);
+        [ink setStroke];
+
+        NSBezierPath *path = nil;
+        switch (glyph) {
+            case FC_ANDROID_NAV_BACK: {
+                /* Classic Android left-pointing triangle outline (~12.4x14.0 pt outer ink). */
+                path = [NSBezierPath bezierPath];
+                [path moveToPoint:NSMakePoint(2.85, 9.0)];
+                [path lineToPoint:NSMakePoint(13.45, 15.1)];
+                [path lineToPoint:NSMakePoint(13.45, 2.9)];
+                [path closePath];
+                break;
+            }
+            case FC_ANDROID_NAV_HOME: {
+                /* Classic Android circle outline (14.0 pt outer diameter, 12.25 pt centerline). */
+                path = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(2.875, 2.875, 12.25, 12.25)];
+                break;
+            }
+            case FC_ANDROID_NAV_RECENTS: {
+                /* Classic Android rounded-square outline (13.0x13.0 pt outer ink, ~2.5 pt outer radius). */
+                path = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(3.375, 3.375, 11.25, 11.25)
+                                                       xRadius:1.75
+                                                       yRadius:1.75];
+                break;
+            }
+        }
+        if (path) {
+            path.lineWidth = 1.75;
+            path.lineCapStyle = NSLineCapStyleRound;
+            path.lineJoinStyle = NSLineJoinStyleRound;
+            [path stroke];
+        }
+        return YES;
+    }];
+    [img setTemplate:NO];
+    return img;
+}
+
+@interface FcAndroidNavButton : NSButton {
+    NSTrackingArea *_hoverArea;
+    BOOL _hovered;
+    BOOL _pressed;
+}
+- (void)updateSurfaceColorAnimated:(BOOL)animated;
+@end
+
+@implementation FcAndroidNavButton
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.bordered = NO;
+        self.title = @"";
+        self.imagePosition = NSImageOnly;
+        self.imageScaling = NSImageScaleNone;
+        [self setButtonType:NSButtonTypeMomentaryChange];
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 10.0;
+        self.layer.borderWidth = 0.0;
+        self.layer.backgroundColor = fc_rgb(0, 0, 0, 0.0).CGColor;
+    }
+    return self;
+}
+
+- (void)updateSurfaceColorAnimated:(BOOL)animated {
+    CGColorRef bg = fc_rgb(0, 0, 0, 0.0).CGColor;
+    if (_pressed) {
+        bg = fc_rgb(38, 38, 38, 1.0).CGColor; /* #262626 high */
+    } else if (_hovered) {
+        bg = fc_rgb(27, 27, 27, 1.0).CGColor; /* #1b1b1b raised */
+    }
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:(animated && !_pressed) ? 0.10 : 0.0];
+    self.layer.backgroundColor = bg;
+    [CATransaction commit];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_hoverArea) {
+        [self removeTrackingArea:_hoverArea];
+        _hoverArea = nil;
+    }
+    _hoverArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                              options:(NSTrackingMouseEnteredAndExited |
+                                                       NSTrackingActiveAlways |
+                                                       NSTrackingInVisibleRect)
+                                                owner:self
+                                             userInfo:nil];
+    [self addTrackingArea:_hoverArea];
+}
+
+- (void)mouseEntered:(NSEvent *)event {
+    [super mouseEntered:event];
+    _hovered = YES;
+    [self updateSurfaceColorAnimated:YES];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    [super mouseExited:event];
+    _hovered = NO;
+    [self updateSurfaceColorAnimated:YES];
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    _pressed = YES;
+    [self updateSurfaceColorAnimated:NO];
+    [super mouseDown:event];
+    _pressed = NO;
+    if (self.window) {
+        NSPoint pt = [self convertPoint:[self.window mouseLocationOutsideOfEventStream] fromView:nil];
+        _hovered = NSPointInRect(pt, self.bounds);
+    } else {
+        _hovered = NO;
+    }
+    [self updateSurfaceColorAnimated:YES];
+}
+
+- (void)viewWillMoveToWindow:(NSWindow *)newWindow {
+    [super viewWillMoveToWindow:newWindow];
+    if (!newWindow) {
+        _hovered = NO;
+        _pressed = NO;
+        [self updateSurfaceColorAnimated:NO];
+    }
+}
+
+@end
+
+static FcAndroidNavButton *make_android_nav_btn(FcAndroidNavGlyph glyph,
+                                                NSString *label,
+                                                id target,
+                                                SEL action) {
+    FcAndroidNavButton *b = [[FcAndroidNavButton alloc]
+        initWithFrame:NSMakeRect(0.0, 0.0, kFcAndroidNavBtnW, kFcAndroidNavBtnH)];
+    NSImage *icon = make_android_nav_icon(glyph);
+    b.image = icon;
+    b.alternateImage = icon;
+    b.target = target;
+    b.action = action;
+    b.toolTip = label;
+    b.accessibilityLabel = label;
+    return b;
+}
+
 static void style_toolbar_btn(NSButton *b, NSString *title, BOOL danger, CGFloat height) {
     b.title = title;
     b.layer.backgroundColor = danger ? fc_rgb(184, 50, 61, 0.22).CGColor : fc_rgb(27, 27, 27, 1.0).CGColor;
@@ -2824,9 +3007,6 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 
         style_toolbar_btn(_disconnectBtn, @"Close", YES, 32.0);
         style_toolbar_btn(_streamMenuBtn, @"Stream", NO, 32.0);
-        style_toolbar_btn(_backBtn, @"Back", NO, 36.0);
-        style_toolbar_btn(_homeBtn, @"Home", NO, 36.0);
-        style_toolbar_btn(_recentsBtn, @"Recents", NO, 36.0);
         style_toolbar_btn(_phoneMenuBtn, @"Phone", NO, 36.0);
         NSRect sf = _screenOffBtn.frame;
         sf.size.height = 36.0;
@@ -2982,17 +3162,14 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _statsLabel.lineBreakMode = NSLineBreakByClipping;
     [_toolbarPill addSubview:_statsLabel];
 
-    _backBtn = make_toolbar_btn(@"Back", self, @selector(onAndroidBack:), NO);
-    _backBtn.toolTip = @"Android Back";
-    [_toolbarPill addSubview:_backBtn];
+    _backBtn = make_android_nav_btn(FC_ANDROID_NAV_BACK, @"Back", self, @selector(onAndroidBack:));
+    [_androidDockBar addSubview:_backBtn];
 
-    _homeBtn = make_toolbar_btn(@"Home", self, @selector(onAndroidHome:), NO);
-    _homeBtn.toolTip = @"Android Home";
-    [_toolbarPill addSubview:_homeBtn];
+    _homeBtn = make_android_nav_btn(FC_ANDROID_NAV_HOME, @"Home", self, @selector(onAndroidHome:));
+    [_androidDockBar addSubview:_homeBtn];
 
-    _recentsBtn = make_toolbar_btn(@"Recents", self, @selector(onAndroidRecents:), NO);
-    _recentsBtn.toolTip = @"Android Recents";
-    [_toolbarPill addSubview:_recentsBtn];
+    _recentsBtn = make_android_nav_btn(FC_ANDROID_NAV_RECENTS, @"Recents", self, @selector(onAndroidRecents:));
+    [_androidDockBar addSubview:_recentsBtn];
 
     _screenOffBtn = make_toolbar_btn(@"Screen Off", self, @selector(onAndroidToggleScreenOff:), NO);
     style_toggle_btn(_screenOffBtn, @"Screen Off", NO);
@@ -3094,50 +3271,42 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                                           hostW, _hostLabel.frame.size.height);
         }
 
-        /* Band 3: Bottom Android Control Dock (52 px, 12 px outer padding, 8 px gaps, 36 px buttons). */
+        /* Band 3: Bottom Android Navigation Dock (52 px, #131313 surface, 1 px #1f1f1f top hairline).
+         * Classic 3-button vector Android nav icons (Back, Home, Recents: 44x36 pt, 12 pt gap = 156 pt)
+         * sit dead-center horizontally, with Screen Off on the left (>= 380 pt) and Phone on the right. */
         _backBtn.hidden = NO;
         _homeBtn.hidden = NO;
         _recentsBtn.hidden = NO;
         _phoneMenuBtn.hidden = NO;
-        _screenOffBtn.hidden = NO;
         _audioBtn.hidden = YES;
         _fullScreenBtn.hidden = YES;
         _shortcutBtn.hidden = YES;
         _swapBtn.hidden = YES;
 
-        NSArray<NSButton *> *leftBtns = @[_backBtn, _homeBtn, _recentsBtn];
-        NSArray<NSButton *> *rightBtns = @[_screenOffBtn, _phoneMenuBtn];
-        auto btnWidth = [](NSButton *b) -> CGFloat {
+        auto dockTextBtnWidth = [](NSButton *b) -> CGFloat {
             [b sizeToFit];
-            return std::max((CGFloat)48.0, b.frame.size.width + 24.0);
+            return std::max((CGFloat)56.0, b.frame.size.width + 24.0);
         };
-        CGFloat bwBack = btnWidth(_backBtn);
-        CGFloat bwHome = btnWidth(_homeBtn);
-        CGFloat bwRecents = btnWidth(_recentsBtn);
-        CGFloat bwScreenOff = btnWidth(_screenOffBtn);
-        CGFloat bwPhone = btnWidth(_phoneMenuBtn);
+        CGFloat bwScreenOff = dockTextBtnWidth(_screenOffBtn);
+        CGFloat bwPhone = dockTextBtnWidth(_phoneMenuBtn);
 
-        CGFloat innerW = std::max((CGFloat)0.0, w - padX * 2.0);
-        CGFloat allFiveW = bwBack + bwHome + bwRecents + bwScreenOff + bwPhone + gap * 4.0;
-        if (allFiveW > innerW) {
-            _screenOffBtn.hidden = YES;
-            bwScreenOff = 0.0;
-        }
+        CGFloat navStartX = 0.0;
+        CGFloat phoneX = 0.0;
+        BOOL showScreenOff = NO;
+        fc_android_dock_layout(w, bwScreenOff, bwPhone, &navStartX, &phoneX, &showScreenOff);
 
-        CGFloat dx = padX;
-        CGFloat leftWidths[3] = {bwBack, bwHome, bwRecents};
-        for (NSUInteger i = 0; i < leftBtns.count; ++i) {
-            leftBtns[i].frame = NSMakeRect(dx, 8.0, leftWidths[i], 36.0);
-            dx += leftWidths[i] + gap;
-        }
+        const CGFloat dockBtnY = 8.0;
+        _backBtn.frame = NSMakeRect(navStartX, dockBtnY, kFcAndroidNavBtnW, kFcAndroidNavBtnH);
+        _homeBtn.frame = NSMakeRect(navStartX + kFcAndroidNavBtnW + kFcAndroidNavGap,
+                                    dockBtnY, kFcAndroidNavBtnW, kFcAndroidNavBtnH);
+        _recentsBtn.frame = NSMakeRect(navStartX + (kFcAndroidNavBtnW + kFcAndroidNavGap) * 2.0,
+                                       dockBtnY, kFcAndroidNavBtnW, kFcAndroidNavBtnH);
 
-        CGFloat rx = w - padX - bwPhone;
-        _phoneMenuBtn.frame = NSMakeRect(rx, 8.0, bwPhone, 36.0);
-        if (!_screenOffBtn.hidden) {
-            rx -= gap + bwScreenOff;
-            _screenOffBtn.frame = NSMakeRect(rx, 8.0, bwScreenOff, 36.0);
+        _phoneMenuBtn.frame = NSMakeRect(phoneX, dockBtnY, bwPhone, kFcAndroidNavBtnH);
+        _screenOffBtn.hidden = !showScreenOff;
+        if (showScreenOff) {
+            _screenOffBtn.frame = NSMakeRect(kFcAndroidDockPadX, dockBtnY, bwScreenOff, kFcAndroidNavBtnH);
         }
-        (void)rightBtns;
         return;
     }
 
@@ -4592,6 +4761,11 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     (void)sender;
     bool next = !_streamAudio.load(std::memory_order_acquire);
     [self setStreamAudioEnabled:next ? YES : NO];
+    BOOL isAndroid = _isAndroidHost.load(std::memory_order_relaxed) ? YES : NO;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:@"FcViewerAudioPrefChangedNotification"
+                      object:nil
+                    userInfo:@{ @"isAndroid" : @(isAndroid), @"enabled" : @(next ? YES : NO) }];
 }
 
 - (void)onToggleSwapCmdCtrl:(id)sender {
@@ -5108,7 +5282,17 @@ void fc_mac_viewer_set_sync_clipboard(bool enabled) {
 
 void fc_mac_viewer_set_stream_audio(bool enabled) {
     for (FcScreenViewerController *v in fc_active_viewers().allValues) {
-        [v setStreamAudioEnabled:enabled ? YES : NO];
+        if (![v isAndroidHost]) {
+            [v setStreamAudioEnabled:enabled ? YES : NO];
+        }
+    }
+}
+
+void fc_mac_viewer_set_stream_audio_android(bool enabled) {
+    for (FcScreenViewerController *v in fc_active_viewers().allValues) {
+        if ([v isAndroidHost]) {
+            [v setStreamAudioEnabled:enabled ? YES : NO];
+        }
     }
 }
 
@@ -5215,6 +5399,72 @@ bool fc_mac_viewer_selftest_perf_guards(void) {
         int32_t nx = -1, ny = -1;
         bool inside = fc_macos_viewer_map_point(rx + rw * 0.5, ry + rh * 0.5, rx, ry, rw, rh, &nx, &ny);
         if (!inside || nx < 32000 || nx > 33500 || ny < 32000 || ny > 33500) {
+            return false;
+        }
+
+        /* 5. Android vector 3-button nav icons + dead-center dock layout invariants. */
+        const FcAndroidNavGlyph kGlyphs[3] = {
+            FC_ANDROID_NAV_BACK, FC_ANDROID_NAV_HOME, FC_ANDROID_NAV_RECENTS
+        };
+        for (int gi = 0; gi < 3; ++gi) {
+            NSImage *icon = make_android_nav_icon(kGlyphs[gi]);
+            if (!icon || icon.size.width != 18.0 || icon.size.height != 18.0) {
+                return false;
+            }
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+                initWithBitmapDataPlanes:NULL
+                              pixelsWide:36
+                              pixelsHigh:36
+                           bitsPerSample:8
+                         samplesPerPixel:4
+                                hasAlpha:YES
+                                isPlanar:NO
+                          colorSpaceName:NSCalibratedRGBColorSpace
+                             bytesPerRow:0
+                            bitsPerPixel:0];
+            if (!rep) return false;
+            NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            if (!ctx) return false;
+            [NSGraphicsContext saveGraphicsState];
+            [NSGraphicsContext setCurrentContext:ctx];
+            [icon drawInRect:NSMakeRect(0.0, 0.0, 36.0, 36.0)
+                    fromRect:NSZeroRect
+                   operation:NSCompositingOperationSourceOver
+                    fraction:1.0];
+            [NSGraphicsContext restoreGraphicsState];
+            const uint8_t *px = rep.bitmapData;
+            int lit_pixels = 0;
+            if (px) {
+                const NSInteger stride = rep.bytesPerRow;
+                for (NSInteger py = 0; py < 36; ++py) {
+                    for (NSInteger pxx = 0; pxx < 36; ++pxx) {
+                        if (px[py * stride + pxx * 4 + 3] > 200u) lit_pixels++;
+                    }
+                }
+            }
+            if (lit_pixels < 40) return false;
+        }
+
+        CGFloat navX = 0.0, phoneX = 0.0;
+        BOOL showScreenOff = NO;
+        /* Default 392 pt width: dead-center 156 pt nav group + Screen Off left + Phone right, zero overlap. */
+        fc_android_dock_layout(392.0, 86.0, 64.0, &navX, &phoneX, &showScreenOff);
+        if (!showScreenOff || navX != 118.0 || phoneX != 316.0 ||
+            (kFcAndroidDockPadX + 86.0 + kFcAndroidDockGap) > navX ||
+            (navX + kFcAndroidNavGroupW + kFcAndroidDockGap) > phoneX) {
+            return false;
+        }
+        /* Threshold 380 pt width: still fits cleanly with zero overlap. */
+        fc_android_dock_layout(380.0, 86.0, 64.0, &navX, &phoneX, &showScreenOff);
+        if (!showScreenOff || navX != 112.0 || phoneX != 304.0 ||
+            (kFcAndroidDockPadX + 86.0 + kFcAndroidDockGap) > navX ||
+            (navX + kFcAndroidNavGroupW + kFcAndroidDockGap) > phoneX) {
+            return false;
+        }
+        /* Narrow 360 pt minSize: Screen Off tucks into Phone menu, nav group stays dead-center. */
+        fc_android_dock_layout(360.0, 86.0, 64.0, &navX, &phoneX, &showScreenOff);
+        if (showScreenOff || navX != 102.0 || phoneX != 284.0 ||
+            (navX + kFcAndroidNavGroupW + kFcAndroidDockGap) > phoneX) {
             return false;
         }
         return true;

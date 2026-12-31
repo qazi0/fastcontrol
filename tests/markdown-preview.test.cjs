@@ -209,9 +209,9 @@ test("renderPreviewInline() and stripInlineMarkdown() handle bold, truncation, c
   assert.doesNotMatch(stripCodeTags(reason2), /\*\*/);
 });
 
-test("version constants sync to 0.8.3 and Settings About section follows DESIGN.md", () => {
-  assert.match(typesSource, /#define RELAY_VERSION_STR "0\.8\.3"/);
-  assert.match(cmakeSource, /project\(fastcontrol VERSION 0\.8\.3 LANGUAGES C\)/);
+test("version constants sync to 0.8.4 and Settings About section follows DESIGN.md", () => {
+  assert.match(typesSource, /#define RELAY_VERSION_STR "0\.8\.4"/);
+  assert.match(cmakeSource, /project\(fastcontrol VERSION 0\.8\.4 LANGUAGES C\)/);
 
   const renderMacs = (nativeBridge) => {
     const ctx = vm.createContext({
@@ -250,15 +250,15 @@ test("version constants sync to 0.8.3 and Settings About section follows DESIGN.
   // Fallback when running in web browser (Native === null).
   const webHtml = renderMacs(null);
   assert.match(webHtml, /<h3>About<\/h3>/);
-  assert.match(webHtml, /FastControl<span class="d">v0\.8\.3<\/span>/);
+  assert.match(webHtml, /FastControl<span class="d">v0\.8\.4<\/span>/);
   assert.match(webHtml, /<a class="mi about-link" href="https:\/\/github\.com\/qazi0\/fastcontrol" target="_blank" rel="noopener noreferrer">[\s\S]*GitHub<span class="d">github\.com\/qazi0\/fastcontrol<\/span>[\s\S]*<\/a>/);
 
   // Dynamic Native.appVersion() normalized to single v prefix.
-  const nativeHtml = renderMacs({ appVersion: () => "0.8.3" });
-  assert.match(nativeHtml, /FastControl<span class="d">v0\.8\.3<\/span>/);
-  const prefixedHtml = renderMacs({ appVersion: () => "v0.8.3" });
-  assert.match(prefixedHtml, /FastControl<span class="d">v0\.8\.3<\/span>/);
-  assert.doesNotMatch(prefixedHtml, /vv0\.8\.3/);
+  const nativeHtml = renderMacs({ appVersion: () => "0.8.4" });
+  assert.match(nativeHtml, /FastControl<span class="d">v0\.8\.4<\/span>/);
+  const prefixedHtml = renderMacs({ appVersion: () => "v0.8.4" });
+  assert.match(prefixedHtml, /FastControl<span class="d">v0\.8\.4<\/span>/);
+  assert.doesNotMatch(prefixedHtml, /vv0\.8\.4/);
 
   // Guardrails: Ubuntu ships only 400, 500, 700 (never 600 or 650), zero em/en dashes.
   assert.doesNotMatch(styleSource, /font-weight:\s*(?:600|650)\b/);

@@ -46,6 +46,7 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -142,6 +143,7 @@ class AndroidHostService : Service() {
     @Volatile private var httpServer: HostHttpServer? = null
 
     private val backendLock = Any()
+    private val udpPlaneLock = Any()
     @Volatile private var turboBackend: TurboShellHostBackend? = null
     @Volatile private var tier2Backend: Tier2MediaProjectionBackend? = null
     @Volatile private var activeBackend: HostCaptureBackend? = null
@@ -155,6 +157,11 @@ class AndroidHostService : Service() {
     @Volatile private var peerName = ""
     @Volatile private var peerIp = ""
     @Volatile private var turboAvailable = false
+    @Volatile private var turboSupportsInprocessUdp = false
+    @Volatile private var directUdpActive = false
+    @Volatile private var directUdpClient: ShellDaemonClient? = null
+    @Volatile private var directUdpBoundPort = 0
+    @Volatile private var directUdpLastState: ShellUdpState? = null
     @Volatile private var turboMaxFps = 120
     @Volatile private var turboHevcSupported = true
     @Volatile private var displayWidth = 1080
@@ -468,6 +475,9 @@ class AndroidHostService : Service() {
         override fun isTlsEnabled(): Boolean = settings.useTls
         override fun getHttpPort(): Int = httpServer?.boundPort?.takeIf { it > 0 } ?: settings.httpPort
         override fun getUdpPort(): Int {
+            if (directUdpActive) {
+                return directUdpBoundPort.takeIf { it > 0 } ?: settings.udpPort
+            }
             val h = nativeHostHandle
             val bound = if (h != 0L) ScreenHostNative.nativeHostGetBoundPort(h) else 0
             return if (bound > 0) bound else settings.udpPort
@@ -499,6 +509,21 @@ class AndroidHostService : Service() {
             handleBootstrapRequest(body)
 
         override fun handleScreenSessionDelete(): JSONObject {
+            if (directUdpActive) {
+                worker.execute {
+                    directUdpClient?.disconnectDirectUdpPeer()
+                    peerConnected = false
+                    peerName = ""
+                    peerIp = ""
+                    screenOff = false
+                    directUdpLastState = null
+                    releaseStreamingLocks()
+                    publishUiState()
+                    updateNotification()
+                    httpServer?.bumpAndBroadcastControlPanel()
+                }
+                return JSONObject().put("ok", true).put("streaming", false)
+            }
             val h = nativeHostHandle
             if (h != 0L) {
                 ScreenHostNative.nativeHostDisconnectPeer(h)
@@ -522,8 +547,13 @@ class AndroidHostService : Service() {
             if (pkBytes.size != 32) {
                 return HostHttpActionResult(400, JSONObject().put("ok", false).put("error", "invalid key length"))
             }
-            val h = nativeHostHandle
-            val rc = if (h != 0L) ScreenHostNative.nativeHostRevokeDevice(h, pkBytes) else MD_ERR_INVALID_ARG
+            val rc = if (directUdpActive) {
+                val ack = directUdpClient?.removeDirectUdpClient(pkBytes)
+                if (ack != null && ack.ok) ack.value.toInt() else MD_ERR_INVALID_ARG
+            } else {
+                val h = nativeHostHandle
+                if (h != 0L) ScreenHostNative.nativeHostRevokeDevice(h, pkBytes) else MD_ERR_INVALID_ARG
+            }
             val removed = store.revokePairedClient(clientX25519PkB64)
             publishUiState()
             return if (rc == MD_OK || removed) {
@@ -596,7 +626,10 @@ class AndroidHostService : Service() {
             worker.execute { startHostStack() }
         } else if (action == ACTION_START || action == ACTION_REFRESH) {
             worker.execute {
-                probeTurboStatus()
+                if (!directUdpActive) {
+                    probeTurboStatus()
+                    ensureUdpPlaneUpgradedIfAvailableOnWorker()
+                }
                 if (action == ACTION_REFRESH) {
                     refreshTlsAndDiscoveryIfNeeded()
                 }
@@ -620,19 +653,19 @@ class AndroidHostService : Service() {
         httpServer?.stop()
         httpServer = null
 
+        // Stop and drain worker/input executors BEFORE tearing down native & direct UDP handles
+        // so no concurrent startHostStack / upgrade / disconnect task can recreate UDP :47910.
+        worker.shutdownNow()
+        inputExecutor.shutdownNow()
+        runCatching { worker.awaitTermination(800L, TimeUnit.MILLISECONDS) }
+
         synchronized(backendLock) {
             stopCaptureBackendLocked()
         }
+        stopDirectUdpBlockingForDestroy()
         inputCoalescer.clear()
         releaseStreamingLocks()
-        val h = nativeHostHandle
-        nativeHostHandle = 0L
-        if (h != 0L) {
-            ScreenHostNative.nativeHostStop(h)
-            ScreenHostNative.nativeHostDestroy(h)
-        }
-        worker.shutdownNow()
-        inputExecutor.shutdownNow()
+        stopAndDestroyInAppNativeHostLocked()
         peerConnected = false
         peerName = ""
         peerIp = ""
@@ -648,46 +681,35 @@ class AndroidHostService : Service() {
             bearerToken = store.loadOrCreateBearerToken()
             probeTurboStatus()
 
-            // 1. Initialize C17 screen_core host UDP transport.
+            // 1. Derive host UDP public keys and bring up the UDP data plane:
+            //    prefer UID-2000 in-process native UDP host (100% OLAF-immune, zero loopback TCP hop),
+            //    falling back seamlessly to in-app ScreenHostNative when Turbo is unavailable.
             ScreenHostNative.ensureLoaded()
             val seeds = store.loadOrCreateUdpIdentitySeeds()
-            val pubKeys = ScreenNative.nativeIdentityPublicKeys(seeds)
-            if (pubKeys == null || pubKeys.size < 64) {
-                throw IllegalStateException("Unable to derive host UDP public keys")
-            }
-            hostX25519PkB64 = Base64.getUrlEncoder().withoutPadding()
-                .encodeToString(pubKeys.copyOfRange(0, 32))
-            hostEd25519PkB64 = Base64.getUrlEncoder().withoutPadding()
-                .encodeToString(pubKeys.copyOfRange(32, 64))
-
-            val handle = ScreenHostNative.nativeHostCreate(
-                seed64 = seeds,
-                listenPort = settings.udpPort,
-                hostName = settings.hostName,
-                listener = nativeListener,
-            )
-            if (handle == 0L) {
-                throw IllegalStateException("nativeHostCreate failed")
-            }
-            nativeHostHandle = handle
-
-            // Restore previously paired Mac/desktop clients so 0-RTT resume works across reboots.
-            for (client in store.loadPairedClients()) {
-                runCatching {
-                    ScreenHostNative.nativeHostRegisterDevice(
-                        handle = handle,
-                        x25519Pk = client.x25519Bytes(),
-                        ed25519Pk = client.ed25519Bytes(),
-                        deviceName = client.deviceName,
-                    )
+            try {
+                val pubKeys = ScreenNative.nativeIdentityPublicKeys(seeds)
+                if (pubKeys == null || pubKeys.size < 64) {
+                    throw IllegalStateException("Unable to derive host UDP public keys")
                 }
-            }
+                hostX25519PkB64 = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(pubKeys.copyOfRange(0, 32))
+                hostEd25519PkB64 = Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(pubKeys.copyOfRange(32, 64))
 
-            val startRc = ScreenHostNative.nativeHostStart(handle)
-            if (startRc != MD_OK) {
-                throw IllegalStateException("nativeHostStart failed ($startRc)")
+                val initialBudget = queryWifiLinkBudgetSnapshot()
+                activeWifiBudget = initialBudget
+
+                val activatedDirect = if (turboAvailable && turboSupportsInprocessUdp) {
+                    tryActivateDirectUdpOnWorker(seeds, initialBudget)
+                } else {
+                    false
+                }
+                if (!activatedDirect) {
+                    startInAppNativeHostLocked(seeds, initialBudget)
+                }
+            } finally {
+                seeds.fill(0)
             }
-            refreshWifiLinkBudgetAndApplyNative()
 
             // 2. Start HTTP/HTTPS + RFC 6455 /ws server.
             val sslCtx = if (settings.useTls) {
@@ -706,8 +728,7 @@ class AndroidHostService : Service() {
             httpServer = server
 
             // 3. Advertise `_fastcontrol._tcp.` via mDNS.
-            val actualUdp = ScreenHostNative.nativeHostGetBoundPort(handle).takeIf { it > 0 }
-                ?: settings.udpPort
+            val actualUdp = httpDelegate.getUdpPort()
             nsdAdvertiser.start(
                 HostNsdAdvertiser.AdvertiseConfig(
                     hostName = settings.hostName,
@@ -788,23 +809,339 @@ class AndroidHostService : Service() {
         httpServer?.bumpAndBroadcastControlPanel()
     }
 
-    private fun refreshWifiLinkBudgetAndApplyNative(): WifiLinkBudget {
+    private fun startInAppNativeHostLocked(seeds: ByteArray, budget: WifiLinkBudget) {
+        synchronized(udpPlaneLock) {
+            if (!running.get()) return
+            stopAndDestroyInAppNativeHostLocked()
+            val handle = ScreenHostNative.nativeHostCreate(
+                seed64 = seeds,
+                listenPort = settings.udpPort,
+                hostName = settings.hostName,
+                listener = nativeListener,
+            )
+            if (handle == 0L) {
+                throw IllegalStateException("nativeHostCreate failed")
+            }
+            if (!running.get()) {
+                ScreenHostNative.nativeHostStop(handle)
+                ScreenHostNative.nativeHostDestroy(handle)
+                return
+            }
+            nativeHostHandle = handle
+            for (client in store.loadPairedClients()) {
+                runCatching {
+                    ScreenHostNative.nativeHostRegisterDevice(
+                        handle = handle,
+                        x25519Pk = client.x25519Bytes(),
+                        ed25519Pk = client.ed25519Bytes(),
+                        deviceName = client.deviceName,
+                    )
+                }
+            }
+            val startRc = ScreenHostNative.nativeHostStart(handle)
+            if (startRc != MD_OK || !running.get()) {
+                stopAndDestroyInAppNativeHostLocked()
+                if (startRc != MD_OK) {
+                    throw IllegalStateException("nativeHostStart failed ($startRc)")
+                }
+                return
+            }
+            ScreenHostNative.nativeHostSetMaxBitrateKbps(handle, budget.maxBitrateKbps)
+        }
+    }
+
+    private fun stopAndDestroyInAppNativeHostLocked() {
+        val h = synchronized(udpPlaneLock) {
+            val cur = nativeHostHandle
+            nativeHostHandle = 0L
+            cur
+        }
+        if (h != 0L) {
+            ScreenHostNative.nativeHostStop(h)
+            ScreenHostNative.nativeHostDestroy(h)
+        }
+    }
+
+    private fun tryActivateDirectUdpOnWorker(seeds: ByteArray, budget: WifiLinkBudget): Boolean {
+        if (!running.get()) return false
+        val secret = store.loadShellIpcSecretBytes() ?: return false
+        // Stop in-app UDP host FIRST so UDP :47910 is completely free for UID-2000 ShellHostMain.
+        synchronized(backendLock) {
+            stopCaptureBackendLocked()
+        }
+        stopAndDestroyInAppNativeHostLocked()
+        if (!running.get()) return false
+
+        val client = ShellDaemonClient()
+        val listener = object : ShellDaemonListener {
+            override fun onVideoFrame(frame: ShellVideoFrame) = Unit
+            override fun onAudioFrame(frame: ShellAudioFrame) = Unit
+
+            override fun onDisplayInfo(info: ShellDisplayInfo) {
+                runCatching {
+                    worker.execute {
+                        if (!running.get() || !directUdpActive || directUdpClient !== client) return@execute
+                        if (info.dispW > 0 && info.dispH > 0) {
+                            displayWidth = info.dispW
+                            displayHeight = info.dispH
+                        }
+                        if (info.maxRefreshHz > 0) {
+                            turboMaxFps = info.maxRefreshHz.coerceIn(60, 240)
+                        }
+                        screenOff = info.physicalScreenOff
+                        locked = info.locked
+                        publishUiState()
+                        httpServer?.bumpAndBroadcastControlPanel()
+                    }
+                }
+            }
+
+            override fun onClipboardData(source: Int, text: String) = Unit
+
+            override fun onDirectUdpState(state: ShellUdpState) {
+                runCatching {
+                    worker.execute {
+                        if (!running.get() || !directUdpActive || directUdpClient !== client) return@execute
+                        directUdpLastState = state
+                        if (state.width > 0 && state.height > 0) {
+                            displayWidth = state.width
+                            displayHeight = state.height
+                        }
+                        if (state.state == MdConstants.STATE_CONNECTED || state.streaming) {
+                            peerConnected = true
+                            peerName = state.peerName.ifBlank { "Mac" }
+                            peerIp = state.peerIp
+                            acquireStreamingLocks()
+                        } else if (state.state == MdConstants.STATE_IDLE ||
+                            state.state == MdConstants.STATE_DISCONNECTED
+                        ) {
+                            peerConnected = false
+                            peerName = ""
+                            peerIp = ""
+                            screenOff = false
+                            releaseStreamingLocks()
+                        }
+                        publishUiState()
+                        updateNotification()
+                        httpServer?.bumpAndBroadcastControlPanel()
+                    }
+                }
+            }
+
+            override fun onDirectUdpClipboardImage(imageBytes: ByteArray, paste: Boolean) {
+                if (imageBytes.isEmpty()) return
+                val mime = if (imageBytes.size >= 4 &&
+                    imageBytes[0] == 0x89.toByte() &&
+                    imageBytes[1] == 0x50.toByte()
+                ) {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                }
+                runCatching { worker.execute { applyIncomingClipboardImage(imageBytes, mime, paste) } }
+            }
+
+            override fun onError(code: Int, message: String) {
+                Log.w(TAG, "Direct UDP shell daemon error ($code): $message")
+                lastError = message
+                publishUiState()
+            }
+
+            override fun onDisconnected() {
+                runCatching {
+                    worker.execute {
+                        val wasOwned = synchronized(udpPlaneLock) {
+                            if (!directUdpActive || directUdpClient !== client) {
+                                false
+                            } else {
+                                directUdpActive = false
+                                directUdpClient = null
+                                directUdpBoundPort = 0
+                                directUdpLastState = null
+                                true
+                            }
+                        }
+                        if (!wasOwned) return@execute
+                        Log.w(TAG, "Direct UDP shell daemon disconnected; restoring in-app UDP host")
+                        turboAvailable = false
+                        turboSupportsInprocessUdp = false
+                        peerConnected = false
+                        peerName = ""
+                        peerIp = ""
+                        screenOff = false
+                        releaseStreamingLocks()
+                        if (running.get()) {
+                            runCatching {
+                                val fallbackSeeds = store.loadOrCreateUdpIdentitySeeds()
+                                try {
+                                    startInAppNativeHostLocked(fallbackSeeds, activeWifiBudget)
+                                } finally {
+                                    fallbackSeeds.fill(0)
+                                }
+                            }.onFailure { ex ->
+                                Log.e(TAG, "Failed to restore in-app UDP host after daemon drop", ex)
+                                lastError = ex.message ?: "UDP restore failed"
+                            }
+                            publishUiState()
+                            updateNotification()
+                            httpServer?.bumpAndBroadcastControlPanel()
+                        }
+                    }
+                }
+            }
+        }
+
+        val ack = client.connect(secret, listener) ?: return false
+        if (!running.get() || !ack.supportsInprocessUdp) {
+            client.disconnect()
+            return false
+        }
+        val entries = store.loadPairedClients().mapNotNull { c ->
+            runCatching { ShellUdpClientEntry(c.x25519Bytes(), c.ed25519Bytes(), c.deviceName) }.getOrNull()
+        }
+        val startAck = client.startDirectUdp(
+            port = settings.udpPort,
+            maxBitrateKbps = budget.maxBitrateKbps,
+            defaultBitrateKbps = budget.defaultBitrateKbps,
+            lanFloorKbps = budget.lanFloorKbps,
+            seed64 = seeds,
+            hostName = settings.hostName,
+            clients = entries,
+        )
+        if (startAck == null || !startAck.ok) {
+            Log.w(TAG, "C2S_UDP_START failed: ${startAck?.error ?: "timeout"}; falling back to in-app UDP")
+            client.disconnect()
+            return false
+        }
+        val boundPort = startAck.value.toInt().takeIf { it > 0 } ?: settings.udpPort
+        val committed = synchronized(udpPlaneLock) {
+            if (!running.get()) {
+                false
+            } else {
+                directUdpClient = client
+                directUdpActive = true
+                directUdpBoundPort = boundPort
+                directUdpLastState = null
+                true
+            }
+        }
+        if (!committed) {
+            runCatching { client.stopDirectUdp(1_000L) }
+            runCatching { client.disconnect() }
+            return false
+        }
+        turboAvailable = true
+        turboSupportsInprocessUdp = true
+        if (ack.dispW > 0 && ack.dispH > 0) {
+            displayWidth = ack.dispW
+            displayHeight = ack.dispH
+        }
+        if (ack.maxRefreshHz > 0) {
+            turboMaxFps = ack.maxRefreshHz.coerceIn(60, 240)
+        }
+        turboHevcSupported = ack.supportsHevc
+        screenOff = ack.physicalScreenOff
+        locked = ack.locked
+        lastError = ""
+        Log.i(TAG, "Direct UID-2000 UDP host active on port=$boundPort (OLAF-immune)")
+        return true
+    }
+
+    private fun stopDirectUdpOnWorker(timeoutMs: Long = 2_000L) {
+        val c = synchronized(udpPlaneLock) {
+            val prev = directUdpClient
+            directUdpActive = false
+            directUdpClient = null
+            directUdpBoundPort = 0
+            directUdpLastState = null
+            prev
+        }
+        if (c != null) {
+            c.stopDirectUdp(timeoutMs)
+            c.disconnect()
+        }
+    }
+
+    private fun stopDirectUdpBlockingForDestroy() {
+        val c = synchronized(udpPlaneLock) {
+            val prev = directUdpClient
+            directUdpActive = false
+            directUdpClient = null
+            directUdpBoundPort = 0
+            directUdpLastState = null
+            prev
+        }
+        if (c != null) {
+            // Avoid NetworkOnMainThreadException when onDestroy() runs on main looper.
+            val t = Thread({
+                runCatching { c.stopDirectUdp(1_500L) }
+                runCatching { c.disconnect() }
+            }, "fc-host-udp-stop").apply { isDaemon = true; start() }
+            runCatching { t.join(1_800L) }
+        }
+    }
+
+    private fun ensureUdpPlaneUpgradedIfAvailableOnWorker() {
+        if (!running.get() || directUdpActive || peerConnected) return
+        if (!turboAvailable || !turboSupportsInprocessUdp) return
+        val seeds = runCatching { store.loadOrCreateUdpIdentitySeeds() }.getOrNull() ?: return
+        val budget = queryWifiLinkBudgetSnapshot()
+        activeWifiBudget = budget
+        val prevPort = httpDelegate.getUdpPort()
+        try {
+            if (!tryActivateDirectUdpOnWorker(seeds, budget)) {
+                runCatching { startInAppNativeHostLocked(seeds, budget) }
+                return
+            }
+        } finally {
+            seeds.fill(0)
+        }
+        val nextPort = httpDelegate.getUdpPort()
+        val server = httpServer
+        if (server != null && nextPort != prevPort) {
+            nsdAdvertiser.start(
+                HostNsdAdvertiser.AdvertiseConfig(
+                    hostName = settings.hostName,
+                    httpPort = server.boundPort,
+                    udpPort = nextPort,
+                    useTls = settings.useTls,
+                    token = bearerToken,
+                    tailscaleIp = currentTailscaleIp(),
+                ),
+            )
+        }
+    }
+
+    private fun queryWifiLinkBudgetSnapshot(): WifiLinkBudget {
         val (isWifi, freqMhz, linkMbps) = queryActiveWifiLink()
         val budget = computeWifiLinkBudget(
             frequencyMhz = freqMhz,
             linkSpeedMbps = linkMbps,
             isWifi = isWifi,
         )
-        activeWifiBudget = budget
-        val h = nativeHostHandle
-        if (h != 0L) {
-            ScreenHostNative.nativeHostSetMaxBitrateKbps(h, budget.maxBitrateKbps)
-        }
         Log.i(
             TAG,
             "Wi-Fi link budget: isWifi=$isWifi wifiFreq=${freqMhz}MHz txLink=${linkMbps}Mbps " +
                 "defaultKbps=${budget.defaultBitrateKbps} maxKbps=${budget.maxBitrateKbps} floorKbps=${budget.lanFloorKbps}",
         )
+        return budget
+    }
+
+    private fun refreshWifiLinkBudgetAndApplyNative(): WifiLinkBudget {
+        val budget = queryWifiLinkBudgetSnapshot()
+        activeWifiBudget = budget
+        if (directUdpActive) {
+            directUdpClient?.setDirectUdpLinkBudget(
+                defaultBitrateKbps = budget.defaultBitrateKbps,
+                maxBitrateKbps = budget.maxBitrateKbps,
+                lanFloorKbps = budget.lanFloorKbps,
+            )
+        } else {
+            val h = nativeHostHandle
+            if (h != 0L) {
+                ScreenHostNative.nativeHostSetMaxBitrateKbps(h, budget.maxBitrateKbps)
+            }
+        }
         return budget
     }
 
@@ -865,7 +1202,7 @@ class AndroidHostService : Service() {
     private fun currentTailscaleIp(): String =
         HostNetworkAddresses.discoverIpv4Addresses().firstOrNull { it.kind == "tailscale" }?.ip.orEmpty()
 
-    private fun maybeReprobeTurbo(timeoutMs: Int = 400) {
+    private fun maybeReprobeTurbo(timeoutMs: Int = 400, allowUpgrade: Boolean = false) {
         if (peerConnected) return
         val now = SystemClock.elapsedRealtime()
         val prev = lastTurboReprobeMs.get()
@@ -873,7 +1210,17 @@ class AndroidHostService : Service() {
         if (!lastTurboReprobeMs.compareAndSet(prev, now)) return
         val wasTurbo = turboAvailable
         probeTurboStatus(timeoutMs = timeoutMs)
-        if (turboAvailable != wasTurbo) {
+        if (allowUpgrade && !directUdpActive && turboAvailable && turboSupportsInprocessUdp &&
+            !peerConnected && running.get()
+        ) {
+            runCatching {
+                worker.execute {
+                    ensureUdpPlaneUpgradedIfAvailableOnWorker()
+                    publishUiState()
+                    updateNotification()
+                }
+            }
+        } else if (turboAvailable != wasTurbo) {
             publishUiState()
             updateNotification()
         }
@@ -883,11 +1230,13 @@ class AndroidHostService : Service() {
         val secret = store.loadShellIpcSecretBytes()
         if (secret == null) {
             turboAvailable = false
+            turboSupportsInprocessUdp = false
             return
         }
         val ack = ShellDaemonClient().probe(secret, timeoutMs = timeoutMs)
         if (ack != null) {
             turboAvailable = true
+            turboSupportsInprocessUdp = ack.supportsInprocessUdp
             if (ack.dispW > 0 && ack.dispH > 0) {
                 displayWidth = ack.dispW
                 displayHeight = ack.dispH
@@ -900,6 +1249,7 @@ class AndroidHostService : Service() {
             locked = ack.locked
         } else {
             turboAvailable = false
+            turboSupportsInprocessUdp = false
         }
     }
 
@@ -1200,8 +1550,7 @@ class AndroidHostService : Service() {
 
     private fun handleBootstrapRequest(body: JSONObject): HostHttpActionResult {
         acquireBootstrapWakeLock()
-        val h = nativeHostHandle
-        if (h == 0L) {
+        if (!directUdpActive && nativeHostHandle == 0L) {
             return HostHttpActionResult(503, JSONObject().put("available", false).put("error", "host not running"))
         }
         val xpkB64 = body.optString("clientX25519Pk", "").trim()
@@ -1212,9 +1561,23 @@ class AndroidHostService : Service() {
         if (xpk == null || xpk.size != 32 || epk == null || epk.size != 32) {
             return HostHttpActionResult(400, JSONObject().put("available", false).put("error", "invalid client keys"))
         }
-        val seqFloor = ScreenHostNative.nativeHostRegisterDevice(h, xpk, epk, devName)
-        if (seqFloor < 0L) {
-            return HostHttpActionResult(500, JSONObject().put("available", false).put("error", "register failed ($seqFloor)"))
+        val seqFloor = if (directUdpActive) {
+            val ack = directUdpClient?.upsertDirectUdpClient(xpk, epk, devName)
+            if (ack == null || !ack.ok) {
+                val errMsg = ack?.error?.ifBlank { "direct udp register failed" } ?: "direct udp register failed"
+                return HostHttpActionResult(500, JSONObject().put("available", false).put("error", errMsg))
+            }
+            ack.value.coerceAtLeast(0L)
+        } else {
+            val h = nativeHostHandle
+            if (h == 0L) {
+                return HostHttpActionResult(503, JSONObject().put("available", false).put("error", "host not running"))
+            }
+            val rc = ScreenHostNative.nativeHostRegisterDevice(h, xpk, epk, devName)
+            if (rc < 0L) {
+                return HostHttpActionResult(500, JSONObject().put("available", false).put("error", "register failed ($rc)"))
+            }
+            rc
         }
         store.upsertPairedClient(
             PairedHostClient(
@@ -1225,8 +1588,8 @@ class AndroidHostService : Service() {
             ),
         )
         publishUiState()
-        if (!turboAvailable) {
-            maybeReprobeTurbo()
+        if (!directUdpActive && !turboAvailable) {
+            maybeReprobeTurbo(allowUpgrade = false)
         }
 
         val eps = JSONArray()
@@ -1276,22 +1639,43 @@ class AndroidHostService : Service() {
     }
 
     private fun buildControlPanelJson(rev: Long): JSONObject {
-        maybeReprobeTurbo()
-        val h = nativeHostHandle
-        val tel = if (h != 0L && peerConnected) ScreenHostNative.nativeHostGetTelemetry(h) else null
-        val metricsObj: Any = if (tel != null && peerConnected) {
+        if (!directUdpActive) {
+            maybeReprobeTurbo(allowUpgrade = true)
+        }
+        val directState = if (directUdpActive) directUdpLastState else null
+        val metricsObj: Any = if (directUdpActive && peerConnected && directState != null) {
             JSONObject()
-                .put("fps", tel.fpsX10 / 10.0)
-                .put("rttMs", tel.rttUs / 1000.0)
-                .put("captureEncodeMs", tel.captureEncodeUs / 1000.0)
-                .put("bitrateKbps", tel.bitrateKbps)
-                .put("width", if (tel.videoWidth > 0) tel.videoWidth else displayWidth)
-                .put("height", if (tel.videoHeight > 0) tel.videoHeight else displayHeight)
-                .put("codec", if (tel.codec == MdConstants.CODEC_HEVC) "hevc" else "h264")
-                .put("path", pathKindString(tel.activePath))
-                .put("peerIp", tel.peerIp)
+                .put("fps", directState.fpsX10 / 10.0)
+                .put("rttMs", directState.rttUs / 1000.0)
+                .put("captureEncodeMs", 0.0)
+                .put("bitrateKbps", directState.bitrateKbps)
+                .put("width", if (directState.width > 0) directState.width else displayWidth)
+                .put("height", if (directState.height > 0) directState.height else displayHeight)
+                .put("codec", if (directState.codec == MdConstants.CODEC_HEVC) "hevc" else "h264")
+                .put("path", "lan")
+                .put("peerIp", directState.peerIp)
         } else {
-            JSONObject.NULL
+            val h = nativeHostHandle
+            val tel = if (h != 0L && peerConnected) ScreenHostNative.nativeHostGetTelemetry(h) else null
+            if (tel != null && peerConnected) {
+                JSONObject()
+                    .put("fps", tel.fpsX10 / 10.0)
+                    .put("rttMs", tel.rttUs / 1000.0)
+                    .put("captureEncodeMs", tel.captureEncodeUs / 1000.0)
+                    .put("bitrateKbps", tel.bitrateKbps)
+                    .put("width", if (tel.videoWidth > 0) tel.videoWidth else displayWidth)
+                    .put("height", if (tel.videoHeight > 0) tel.videoHeight else displayHeight)
+                    .put("codec", if (tel.codec == MdConstants.CODEC_HEVC) "hevc" else "h264")
+                    .put("path", pathKindString(tel.activePath))
+                    .put("peerIp", tel.peerIp)
+            } else {
+                JSONObject.NULL
+            }
+        }
+        val isStreamingNow = if (directUdpActive) {
+            peerConnected && (directState?.streaming == true)
+        } else {
+            peerConnected && activeBackend?.isActive == true
         }
 
         val canRecord = turboAvailable || mediaProjectionGrant != null
@@ -1309,7 +1693,7 @@ class AndroidHostService : Service() {
                 JSONObject()
                     .put("available", true)
                     .put("udpPort", httpDelegate.getUdpPort())
-                    .put("streaming", peerConnected && activeBackend?.isActive == true)
+                    .put("streaming", isStreamingNow)
                     .put("captureMode", currentCaptureMode().jsonValue)
                     .put("screenOff", screenOff)
                     .put(
@@ -1395,14 +1779,32 @@ class AndroidHostService : Service() {
         if (actionId == ShellIpcWire.ACTION_SCREEN_OFF && !settings.allowScreenOff) {
             return false
         }
-        val active = activeBackend
-        val ok = when {
-            active != null -> active.performAction(actionId, arg)
-            turboAvailable -> turboBackend?.performAction(actionId, arg) == true
-            else -> tier2Backend?.performAction(actionId, arg) == true
+        val ok = if (directUdpActive) {
+            val c = directUdpClient
+            if (c != null && c.isConnected) {
+                if (actionId == ShellIpcWire.ACTION_SCREEN_OFF) {
+                    val targetOff = when (arg) {
+                        0 -> false
+                        1 -> true
+                        else -> !screenOff
+                    }
+                    c.setScreenOff(targetOff)
+                } else {
+                    c.sendAction(actionId, arg)
+                }
+            } else {
+                false
+            }
+        } else {
+            val active = activeBackend
+            when {
+                active != null -> active.performAction(actionId, arg)
+                turboAvailable -> turboBackend?.performAction(actionId, arg) == true
+                else -> tier2Backend?.performAction(actionId, arg) == true
+            }
         }
-        if (actionId == ShellIpcWire.ACTION_SCREEN_OFF && ok) {
-            screenOff = active?.isScreenOff ?: turboBackend?.isScreenOff ?: false
+        if (actionId == ShellIpcWire.ACTION_SCREEN_OFF && ok && !directUdpActive) {
+            screenOff = activeBackend?.isScreenOff ?: turboBackend?.isScreenOff ?: false
         }
         emitAndroidStateToPeer(force = false)
         publishUiState()
@@ -1411,6 +1813,9 @@ class AndroidHostService : Service() {
     }
 
     private fun wakeDisplay() {
+        if (directUdpActive) {
+            if (directUdpClient?.sendAction(ShellIpcWire.ACTION_WAKE, 0) == true) return
+        }
         val active = activeBackend
         if (active != null && active.mode == HostCaptureMode.TURBO) {
             active.performAction(ShellIpcWire.ACTION_WAKE, 0)
@@ -1442,6 +1847,9 @@ class AndroidHostService : Service() {
     private fun applyIncomingClipboardText(text: String, paste: Boolean): Boolean {
         lastClipboardSentText = text
         lastClipboardSentAtMs.set(SystemClock.elapsedRealtime())
+        if (directUdpActive) {
+            if (directUdpClient?.setClipboardText(text, paste) == true) return true
+        }
         val active = activeBackend
         if (active != null && active.setClipboardText(text, paste)) return true
         if (turboAvailable && turboBackend?.setClipboardText(text, paste) == true) return true
@@ -1461,8 +1869,18 @@ class AndroidHostService : Service() {
                     val cm = getSystemService(ClipboardManager::class.java)
                     cm?.setPrimaryClip(ClipData.newUri(contentResolver, "FastControl Image", uri))
                     if (paste) {
-                        activeBackend?.injectKey(0x09, true, MdConstants.MOD_CTRL)
-                        activeBackend?.injectKey(0x09, false, MdConstants.MOD_CTRL)
+                        if (directUdpActive) {
+                            val mapped = MacKeycodeToAndroid.map(0x09, MdConstants.MOD_CTRL)
+                            if (mapped != null) {
+                                worker.execute {
+                                    directUdpClient?.sendKey(ShellIpcWire.KEY_DOWN, mapped.keyCode, mapped.metaState)
+                                    directUdpClient?.sendKey(ShellIpcWire.KEY_UP, mapped.keyCode, mapped.metaState)
+                                }
+                            }
+                        } else {
+                            activeBackend?.injectKey(0x09, true, MdConstants.MOD_CTRL)
+                            activeBackend?.injectKey(0x09, false, MdConstants.MOD_CTRL)
+                        }
                     }
                 }
             }
@@ -1686,7 +2104,11 @@ class AndroidHostService : Service() {
         _stateFlow.value = AndroidHostUiState(
             enabled = store.isHostEnabled(),
             running = serviceRunning,
-            streaming = peerConnected && activeBackend?.isActive == true,
+            streaming = if (directUdpActive) {
+                peerConnected && (directUdpLastState?.streaming == true)
+            } else {
+                peerConnected && activeBackend?.isActive == true
+            },
             turboAvailable = turboAvailable,
             activeMode = currentCaptureMode().jsonValue,
             screenOff = screenOff,
@@ -1712,9 +2134,19 @@ class AndroidHostService : Service() {
 
     internal fun stopTurboDaemonInternal() {
         worker.execute {
-            synchronized(backendLock) {
-                if (activeBackend?.mode == HostCaptureMode.TURBO) {
-                    stopCaptureBackendLocked()
+            val wasDirect = directUdpActive
+            if (wasDirect) {
+                stopDirectUdpOnWorker()
+                peerConnected = false
+                peerName = ""
+                peerIp = ""
+                screenOff = false
+                releaseStreamingLocks()
+            } else {
+                synchronized(backendLock) {
+                    if (activeBackend?.mode == HostCaptureMode.TURBO) {
+                        stopCaptureBackendLocked()
+                    }
                 }
             }
             val secret = store.loadShellIpcSecretBytes()
@@ -1722,6 +2154,19 @@ class AndroidHostService : Service() {
                 ShellDaemonClient().shutdownDaemon(secret)
             }
             turboAvailable = false
+            turboSupportsInprocessUdp = false
+            if (wasDirect && running.get()) {
+                runCatching {
+                    val seeds = store.loadOrCreateUdpIdentitySeeds()
+                    try {
+                        startInAppNativeHostLocked(seeds, activeWifiBudget)
+                    } finally {
+                        seeds.fill(0)
+                    }
+                }.onFailure { ex ->
+                    Log.w(TAG, "Failed to restore in-app UDP after stopping Turbo daemon: ${ex.message}")
+                }
+            }
             publishUiState()
             updateNotification()
             httpServer?.bumpAndBroadcastControlPanel()
@@ -1871,8 +2316,12 @@ class AndroidHostService : Service() {
             val svc = instance
             if (svc != null) {
                 svc.worker.execute {
-                    svc.probeTurboStatus()
+                    if (!svc.directUdpActive) {
+                        svc.probeTurboStatus()
+                        svc.ensureUdpPlaneUpgradedIfAvailableOnWorker()
+                    }
                     svc.publishUiState()
+                    svc.updateNotification()
                 }
             } else {
                 refreshIdleSnapshot(context.applicationContext)

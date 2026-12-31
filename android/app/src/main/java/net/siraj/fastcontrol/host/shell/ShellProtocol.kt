@@ -8,6 +8,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Pure-JVM little-endian binary IPC framing and message codecs for the
@@ -52,6 +54,12 @@ object ShellProtocol {
     const val C2S_SET_SCREEN_OFF = 0x25
     const val C2S_CLIPBOARD_GET = 0x30
     const val C2S_CLIPBOARD_SET = 0x31
+    const val C2S_UDP_START = 0x40
+    const val C2S_UDP_STOP = 0x41
+    const val C2S_UDP_UPSERT_CLIENT = 0x42
+    const val C2S_UDP_REMOVE_CLIENT = 0x43
+    const val C2S_UDP_SET_LINK_BUDGET = 0x44
+    const val C2S_UDP_DISCONNECT_PEER = 0x45
     const val C2S_SHUTDOWN = 0x7F
 
     // Shell Daemon -> Client (S2C_*)
@@ -61,6 +69,9 @@ object ShellProtocol {
     const val S2C_VIDEO_FRAME = 0x90
     const val S2C_AUDIO_FRAME = 0x91
     const val S2C_CLIPBOARD_DATA = 0x92
+    const val S2C_UDP_ACK = 0xA0
+    const val S2C_UDP_STATE = 0xA1
+    const val S2C_UDP_CLIPBOARD_IMAGE = 0xA2
     const val S2C_ERROR = 0xFF
 
     // Hello flags
@@ -131,6 +142,7 @@ object ShellProtocol {
     const val CAP_CLIPBOARD = 1 shl 6
     const val CAP_AUDIO_PLAYBACK = 1 shl 7
     const val CAP_AUDIO_REMOTE_SUBMIX = 1 shl 8
+    const val CAP_INPROCESS_UDP = 1 shl 9
 
     // Error codes
     const val ERR_AUTH = 1
@@ -152,6 +164,12 @@ object ShellProtocol {
     const val SCROLL_LEN = 16
     const val KEY_LEN = 8
     const val ACTION_LEN = 2
+    const val UDP_SEED_LEN = 64
+    const val UDP_PUBKEY_LEN = 32
+    const val UDP_LINK_BUDGET_LEN = 12
+    const val UDP_ACK_FIXED_LEN = 12
+    const val UDP_STATE_FIXED_LEN = 22
+    const val MAX_UDP_CLIENTS = 1024
 
     class ProtocolException(message: String) : IOException(message)
 
@@ -292,25 +310,131 @@ object ShellProtocol {
         val message: String,
     )
 
+    data class UdpClientEntry(
+        val x25519Pk: ByteArray,
+        val ed25519Pk: ByteArray,
+        val deviceName: String,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is UdpClientEntry) return false
+            return x25519Pk.contentEquals(other.x25519Pk) &&
+                ed25519Pk.contentEquals(other.ed25519Pk) &&
+                deviceName == other.deviceName
+        }
+
+        override fun hashCode(): Int {
+            var r = x25519Pk.contentHashCode()
+            r = 31 * r + ed25519Pk.contentHashCode()
+            r = 31 * r + deviceName.hashCode()
+            return r
+        }
+    }
+
+    data class UdpStartMsg(
+        val port: Int,
+        val defaultBitrateKbps: Int,
+        val maxBitrateKbps: Int,
+        val lanFloorKbps: Int,
+        val seed64: ByteArray,
+        val hostName: String,
+        val clients: List<UdpClientEntry>,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is UdpStartMsg) return false
+            return port == other.port &&
+                defaultBitrateKbps == other.defaultBitrateKbps &&
+                maxBitrateKbps == other.maxBitrateKbps &&
+                lanFloorKbps == other.lanFloorKbps &&
+                seed64.contentEquals(other.seed64) &&
+                hostName == other.hostName &&
+                clients == other.clients
+        }
+
+        override fun hashCode(): Int {
+            var r = port
+            r = 31 * r + defaultBitrateKbps
+            r = 31 * r + maxBitrateKbps
+            r = 31 * r + lanFloorKbps
+            r = 31 * r + seed64.contentHashCode()
+            r = 31 * r + hostName.hashCode()
+            r = 31 * r + clients.hashCode()
+            return r
+        }
+    }
+
+    data class UdpLinkBudgetMsg(
+        val defaultBitrateKbps: Int,
+        val maxBitrateKbps: Int,
+        val lanFloorKbps: Int,
+    )
+
+    data class UdpAckMsg(
+        val reqOp: Int,
+        val ok: Boolean,
+        val value: Long,
+        val error: String = "",
+    )
+
+    data class UdpStateMsg(
+        val state: Int,
+        val streaming: Boolean,
+        val codec: Int,
+        val width: Int,
+        val height: Int,
+        val fpsX10: Int,
+        val bitrateKbps: Int,
+        val rttUs: Int,
+        val peerIp: String,
+        val peerName: String,
+    )
+
+    data class UdpClipboardImageMsg(
+        val paste: Boolean,
+        val imageBytes: ByteArray,
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is UdpClipboardImageMsg) return false
+            return paste == other.paste && imageBytes.contentEquals(other.imageBytes)
+        }
+
+        override fun hashCode(): Int = 31 * paste.hashCode() + imageBytes.contentHashCode()
+    }
+
     /**
      * Thread-safe frame writer preventing interleaved writes across video, audio,
      * display listener, clipboard listener, and control response threads.
+     * Uses `ReentrantLock` so non-blocking `tryWriteAudioFrame` never contends with video TX.
      */
     class FrameWriter(private val out: OutputStream) {
-        private val lock = Any()
+        private val lock = ReentrantLock()
         private val hdrBuf = ByteArray(HEADER_LEN)
         private val subHdrBuf = ByteArray(VIDEO_FRAME_SUBHDR_LEN)
+        private val smallFrameBuf = ByteArray(HEADER_LEN + AUDIO_FRAME_SUBHDR_LEN + 4096)
+
+        @Volatile
+        var videoBackpressureActive: Boolean = false
 
         @Throws(IOException::class)
         fun writeFrame(msgType: Int, payload: ByteArray = EMPTY_BYTES, offset: Int = 0, length: Int = payload.size) {
             if (length < 0 || length > MAX_PAYLOAD_LEN || offset < 0 || offset + length > payload.size) {
                 throw ProtocolException("Invalid outgoing frame length: $length")
             }
-            synchronized(lock) {
-                encodeHeaderInto(hdrBuf, msgType, length)
-                out.write(hdrBuf, 0, HEADER_LEN)
-                if (length > 0) {
-                    out.write(payload, offset, length)
+            lock.withLock {
+                if (HEADER_LEN + length <= smallFrameBuf.size) {
+                    encodeHeaderInto(smallFrameBuf, msgType, length)
+                    if (length > 0) {
+                        System.arraycopy(payload, offset, smallFrameBuf, HEADER_LEN, length)
+                    }
+                    out.write(smallFrameBuf, 0, HEADER_LEN + length)
+                } else {
+                    encodeHeaderInto(hdrBuf, msgType, length)
+                    out.write(hdrBuf, 0, HEADER_LEN)
+                    if (length > 0) {
+                        out.write(payload, offset, length)
+                    }
                 }
                 out.flush()
             }
@@ -335,7 +459,7 @@ object ShellProtocol {
             if (dataLength < 0 || totalPayload > MAX_PAYLOAD_LEN) {
                 throw ProtocolException("Video frame too large: $totalPayload")
             }
-            synchronized(lock) {
+            lock.withLock {
                 encodeHeaderInto(hdrBuf, S2C_VIDEO_FRAME, totalPayload)
                 encodeVideoSubHeaderInto(subHdrBuf, frameId, ptsUs, width, height, codec, flags, rotation)
                 out.write(hdrBuf, 0, HEADER_LEN)
@@ -366,7 +490,69 @@ object ShellProtocol {
             if (length < 0 || totalPayload > MAX_PAYLOAD_LEN) {
                 throw ProtocolException("Audio frame too large: $totalPayload")
             }
-            synchronized(lock) {
+            lock.withLock {
+                writeAudioFrameLocked(seq, ptsUs, sampleRate, channels, format, frameSamples, pcmData, offset, length)
+            }
+        }
+
+        /**
+         * Non-blocking audio frame writer: drops the 5 ms PCM chunk immediately if video
+         * backpressure is active or another thread holds the socket lock, ensuring audio
+         * never stalls `URGENT_DISPLAY` video or control replies.
+         */
+        @Throws(IOException::class)
+        fun tryWriteAudioFrame(
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            format: Int,
+            frameSamples: Int,
+            pcmData: ByteArray,
+            offset: Int,
+            length: Int,
+        ): Boolean {
+            if (videoBackpressureActive) return false
+            val totalPayload = AUDIO_FRAME_SUBHDR_LEN + length
+            if (length < 0 || totalPayload > MAX_PAYLOAD_LEN) {
+                throw ProtocolException("Audio frame too large: $totalPayload")
+            }
+            if (!lock.tryLock()) return false
+            return try {
+                if (videoBackpressureActive) {
+                    false
+                } else {
+                    writeAudioFrameLocked(seq, ptsUs, sampleRate, channels, format, frameSamples, pcmData, offset, length)
+                    true
+                }
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        @Throws(IOException::class)
+        private fun writeAudioFrameLocked(
+            seq: Int,
+            ptsUs: Long,
+            sampleRate: Int,
+            channels: Int,
+            format: Int,
+            frameSamples: Int,
+            pcmData: ByteArray,
+            offset: Int,
+            length: Int,
+        ) {
+            val totalPayload = AUDIO_FRAME_SUBHDR_LEN + length
+            val totalBytes = HEADER_LEN + totalPayload
+            if (totalBytes <= smallFrameBuf.size) {
+                encodeHeaderInto(smallFrameBuf, S2C_AUDIO_FRAME, totalPayload)
+                encodeAudioSubHeaderInto(subHdrBuf, seq, ptsUs, sampleRate, channels, format, frameSamples)
+                System.arraycopy(subHdrBuf, 0, smallFrameBuf, HEADER_LEN, AUDIO_FRAME_SUBHDR_LEN)
+                if (length > 0) {
+                    System.arraycopy(pcmData, offset, smallFrameBuf, HEADER_LEN + AUDIO_FRAME_SUBHDR_LEN, length)
+                }
+                out.write(smallFrameBuf, 0, totalBytes)
+            } else {
                 encodeHeaderInto(hdrBuf, S2C_AUDIO_FRAME, totalPayload)
                 encodeAudioSubHeaderInto(subHdrBuf, seq, ptsUs, sampleRate, channels, format, frameSamples)
                 out.write(hdrBuf, 0, HEADER_LEN)
@@ -374,8 +560,8 @@ object ShellProtocol {
                 if (length > 0) {
                     out.write(pcmData, offset, length)
                 }
-                out.flush()
             }
+            out.flush()
         }
     }
 
@@ -878,6 +1064,277 @@ object ShellProtocol {
         }
         val msg = String(payload, 4, msgLen, StandardCharsets.UTF_8)
         return ErrorMsg(code, msg)
+    }
+
+    fun encodeUdpStart(msg: UdpStartMsg): ByteArray {
+        require(msg.seed64.size == UDP_SEED_LEN) { "seed64 must be $UDP_SEED_LEN bytes" }
+        require(msg.clients.size <= MAX_UDP_CLIENTS) { "Too many UDP clients: ${msg.clients.size}" }
+        val hostBytes = msg.hostName.toByteArray(StandardCharsets.UTF_8)
+        val hostLen = hostBytes.size.coerceAtMost(255)
+        val encodedClients = ArrayList<Triple<ByteArray, ByteArray, ByteArray>>(msg.clients.size)
+        var totalSize = 2 + 4 + 4 + 4 + UDP_SEED_LEN + 2 + hostLen + 2
+        for (c in msg.clients) {
+            require(c.x25519Pk.size == UDP_PUBKEY_LEN) { "x25519Pk must be $UDP_PUBKEY_LEN bytes" }
+            require(c.ed25519Pk.size == UDP_PUBKEY_LEN) { "ed25519Pk must be $UDP_PUBKEY_LEN bytes" }
+            val nameBytes = c.deviceName.toByteArray(StandardCharsets.UTF_8)
+            val trimmedName = if (nameBytes.size > 255) nameBytes.copyOf(255) else nameBytes
+            encodedClients.add(Triple(c.x25519Pk, c.ed25519Pk, trimmedName))
+            totalSize += UDP_PUBKEY_LEN + UDP_PUBKEY_LEN + 2 + trimmedName.size
+        }
+        val bb = leBuffer(totalSize)
+        bb.putShort(msg.port.toShort())
+        bb.putInt(msg.maxBitrateKbps)
+        bb.putInt(msg.defaultBitrateKbps)
+        bb.putInt(msg.lanFloorKbps)
+        bb.put(msg.seed64)
+        bb.putShort(hostLen.toShort())
+        bb.put(hostBytes, 0, hostLen)
+        bb.putShort(encodedClients.size.toShort())
+        for ((xPk, edPk, nameBytes) in encodedClients) {
+            bb.put(xPk)
+            bb.put(edPk)
+            bb.putShort(nameBytes.size.toShort())
+            bb.put(nameBytes)
+        }
+        return bb.array()
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpStart(payload: ByteArray): UdpStartMsg {
+        val minFixed = 2 + 4 + 4 + 4 + UDP_SEED_LEN + 2 + 2
+        if (payload.size < minFixed) {
+            throw ProtocolException("Truncated UDP_START frame: ${payload.size}")
+        }
+        val bb = wrapLe(payload)
+        val port = bb.short.toInt() and 0xFFFF
+        val maxBitrateKbps = bb.int
+        val defaultBitrateKbps = bb.int
+        val lanFloorKbps = bb.int
+        val seed64 = ByteArray(UDP_SEED_LEN)
+        bb.get(seed64)
+        val hostNameLen = bb.short.toInt() and 0xFFFF
+        if (bb.remaining() < hostNameLen + 2) {
+            throw ProtocolException("UDP_START hostNameLen out of bounds: $hostNameLen")
+        }
+        val hostBytes = ByteArray(hostNameLen)
+        bb.get(hostBytes)
+        val hostName = String(hostBytes, StandardCharsets.UTF_8)
+        val clientCount = bb.short.toInt() and 0xFFFF
+        if (clientCount > MAX_UDP_CLIENTS) {
+            throw ProtocolException("UDP_START clientCount exceeds max: $clientCount")
+        }
+        val clients = ArrayList<UdpClientEntry>(clientCount)
+        for (i in 0 until clientCount) {
+            if (bb.remaining() < UDP_PUBKEY_LEN + UDP_PUBKEY_LEN + 2) {
+                throw ProtocolException("Truncated UDP_START client entry $i")
+            }
+            val xPk = ByteArray(UDP_PUBKEY_LEN)
+            val edPk = ByteArray(UDP_PUBKEY_LEN)
+            bb.get(xPk)
+            bb.get(edPk)
+            val nameLen = bb.short.toInt() and 0xFFFF
+            if (bb.remaining() < nameLen) {
+                throw ProtocolException("UDP_START client nameLen out of bounds: $nameLen")
+            }
+            val nameBytes = ByteArray(nameLen)
+            bb.get(nameBytes)
+            clients.add(UdpClientEntry(xPk, edPk, String(nameBytes, StandardCharsets.UTF_8)))
+        }
+        return UdpStartMsg(
+            port = port,
+            defaultBitrateKbps = defaultBitrateKbps,
+            maxBitrateKbps = maxBitrateKbps,
+            lanFloorKbps = lanFloorKbps,
+            seed64 = seed64,
+            hostName = hostName,
+            clients = clients,
+        )
+    }
+
+    fun encodeUdpUpsertClient(entry: UdpClientEntry): ByteArray {
+        require(entry.x25519Pk.size == UDP_PUBKEY_LEN) { "x25519Pk must be $UDP_PUBKEY_LEN bytes" }
+        require(entry.ed25519Pk.size == UDP_PUBKEY_LEN) { "ed25519Pk must be $UDP_PUBKEY_LEN bytes" }
+        val nameBytes = entry.deviceName.toByteArray(StandardCharsets.UTF_8)
+        val nameLen = nameBytes.size.coerceAtMost(255)
+        val bb = leBuffer(UDP_PUBKEY_LEN + UDP_PUBKEY_LEN + 2 + nameLen)
+        bb.put(entry.x25519Pk)
+        bb.put(entry.ed25519Pk)
+        bb.putShort(nameLen.toShort())
+        bb.put(nameBytes, 0, nameLen)
+        return bb.array()
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpUpsertClient(payload: ByteArray): UdpClientEntry {
+        val fixed = UDP_PUBKEY_LEN + UDP_PUBKEY_LEN + 2
+        if (payload.size < fixed) {
+            throw ProtocolException("Truncated UDP_UPSERT_CLIENT frame: ${payload.size}")
+        }
+        val bb = wrapLe(payload)
+        val xPk = ByteArray(UDP_PUBKEY_LEN)
+        val edPk = ByteArray(UDP_PUBKEY_LEN)
+        bb.get(xPk)
+        bb.get(edPk)
+        val nameLen = bb.short.toInt() and 0xFFFF
+        if (bb.remaining() < nameLen) {
+            throw ProtocolException("UDP_UPSERT_CLIENT nameLen out of bounds: $nameLen")
+        }
+        val nameBytes = ByteArray(nameLen)
+        bb.get(nameBytes)
+        return UdpClientEntry(xPk, edPk, String(nameBytes, StandardCharsets.UTF_8))
+    }
+
+    fun encodeUdpRemoveClient(x25519Pk: ByteArray): ByteArray {
+        require(x25519Pk.size == UDP_PUBKEY_LEN) { "x25519Pk must be $UDP_PUBKEY_LEN bytes" }
+        return x25519Pk.copyOf()
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpRemoveClient(payload: ByteArray): ByteArray {
+        if (payload.size != UDP_PUBKEY_LEN) {
+            throw ProtocolException("Invalid UDP_REMOVE_CLIENT length: ${payload.size}")
+        }
+        return payload.copyOf()
+    }
+
+    fun encodeUdpLinkBudget(msg: UdpLinkBudgetMsg): ByteArray {
+        val bb = leBuffer(UDP_LINK_BUDGET_LEN)
+        bb.putInt(msg.defaultBitrateKbps)
+        bb.putInt(msg.maxBitrateKbps)
+        bb.putInt(msg.lanFloorKbps)
+        return bb.array()
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpLinkBudget(payload: ByteArray): UdpLinkBudgetMsg {
+        if (payload.size != UDP_LINK_BUDGET_LEN) {
+            throw ProtocolException("Invalid UDP_SET_LINK_BUDGET length: ${payload.size}")
+        }
+        val bb = wrapLe(payload)
+        return UdpLinkBudgetMsg(
+            defaultBitrateKbps = bb.int,
+            maxBitrateKbps = bb.int,
+            lanFloorKbps = bb.int,
+        )
+    }
+
+    fun encodeUdpAck(msg: UdpAckMsg): ByteArray {
+        val errBytes = msg.error.toByteArray(StandardCharsets.UTF_8)
+        val errLen = errBytes.size.coerceAtMost(1024)
+        val bb = leBuffer(UDP_ACK_FIXED_LEN + errLen)
+        bb.put(msg.reqOp.toByte())
+        bb.put(if (msg.ok) 1.toByte() else 0.toByte())
+        bb.putLong(msg.value)
+        bb.putShort(errLen.toShort())
+        if (errLen > 0) {
+            bb.put(errBytes, 0, errLen)
+        }
+        return bb.array()
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpAck(payload: ByteArray): UdpAckMsg {
+        if (payload.size < UDP_ACK_FIXED_LEN) {
+            throw ProtocolException("Truncated UDP_ACK frame: ${payload.size}")
+        }
+        val bb = wrapLe(payload)
+        val reqOp = bb.get().toInt() and 0xFF
+        val ok = (bb.get().toInt() and 0xFF) != 0
+        val value = bb.long
+        val errLen = bb.short.toInt() and 0xFFFF
+        if (bb.remaining() < errLen) {
+            throw ProtocolException("UDP_ACK errLen out of bounds: $errLen")
+        }
+        val errBytes = ByteArray(errLen)
+        if (errLen > 0) {
+            bb.get(errBytes)
+        }
+        return UdpAckMsg(reqOp, ok, value, String(errBytes, StandardCharsets.UTF_8))
+    }
+
+    fun encodeUdpState(msg: UdpStateMsg): ByteArray {
+        val ipBytes = msg.peerIp.toByteArray(StandardCharsets.UTF_8)
+        val ipLen = ipBytes.size.coerceAtMost(255)
+        val nameBytes = msg.peerName.toByteArray(StandardCharsets.UTF_8)
+        val nameLen = nameBytes.size.coerceAtMost(255)
+        val bb = leBuffer(UDP_STATE_FIXED_LEN + ipLen + nameLen)
+        bb.put(msg.state.toByte())
+        bb.put(if (msg.streaming) 1.toByte() else 0.toByte())
+        bb.put(msg.codec.toByte())
+        bb.put(0.toByte())
+        bb.putShort(msg.width.toShort())
+        bb.putShort(msg.height.toShort())
+        bb.putShort(msg.fpsX10.toShort())
+        bb.putInt(msg.bitrateKbps)
+        bb.putInt(msg.rttUs)
+        bb.putShort(ipLen.toShort())
+        if (ipLen > 0) bb.put(ipBytes, 0, ipLen)
+        bb.putShort(nameLen.toShort())
+        if (nameLen > 0) bb.put(nameBytes, 0, nameLen)
+        return bb.array()
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpState(payload: ByteArray): UdpStateMsg {
+        if (payload.size < UDP_STATE_FIXED_LEN) {
+            throw ProtocolException("Truncated UDP_STATE frame: ${payload.size}")
+        }
+        val bb = wrapLe(payload)
+        val state = bb.get().toInt() and 0xFF
+        val streaming = (bb.get().toInt() and 0xFF) != 0
+        val codec = bb.get().toInt() and 0xFF
+        bb.get() // reserved
+        val width = bb.short.toInt() and 0xFFFF
+        val height = bb.short.toInt() and 0xFFFF
+        val fpsX10 = bb.short.toInt() and 0xFFFF
+        val bitrateKbps = bb.int
+        val rttUs = bb.int
+        val ipLen = bb.short.toInt() and 0xFFFF
+        if (bb.remaining() < ipLen + 2) {
+            throw ProtocolException("UDP_STATE peerIpLen out of bounds: $ipLen")
+        }
+        val ipBytes = ByteArray(ipLen)
+        if (ipLen > 0) bb.get(ipBytes)
+        val nameLen = bb.short.toInt() and 0xFFFF
+        if (bb.remaining() < nameLen) {
+            throw ProtocolException("UDP_STATE peerNameLen out of bounds: $nameLen")
+        }
+        val nameBytes = ByteArray(nameLen)
+        if (nameLen > 0) bb.get(nameBytes)
+        return UdpStateMsg(
+            state = state,
+            streaming = streaming,
+            codec = codec,
+            width = width,
+            height = height,
+            fpsX10 = fpsX10,
+            bitrateKbps = bitrateKbps,
+            rttUs = rttUs,
+            peerIp = String(ipBytes, StandardCharsets.UTF_8),
+            peerName = String(nameBytes, StandardCharsets.UTF_8),
+        )
+    }
+
+    fun encodeUdpClipboardImage(paste: Boolean, imageBytes: ByteArray): ByteArray {
+        if (imageBytes.size + 1 > MAX_PAYLOAD_LEN) {
+            throw IllegalArgumentException("Clipboard image exceeds max payload length")
+        }
+        val out = ByteArray(1 + imageBytes.size)
+        out[0] = if (paste) 1.toByte() else 0.toByte()
+        if (imageBytes.isNotEmpty()) {
+            System.arraycopy(imageBytes, 0, out, 1, imageBytes.size)
+        }
+        return out
+    }
+
+    @Throws(ProtocolException::class)
+    fun decodeUdpClipboardImage(payload: ByteArray): UdpClipboardImageMsg {
+        if (payload.isEmpty()) {
+            throw ProtocolException("Truncated UDP_CLIPBOARD_IMAGE frame")
+        }
+        val paste = (payload[0].toInt() and 0xFF) != 0
+        val img = payload.copyOfRange(1, payload.size)
+        return UdpClipboardImageMsg(paste, img)
     }
 
     private fun leBuffer(size: Int): ByteBuffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)

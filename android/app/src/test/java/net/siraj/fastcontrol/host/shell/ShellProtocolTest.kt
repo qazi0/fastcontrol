@@ -466,6 +466,150 @@ class ShellProtocolTest {
     }
 
     @Test
+    fun directUdpWireCodecsMatchCanonicalLeContract() {
+        assertEquals(0x200, ShellProtocol.CAP_INPROCESS_UDP)
+        assertEquals(0x40, ShellProtocol.C2S_UDP_START)
+        assertEquals(0x41, ShellProtocol.C2S_UDP_STOP)
+        assertEquals(0x42, ShellProtocol.C2S_UDP_UPSERT_CLIENT)
+        assertEquals(0x43, ShellProtocol.C2S_UDP_REMOVE_CLIENT)
+        assertEquals(0x44, ShellProtocol.C2S_UDP_SET_LINK_BUDGET)
+        assertEquals(0x45, ShellProtocol.C2S_UDP_DISCONNECT_PEER)
+        assertEquals(0xA0, ShellProtocol.S2C_UDP_ACK)
+        assertEquals(0xA1, ShellProtocol.S2C_UDP_STATE)
+        assertEquals(0xA2, ShellProtocol.S2C_UDP_CLIPBOARD_IMAGE)
+
+        val seed64 = ByteArray(64) { (it + 7).toByte() }
+        val xPk = ByteArray(32) { (it + 1).toByte() }
+        val edPk = ByteArray(32) { (it + 33).toByte() }
+        val client = ShellProtocol.UdpClientEntry(xPk, edPk, "Work Mac")
+        val start = ShellProtocol.UdpStartMsg(
+            port = 47910,
+            defaultBitrateKbps = 12_000,
+            maxBitrateKbps = 14_000,
+            lanFloorKbps = 8_400,
+            seed64 = seed64,
+            hostName = "Galaxy A73",
+            clients = listOf(client),
+        )
+        val startBytes = ShellProtocol.encodeUdpStart(start)
+        // Verify exact #366/#367 LE offsets: port@0, maxKbps@2, defaultKbps@6, lanFloorKbps@10
+        val bb = java.nio.ByteBuffer.wrap(startBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(47910, bb.short.toInt() and 0xFFFF)
+        assertEquals(14_000, bb.int)
+        assertEquals(12_000, bb.int)
+        assertEquals(8_400, bb.int)
+        assertEquals(start, ShellProtocol.decodeUdpStart(startBytes))
+
+        val upsertBytes = ShellProtocol.encodeUdpUpsertClient(client)
+        assertEquals(client, ShellProtocol.decodeUdpUpsertClient(upsertBytes))
+
+        val remBytes = ShellProtocol.encodeUdpRemoveClient(xPk)
+        assertArrayEquals(xPk, ShellProtocol.decodeUdpRemoveClient(remBytes))
+
+        val budget = ShellProtocol.UdpLinkBudgetMsg(defaultBitrateKbps = 8_000, maxBitrateKbps = 10_000, lanFloorKbps = 6_000)
+        val budgetBytes = ShellProtocol.encodeUdpLinkBudget(budget)
+        assertEquals(12, budgetBytes.size)
+        val bbb = java.nio.ByteBuffer.wrap(budgetBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        assertEquals(8_000, bbb.int)
+        assertEquals(10_000, bbb.int)
+        assertEquals(6_000, bbb.int)
+        assertEquals(budget, ShellProtocol.decodeUdpLinkBudget(budgetBytes))
+
+        val ack = ShellProtocol.UdpAckMsg(ShellProtocol.C2S_UDP_START, ok = true, value = 47910L, error = "")
+        val ackBytes = ShellProtocol.encodeUdpAck(ack)
+        assertEquals(12, ackBytes.size)
+        assertEquals(ack, ShellProtocol.decodeUdpAck(ackBytes))
+
+        val ackErr = ShellProtocol.UdpAckMsg(ShellProtocol.C2S_UDP_UPSERT_CLIENT, ok = false, value = -1L, error = "bad key")
+        assertEquals(ackErr, ShellProtocol.decodeUdpAck(ShellProtocol.encodeUdpAck(ackErr)))
+
+        val state = ShellProtocol.UdpStateMsg(
+            state = 3,
+            streaming = true,
+            codec = ShellProtocol.CODEC_HEVC,
+            width = 1080,
+            height = 2400,
+            fpsX10 = 900,
+            bitrateKbps = 12_000,
+            rttUs = 4_200,
+            peerIp = "192.168.1.101",
+            peerName = "M5-MacBook-Pro",
+        )
+        val stateBytes = ShellProtocol.encodeUdpState(state)
+        assertEquals(22 + "192.168.1.101".length + "M5-MacBook-Pro".length, stateBytes.size)
+        assertEquals(state, ShellProtocol.decodeUdpState(stateBytes))
+
+        val img = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)
+        val imgMsg = ShellProtocol.decodeUdpClipboardImage(ShellProtocol.encodeUdpClipboardImage(true, img))
+        assertTrue(imgMsg.paste)
+        assertArrayEquals(img, imgMsg.imageBytes)
+    }
+
+    @Test
+    fun pcm16SilenceGateOperatingRateAndNonBlockingAudioWriter() {
+        // Silence gate: digital zero and <=4 noise floor are silent; >4 triggers sound + 250ms hangover
+        val silent = ByteArray(960)
+        val tinyNoise = ByteArray(960)
+        tinyNoise[0] = 4 // +4
+        tinyNoise[2] = (-4).toByte()
+        tinyNoise[3] = (-1).toByte() // -4 in LE signed 16-bit
+        val loud = ByteArray(960)
+        loud[10] = 0x20
+        loud[11] = 0x01 // +288
+
+        assertTrue(ShellAudioCapturer.isSilentPcm16(silent, silent.size))
+        assertTrue(ShellAudioCapturer.isSilentPcm16(tinyNoise, tinyNoise.size))
+        assertFalse(ShellAudioCapturer.isSilentPcm16(loud, loud.size))
+
+        val gate = ShellAudioCapturer.SilenceGate(hangoverMs = 250L, threshold = 4)
+        assertFalse(gate.shouldTransmit(silent, silent.size, nowMs = 1_000L))
+        assertTrue(gate.shouldTransmit(loud, loud.size, nowMs = 1_100L))
+        assertTrue(gate.shouldTransmit(silent, silent.size, nowMs = 1_349L))
+        assertFalse(gate.shouldTransmit(silent, silent.size, nowMs = 1_350L))
+
+        // Venus operating-rate headroom: 60/90 fps on SM7325 (hwMax=102.4) clocks Venus at 102
+        assertEquals(102, ShellVideoEncoder.selectOperatingRate(90, 102.4))
+        assertEquals(102, ShellVideoEncoder.selectOperatingRate(60, 102.4))
+        assertEquals(120, ShellVideoEncoder.selectOperatingRate(120, 0.0))
+
+        // Direct UDP budget & ABR clamp parity
+        val budget24g = ShellDirectUdpHost.sanitizeBudget(ShellProtocol.UdpLinkBudgetMsg(12_000, 14_000, 8_400))
+        assertEquals(12_000, ShellDirectUdpHost.resolveInitialBitrateKbps(24_000, budget24g))
+        assertEquals(8_400, ShellDirectUdpHost.clampAbrBitrateKbps(6_000, budget24g.lanFloorKbps, budget24g.maxBitrateKbps))
+        assertEquals(3_500, ShellDirectUdpHost.clampAbrBitrateKbps(3_500, budget24g.lanFloorKbps, budget24g.maxBitrateKbps))
+
+        // FrameWriter non-blocking tryWriteAudioFrame drops immediately under video backpressure
+        val baos = ByteArrayOutputStream()
+        val fw = ShellProtocol.FrameWriter(baos)
+        fw.videoBackpressureActive = true
+        assertFalse(fw.tryWriteAudioFrame(1, 100L, 48_000, 2, ShellProtocol.AUDIO_FMT_PCM16, 240, loud, 0, loud.size))
+        assertEquals(0, baos.size())
+        fw.videoBackpressureActive = false
+        assertTrue(fw.tryWriteAudioFrame(2, 200L, 48_000, 2, ShellProtocol.AUDIO_FMT_PCM16, 240, loud, 0, loud.size))
+        assertTrue(baos.size() > loud.size)
+
+        // Direct UDP host wipes req.seed64 even on early error return (closed / missing native lib)
+        val input = ShellInputController({}, {}, { _, _ -> })
+        val video = ShellVideoEncoder(fw, {}, { _, _ -> })
+        val audio = ShellAudioCapturer(fw, { _, _ -> })
+        val directHost = ShellDirectUdpHost(input, video, audio, {}, { _, _ -> }, {}, {})
+        val seed64 = ByteArray(64) { 0x5A }
+        val startReq = ShellProtocol.UdpStartMsg(
+            port = 47910,
+            defaultBitrateKbps = 12_000,
+            maxBitrateKbps = 14_000,
+            lanFloorKbps = 8_400,
+            seed64 = seed64,
+            hostName = "TestPhone",
+            clients = emptyList(),
+        )
+        directHost.close()
+        val closedAck = directHost.start(startReq)
+        assertFalse(closedAck.ok)
+        assertTrue(seed64.all { it == 0.toByte() })
+    }
+
+    @Test
     fun loopbackTcpConstantsAndFramingRoundTrip() {
         assertEquals("127.0.0.1", ShellProtocol.LOOPBACK_HOST)
         assertEquals(47919, ShellProtocol.DEFAULT_PORT)

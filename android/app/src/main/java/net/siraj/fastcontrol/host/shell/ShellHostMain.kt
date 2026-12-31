@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import net.siraj.fastcontrol.bridge.ScreenHostNative
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.BufferedReader
@@ -153,6 +154,7 @@ object ShellHostMain {
         if (inputController?.hasClipboardCapability() == true) caps = caps or ShellProtocol.CAP_CLIPBOARD
         if (ShellAudioCapturer.supportsPlaybackPolicy()) caps = caps or ShellProtocol.CAP_AUDIO_PLAYBACK
         if (ShellAudioCapturer.supportsRemoteSubmix()) caps = caps or ShellProtocol.CAP_AUDIO_REMOTE_SUBMIX
+        if (ScreenHostNative.ensureLoadedForShell()) caps = caps or ShellProtocol.CAP_INPROCESS_UDP
         return caps
     }
 
@@ -554,15 +556,8 @@ object ShellHostMain {
         }
 
         private val inputController = ShellInputController(
-            onClipboardChanged = { text ->
-                sendSafe(
-                    ShellProtocol.S2C_CLIPBOARD_DATA,
-                    ShellProtocol.encodeClipboardData(ShellProtocol.CLIP_SOURCE_ASYNC_CHANGE, text),
-                )
-            },
-            onDisplayStateChanged = { info ->
-                emitDisplayInfo(info)
-            },
+            onClipboardChanged = { text -> handleClipboardChanged(text) },
+            onDisplayStateChanged = { info -> emitDisplayInfo(info) },
             onError = { code, msg ->
                 sendSafe(ShellProtocol.S2C_ERROR, ShellProtocol.encodeError(code, msg))
             },
@@ -570,9 +565,7 @@ object ShellHostMain {
 
         private val videoEncoder = ShellVideoEncoder(
             writer = writer,
-            onDisplayInfoChanged = { info ->
-                emitDisplayInfo(info)
-            },
+            onDisplayInfoChanged = { info -> emitDisplayInfo(info) },
             onError = { code, msg ->
                 sendSafe(ShellProtocol.S2C_ERROR, ShellProtocol.encodeError(code, msg))
             },
@@ -583,6 +576,25 @@ object ShellHostMain {
             onError = { code, msg ->
                 sendSafe(ShellProtocol.S2C_ERROR, ShellProtocol.encodeError(code, msg))
             },
+        )
+
+        private val directUdpHost = ShellDirectUdpHost(
+            inputController = inputController,
+            videoEncoder = videoEncoder,
+            audioCapturer = audioCapturer,
+            onUdpStateChanged = { stateMsg ->
+                sendSafe(ShellProtocol.S2C_UDP_STATE, ShellProtocol.encodeUdpState(stateMsg))
+            },
+            onClipboardImage = { paste, imageBytes ->
+                sendSafe(
+                    ShellProtocol.S2C_UDP_CLIPBOARD_IMAGE,
+                    ShellProtocol.encodeUdpClipboardImage(paste, imageBytes),
+                )
+            },
+            onVideoRunningChanged = {
+                stateMonitorLock.withLock { stateMonitorCond.signalAll() }
+            },
+            onDisplayInfoChanged = { info -> emitDisplayInfo(info) },
         )
 
         @Volatile
@@ -610,6 +622,7 @@ object ShellHostMain {
             videoCtrlExecutor.shutdownNow()
             runCatching { videoCtrlExecutor.awaitTermination(1_000L, TimeUnit.MILLISECONDS) }
             inputController.stopClipboardWatch()
+            directUdpHost.close()
             audioCapturer.stop()
             videoEncoder.stop()
             inputController.releaseAllTouches(0)
@@ -619,14 +632,24 @@ object ShellHostMain {
             onClosed(this)
         }
 
+        private fun handleClipboardChanged(text: String) {
+            if (!directUdpHost.sendClipboardTextIfConnected(text)) {
+                sendSafe(
+                    ShellProtocol.S2C_CLIPBOARD_DATA,
+                    ShellProtocol.encodeClipboardData(ShellProtocol.CLIP_SOURCE_ASYNC_CHANGE, text),
+                )
+            }
+        }
+
         private fun emitDisplayInfo(info: ShellProtocol.DisplayInfoMsg) {
             inputController.updateCachedDisplaySize(info.displayWidth, info.displayHeight)
+            directUdpHost.onDisplayStateChanged(info)
             sendSafe(ShellProtocol.S2C_DISPLAY_INFO, ShellProtocol.encodeDisplayInfo(info))
         }
 
-        private fun submitVideoCtrl(task: () -> Unit) {
-            if (closed.get()) return
-            try {
+        private fun submitVideoCtrl(task: () -> Unit): Boolean {
+            if (closed.get()) return false
+            return try {
                 videoCtrlExecutor.execute {
                     if (closed.get()) return@execute
                     try {
@@ -637,8 +660,10 @@ object ShellHostMain {
                         }
                     }
                 }
+                true
             } catch (_: RejectedExecutionException) {
                 // Session is closing.
+                false
             }
         }
 
@@ -790,10 +815,73 @@ object ShellHostMain {
 
                 ShellProtocol.C2S_AUDIO_START -> {
                     val cfg = ShellProtocol.decodeAudioStart(frame.payload)
-                    audioCapturer.start(cfg)
+                    submitVideoCtrl {
+                        audioCapturer.start(cfg)
+                    }
                 }
 
-                ShellProtocol.C2S_AUDIO_STOP -> audioCapturer.stop()
+                ShellProtocol.C2S_AUDIO_STOP -> {
+                    submitVideoCtrl {
+                        audioCapturer.stop()
+                    }
+                }
+
+                ShellProtocol.C2S_UDP_START -> {
+                    val req = try {
+                        ShellProtocol.decodeUdpStart(frame.payload)
+                    } finally {
+                        frame.payload.fill(0)
+                    }
+                    val submitted = submitVideoCtrl {
+                        val ack = try {
+                            directUdpHost.start(req)
+                        } finally {
+                            req.seed64.fill(0)
+                        }
+                        sendSafe(ShellProtocol.S2C_UDP_ACK, ShellProtocol.encodeUdpAck(ack))
+                    }
+                    if (!submitted) {
+                        req.seed64.fill(0)
+                    }
+                }
+
+                ShellProtocol.C2S_UDP_STOP -> {
+                    submitVideoCtrl {
+                        val ack = directUdpHost.stop()
+                        sendSafe(ShellProtocol.S2C_UDP_ACK, ShellProtocol.encodeUdpAck(ack))
+                    }
+                }
+
+                ShellProtocol.C2S_UDP_UPSERT_CLIENT -> {
+                    val entry = ShellProtocol.decodeUdpUpsertClient(frame.payload)
+                    submitVideoCtrl {
+                        val ack = directUdpHost.upsertClient(entry)
+                        sendSafe(ShellProtocol.S2C_UDP_ACK, ShellProtocol.encodeUdpAck(ack))
+                    }
+                }
+
+                ShellProtocol.C2S_UDP_REMOVE_CLIENT -> {
+                    val pk = ShellProtocol.decodeUdpRemoveClient(frame.payload)
+                    submitVideoCtrl {
+                        val ack = directUdpHost.removeClient(pk)
+                        sendSafe(ShellProtocol.S2C_UDP_ACK, ShellProtocol.encodeUdpAck(ack))
+                    }
+                }
+
+                ShellProtocol.C2S_UDP_SET_LINK_BUDGET -> {
+                    val budget = ShellProtocol.decodeUdpLinkBudget(frame.payload)
+                    submitVideoCtrl {
+                        val ack = directUdpHost.setLinkBudget(budget)
+                        sendSafe(ShellProtocol.S2C_UDP_ACK, ShellProtocol.encodeUdpAck(ack))
+                    }
+                }
+
+                ShellProtocol.C2S_UDP_DISCONNECT_PEER -> {
+                    submitVideoCtrl {
+                        val ack = directUdpHost.disconnectPeer()
+                        sendSafe(ShellProtocol.S2C_UDP_ACK, ShellProtocol.encodeUdpAck(ack))
+                    }
+                }
 
                 ShellProtocol.C2S_INPUT_TOUCH -> {
                     inputController.injectTouch(ShellProtocol.decodeTouch(frame.payload), 0)

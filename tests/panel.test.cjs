@@ -441,6 +441,24 @@ test("macOS desktop client exposes Open Live Screen on right rail, Open In Full 
   await selfH.settle();
   assert.doesNotMatch(selfH.part("act"), /Open Live Screen/);
   assert.doesNotMatch(selfH.part("ctl"), /Open In Full Screen|Cursor Highlight|Sync Clipboard/);
+
+  // Android hosts use independent streamAudioAndroid preference (defaulting false even if desktop streamAudio is true).
+  const androidH = harness({
+    platform: "android",
+    name: "SM-A736B",
+    caps: { screen: true, clipboard: true, codex: false, claude: false, antigravity: false, grok: false },
+    report: { screen: { available: true, permissions: {} }, host: { platform: "android" } },
+  });
+  androidH.c.Native.clientPlatform = () => "macos";
+  androidH.c.Native.screenVersion = () => 2;
+  androidH.c.window.onScreenPrefs({ openFullScreen: true, streamAudio: true, streamAudioAndroid: false });
+  androidH.c.openPanel("m1", true);
+  await androidH.settle();
+  const androidCtl = androidH.part("ctl");
+  assert.match(androidCtl, /aria-checked="false"[^>]*data-switch="streamAudio"/);
+  androidH.click("[data-switch]", { switch: "streamAudio" }, { "aria-checked": "false" });
+  assert.equal(androidH.bridge.some((x) => x[0] === "setScreenPrefs" && x[1].streamAudioAndroid === true && x[1].streamAudio === true), true);
+  assert.match(androidH.part("ctl"), /aria-checked="true"[^>]*data-switch="streamAudio"/);
 });
 
 test("Home Running holds recently finished sessions briefly without duplicating Recent before gliding them out", () => {

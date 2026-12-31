@@ -14,6 +14,8 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -36,6 +38,7 @@ internal data class ShellHelloAck(
     val supportsScreenOff: Boolean get() = (caps and ShellIpcWire.CAP_SCREEN_OFF) != 0
     val supportsClipboard: Boolean get() = (caps and ShellIpcWire.CAP_CLIPBOARD) != 0
     val supportsAudio: Boolean get() = (caps and (ShellIpcWire.CAP_AUDIO_PLAYBACK or ShellIpcWire.CAP_AUDIO_SUBMIX)) != 0
+    val supportsInprocessUdp: Boolean get() = (caps and ShellIpcWire.CAP_INPROCESS_UDP) != 0
 }
 
 internal data class ShellDisplayInfo(
@@ -70,6 +73,32 @@ internal data class ShellAudioFrame(
     val pcm16: ByteArray,
 )
 
+internal data class ShellUdpClientEntry(
+    val x25519Pk: ByteArray,
+    val ed25519Pk: ByteArray,
+    val deviceName: String,
+)
+
+internal data class ShellUdpAck(
+    val reqOp: Int,
+    val ok: Boolean,
+    val value: Long,
+    val error: String,
+)
+
+internal data class ShellUdpState(
+    val state: Int,
+    val streaming: Boolean,
+    val codec: Int,
+    val width: Int,
+    val height: Int,
+    val fpsX10: Int,
+    val bitrateKbps: Int,
+    val rttUs: Int,
+    val peerIp: String,
+    val peerName: String,
+)
+
 internal interface ShellDaemonListener {
     fun onVideoFrame(frame: ShellVideoFrame)
 
@@ -100,6 +129,9 @@ internal interface ShellDaemonListener {
     fun onAudioFrame(frame: ShellAudioFrame)
     fun onDisplayInfo(info: ShellDisplayInfo)
     fun onClipboardData(source: Int, text: String)
+    fun onDirectUdpAck(ack: ShellUdpAck) = Unit
+    fun onDirectUdpState(state: ShellUdpState) = Unit
+    fun onDirectUdpClipboardImage(imageBytes: ByteArray, paste: Boolean) = Unit
     fun onError(code: Int, message: String)
     fun onDisconnected()
 }
@@ -135,6 +167,12 @@ internal object ShellIpcWire {
     const val C2S_SET_SCREEN_OFF = 0x25
     const val C2S_CLIPBOARD_GET = 0x30
     const val C2S_CLIPBOARD_SET = 0x31
+    const val C2S_UDP_START = 0x40
+    const val C2S_UDP_STOP = 0x41
+    const val C2S_UDP_UPSERT_CLIENT = 0x42
+    const val C2S_UDP_REMOVE_CLIENT = 0x43
+    const val C2S_UDP_SET_LINK_BUDGET = 0x44
+    const val C2S_UDP_DISCONNECT_PEER = 0x45
     const val C2S_SHUTDOWN = 0x7F
 
     // Daemon -> Client
@@ -144,6 +182,9 @@ internal object ShellIpcWire {
     const val S2C_VIDEO_FRAME = 0x90
     const val S2C_AUDIO_FRAME = 0x91
     const val S2C_CLIPBOARD_DATA = 0x92
+    const val S2C_UDP_ACK = 0xA0
+    const val S2C_UDP_STATE = 0xA1
+    const val S2C_UDP_CLIPBOARD_IMAGE = 0xA2
     const val S2C_ERROR = 0xFF
 
     // Hello flags
@@ -159,6 +200,7 @@ internal object ShellIpcWire {
     const val CAP_CLIPBOARD = 1 shl 6
     const val CAP_AUDIO_PLAYBACK = 1 shl 7
     const val CAP_AUDIO_SUBMIX = 1 shl 8
+    const val CAP_INPROCESS_UDP = 1 shl 9
 
     // Touch actions
     const val TOUCH_DOWN = 0
@@ -325,6 +367,116 @@ internal object ShellIpcWire {
         return out
     }
 
+    fun encodeUdpStart(
+        port: Int,
+        maxBitrateKbps: Int,
+        defaultBitrateKbps: Int,
+        lanFloorKbps: Int,
+        seed64: ByteArray,
+        hostName: String,
+        clients: List<ShellUdpClientEntry>,
+    ): ByteArray {
+        require(seed64.size == 64) { "Host UDP identity seed must be 64 bytes" }
+        val hostNameBytes = hostName.toByteArray(Charsets.UTF_8).let {
+            if (it.size <= 128) it else it.copyOf(128)
+        }
+        val validClients = clients.filter { it.x25519Pk.size == 32 && it.ed25519Pk.size == 32 }.take(128)
+        val encodedNames = validClients.map { c ->
+            c.deviceName.toByteArray(Charsets.UTF_8).let { if (it.size <= 128) it else it.copyOf(128) }
+        }
+        var total = 2 + 4 + 4 + 4 + 64 + 2 + hostNameBytes.size + 2
+        for (nb in encodedNames) {
+            total += 32 + 32 + 2 + nb.size
+        }
+        val buf = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(port.coerceIn(0, 65535).toShort())
+        buf.putInt(maxBitrateKbps.coerceAtLeast(500))
+        buf.putInt(defaultBitrateKbps.coerceAtLeast(500))
+        buf.putInt(lanFloorKbps.coerceAtLeast(500))
+        buf.put(seed64)
+        buf.putShort(hostNameBytes.size.toShort())
+        buf.put(hostNameBytes)
+        buf.putShort(validClients.size.toShort())
+        for (i in validClients.indices) {
+            val c = validClients[i]
+            val nb = encodedNames[i]
+            buf.put(c.x25519Pk)
+            buf.put(c.ed25519Pk)
+            buf.putShort(nb.size.toShort())
+            buf.put(nb)
+        }
+        return buf.array()
+    }
+
+    fun encodeUdpUpsertClient(x25519Pk: ByteArray, ed25519Pk: ByteArray, deviceName: String): ByteArray {
+        require(x25519Pk.size == 32 && ed25519Pk.size == 32) { "Client keys must be 32 bytes each" }
+        val nameBytes = deviceName.toByteArray(Charsets.UTF_8).let {
+            if (it.size <= 128) it else it.copyOf(128)
+        }
+        val buf = ByteBuffer.allocate(32 + 32 + 2 + nameBytes.size).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put(x25519Pk)
+        buf.put(ed25519Pk)
+        buf.putShort(nameBytes.size.toShort())
+        buf.put(nameBytes)
+        return buf.array()
+    }
+
+    fun encodeUdpRemoveClient(x25519Pk: ByteArray): ByteArray {
+        require(x25519Pk.size == 32) { "Client X25519 key must be 32 bytes" }
+        return x25519Pk.copyOf()
+    }
+
+    fun encodeUdpLinkBudget(defaultBitrateKbps: Int, maxBitrateKbps: Int, lanFloorKbps: Int): ByteArray =
+        ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(defaultBitrateKbps.coerceAtLeast(500))
+            .putInt(maxBitrateKbps.coerceAtLeast(500))
+            .putInt(lanFloorKbps.coerceAtLeast(500))
+            .array()
+
+    fun decodeUdpAck(payload: ByteArray): ShellUdpAck {
+        if (payload.size < 12) throw IOException("Short S2C_UDP_ACK: ${payload.size}")
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val reqOp = buf.get().toInt() and 0xFF
+        val ok = buf.get().toInt() != 0
+        val value = buf.long
+        val errLen = (buf.short.toInt() and 0xFFFF).coerceAtMost(payload.size - 12)
+        val err = if (errLen > 0) String(payload, 12, errLen, Charsets.UTF_8) else ""
+        return ShellUdpAck(reqOp, ok, value, err)
+    }
+
+    fun decodeUdpState(payload: ByteArray): ShellUdpState {
+        if (payload.size < 22) throw IOException("Short S2C_UDP_STATE: ${payload.size}")
+        val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val state = buf.get().toInt() and 0xFF
+        val streaming = buf.get().toInt() != 0
+        val codec = buf.get().toInt() and 0xFF
+        buf.get() // reserved
+        val width = buf.short.toInt() and 0xFFFF
+        val height = buf.short.toInt() and 0xFFFF
+        val fpsX10 = buf.short.toInt() and 0xFFFF
+        val bitrateKbps = buf.int
+        val rttUs = buf.int
+        val ipLen = buf.short.toInt() and 0xFFFF
+        if (buf.remaining() < ipLen + 2) throw IOException("Truncated S2C_UDP_STATE peerIp")
+        val ipBytes = ByteArray(ipLen)
+        if (ipLen > 0) buf.get(ipBytes)
+        val nameLen = (buf.short.toInt() and 0xFFFF).coerceAtMost(buf.remaining())
+        val nameBytes = ByteArray(nameLen)
+        if (nameLen > 0) buf.get(nameBytes)
+        return ShellUdpState(
+            state = state,
+            streaming = streaming,
+            codec = codec,
+            width = width,
+            height = height,
+            fpsX10 = fpsX10,
+            bitrateKbps = bitrateKbps,
+            rttUs = rttUs,
+            peerIp = String(ipBytes, Charsets.UTF_8),
+            peerName = String(nameBytes, Charsets.UTF_8),
+        )
+    }
+
     fun decodeHelloAck(payload: ByteArray): ShellHelloAck {
         if (payload.size < 24) throw IOException("Short S2C_HELLO_ACK: ${payload.size}")
         val buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
@@ -398,6 +550,11 @@ internal class ShellDaemonClient(
     private val ipcPort: Int = ShellIpcWire.DEFAULT_IPC_PORT,
 ) {
     private val writeLock = Any()
+    private val udpRpcLock = Any()
+    private val udpAckLock = Any()
+    private var pendingAckOp: Int = -1
+    private var pendingAckLatch: CountDownLatch? = null
+    private var pendingAckResult: ShellUdpAck? = null
     private val running = AtomicBoolean(false)
     private val staleDeltaDrops = AtomicLong(0L)
     @Volatile private var socket: Socket? = null
@@ -577,6 +734,105 @@ internal class ShellDaemonClient(
         send(ShellIpcWire.C2S_CLIPBOARD_SET, ShellIpcWire.encodeClipboardSet(text, paste))
 
     fun requestDisplayInfo(): Boolean = send(ShellIpcWire.C2S_GET_DISPLAY_INFO, ByteArray(0))
+
+    fun startDirectUdp(
+        port: Int,
+        maxBitrateKbps: Int,
+        defaultBitrateKbps: Int,
+        lanFloorKbps: Int,
+        seed64: ByteArray,
+        hostName: String,
+        clients: List<ShellUdpClientEntry>,
+        timeoutMs: Long = 2_000L,
+    ): ShellUdpAck? {
+        val payload = ShellIpcWire.encodeUdpStart(
+            port = port,
+            maxBitrateKbps = maxBitrateKbps,
+            defaultBitrateKbps = defaultBitrateKbps,
+            lanFloorKbps = lanFloorKbps,
+            seed64 = seed64,
+            hostName = hostName,
+            clients = clients,
+        )
+        return try {
+            sendUdpRpc(ShellIpcWire.C2S_UDP_START, payload, timeoutMs)
+        } finally {
+            payload.fill(0)
+        }
+    }
+
+    fun stopDirectUdp(timeoutMs: Long = 2_000L): ShellUdpAck? =
+        sendUdpRpc(ShellIpcWire.C2S_UDP_STOP, ByteArray(0), timeoutMs)
+
+    fun upsertDirectUdpClient(
+        x25519Pk: ByteArray,
+        ed25519Pk: ByteArray,
+        deviceName: String,
+        timeoutMs: Long = 2_000L,
+    ): ShellUdpAck? = sendUdpRpc(
+        ShellIpcWire.C2S_UDP_UPSERT_CLIENT,
+        ShellIpcWire.encodeUdpUpsertClient(x25519Pk, ed25519Pk, deviceName),
+        timeoutMs,
+    )
+
+    fun removeDirectUdpClient(x25519Pk: ByteArray, timeoutMs: Long = 2_000L): ShellUdpAck? =
+        sendUdpRpc(ShellIpcWire.C2S_UDP_REMOVE_CLIENT, ShellIpcWire.encodeUdpRemoveClient(x25519Pk), timeoutMs)
+
+    fun setDirectUdpLinkBudget(
+        defaultBitrateKbps: Int,
+        maxBitrateKbps: Int,
+        lanFloorKbps: Int,
+        timeoutMs: Long = 2_000L,
+    ): ShellUdpAck? = sendUdpRpc(
+        ShellIpcWire.C2S_UDP_SET_LINK_BUDGET,
+        ShellIpcWire.encodeUdpLinkBudget(defaultBitrateKbps, maxBitrateKbps, lanFloorKbps),
+        timeoutMs,
+    )
+
+    fun disconnectDirectUdpPeer(timeoutMs: Long = 2_000L): ShellUdpAck? =
+        sendUdpRpc(ShellIpcWire.C2S_UDP_DISCONNECT_PEER, ByteArray(0), timeoutMs)
+
+    private fun sendUdpRpc(op: Int, payload: ByteArray, timeoutMs: Long): ShellUdpAck? {
+        if (!running.get()) return null
+        synchronized(udpRpcLock) {
+            if (!running.get()) return null
+            val latch = CountDownLatch(1)
+            synchronized(udpAckLock) {
+                pendingAckOp = op
+                pendingAckResult = null
+                pendingAckLatch = latch
+            }
+            val sent = send(op, payload)
+            if (!sent) {
+                synchronized(udpAckLock) {
+                    if (pendingAckLatch === latch) {
+                        pendingAckOp = -1
+                        pendingAckLatch = null
+                        pendingAckResult = null
+                    }
+                }
+                return null
+            }
+            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+            return synchronized(udpAckLock) {
+                val res = if (pendingAckLatch === latch) pendingAckResult else null
+                if (pendingAckLatch === latch) {
+                    pendingAckOp = -1
+                    pendingAckLatch = null
+                    pendingAckResult = null
+                }
+                res
+            }
+        }
+    }
+
+    private fun failPendingUdpAck() {
+        synchronized(udpAckLock) {
+            pendingAckOp = -1
+            pendingAckResult = null
+            pendingAckLatch?.countDown()
+        }
+    }
 
     /** One-shot synchronous clipboard read when no streaming session is open. */
     fun readClipboardOneShot(secret32: ByteArray, timeoutMs: Int = 1_500): String? {
@@ -771,6 +1027,26 @@ internal class ShellDaemonClient(
                             listener.onClipboardData(src, txt)
                         }
                     }
+                    ShellIpcWire.S2C_UDP_ACK -> {
+                        val ack = ShellIpcWire.decodeUdpAck(payload)
+                        synchronized(udpAckLock) {
+                            if (pendingAckOp == ack.reqOp && pendingAckLatch != null) {
+                                pendingAckResult = ack
+                                pendingAckLatch?.countDown()
+                            }
+                        }
+                        listener.onDirectUdpAck(ack)
+                    }
+                    ShellIpcWire.S2C_UDP_STATE -> {
+                        listener.onDirectUdpState(ShellIpcWire.decodeUdpState(payload))
+                    }
+                    ShellIpcWire.S2C_UDP_CLIPBOARD_IMAGE -> {
+                        if (payload.size > 1) {
+                            val paste = payload[0].toInt() != 0
+                            val img = payload.copyOfRange(1, payload.size)
+                            listener.onDirectUdpClipboardImage(img, paste)
+                        }
+                    }
                     ShellIpcWire.S2C_ERROR -> {
                         if (payload.size >= 4) {
                             val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
@@ -790,6 +1066,7 @@ internal class ShellDaemonClient(
             }
         } finally {
             val notify = running.getAndSet(false)
+            failPendingUdpAck()
             val s = socket
             socket = null
             output = null

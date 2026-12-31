@@ -238,7 +238,7 @@ function controlsHTML(id) {
   }
   if (!android && phone && !desktop) html += segmentHTML("mouseMode", "Mouse Mode", MOUSE_MODES, prefs.mouseMode || settings.mouseMode || "trackpad");
   if (!android && desktop && canOpenScreen(id)) html += switchHTML("openFullScreen", "Open In Full Screen", prefs.openFullScreen !== false, "Opens Live Screen In A Native Full Screen Space");
-  if (canOpenScreen(id)) html += switchHTML("streamAudio", "Stream Audio", !!prefs.streamAudio, `Plays System Audio From The ${hostNoun(id)} During Live Screen`);
+  if (canOpenScreen(id)) html += switchHTML("streamAudio", "Stream Audio", !!(android ? prefs.streamAudioAndroid : prefs.streamAudio), `Plays System Audio From The ${hostNoun(id)} During Live Screen`);
   if (hostCan(id, "clipboard") && !isLocalSelfServer(id)) html += switchHTML("autoSyncClipboard", "Sync Clipboard", settings.autoSyncClipboard, `Copies Text Between ${desktop ? desktopClientNoun() : "the Phone"} and the ${hostNoun(id)}`);
   if (!android && phone && !isLocalSelfServer(id)) html += switchHTML("cursorHighlightGlow", "Cursor Highlight", prefs.cursorHighlight ?? settings.cursorHighlightGlow, `Marks the ${hostNoun(id)} Pointer on Live Screen`);
   const providers = data.freefall?.providers || [];
@@ -692,7 +692,7 @@ function changeSetting(id, key, value) {
     return;
   }
   if (key === "streamAudio") {
-    setScreenPref({ streamAudio: !!value });
+    setScreenPref(isAndroidHost(id) ? { streamAudioAndroid: !!value } : { streamAudio: !!value });
     refreshPanel(id);
     return;
   }

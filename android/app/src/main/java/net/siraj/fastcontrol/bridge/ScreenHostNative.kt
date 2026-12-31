@@ -1,5 +1,7 @@
 package net.siraj.fastcontrol.bridge
 
+import android.os.Build
+import java.io.File
 import java.nio.ByteBuffer
 
 interface NativeHostListener {
@@ -33,7 +35,72 @@ interface NativeHostListener {
  * in libfastcontrol_screen.so.
  */
 object ScreenHostNative {
-    fun ensureLoaded() = ScreenNative.ensureLoaded()
+    @Volatile
+    private var shellLoaded: Boolean = false
+
+    fun ensureLoaded() {
+        if (shellLoaded) return
+        ScreenNative.ensureLoaded()
+        shellLoaded = true
+    }
+
+    /**
+     * Loads `libfastcontrol_screen.so` safely inside UID-2000 `app_process` (`ShellHostMain`),
+     * where `System.loadLibrary` alone cannot find the uncompressed `.so` inside `base.apk`.
+     * Never throws; returns `true` when native JNI entry points are ready.
+     */
+    fun ensureLoadedForShell(explicitApkPath: String? = null): Boolean {
+        if (shellLoaded) return true
+        synchronized(this) {
+            if (shellLoaded) return true
+            // 1. Standard Android app path (or explicit -Djava.library.path)
+            val stdLoaded = try {
+                ScreenNative.ensureLoaded()
+                true
+            } catch (_: Throwable) {
+                false
+            }
+            if (stdLoaded) {
+                shellLoaded = true
+                return true
+            }
+
+            // 2. Direct zip-path dlopen from base.apk!/lib/<abi>/libfastcontrol_screen.so
+            val candidateApks = LinkedHashSet<String>()
+            if (!explicitApkPath.isNullOrBlank()) {
+                candidateApks.add(explicitApkPath.trim())
+            }
+            runCatching {
+                ScreenHostNative::class.java.protectionDomain?.codeSource?.location?.path
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { candidateApks.add(it) }
+            System.getProperty("java.class.path")
+                ?.split(File.pathSeparatorChar)
+                ?.map { it.trim() }
+                ?.filter { it.endsWith(".apk", ignoreCase = true) }
+                ?.forEach { candidateApks.add(it) }
+
+            val abis = runCatching { Build.SUPPORTED_ABIS?.toList().orEmpty() }
+                .getOrDefault(emptyList())
+                .ifEmpty { listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+
+            for (apk in candidateApks) {
+                for (abi in abis) {
+                    val zipLibPath = "$apk!/lib/$abi/libfastcontrol_screen.so"
+                    val ok = try {
+                        System.load(zipLibPath)
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (ok) {
+                        shellLoaded = true
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
 
     @JvmStatic
     external fun nativeHostCreate(
