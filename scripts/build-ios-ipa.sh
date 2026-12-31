@@ -125,11 +125,23 @@ build_slice() {
     cp "$REPO_ROOT/ios/Info.plist" "$app_dir/Info.plist"
     plutil -convert binary1 "$app_dir/Info.plist"
 
-    # Generate crisp opaque iOS app icons from web/icon-512.png
+    # Generate crisp opaque iOS app icons + compiled Assets.car via actool
     if [ -f "$REPO_ROOT/web/icon-512.png" ]; then
         sips -z 120 120 "$REPO_ROOT/web/icon-512.png" --out "$app_dir/AppIcon60x60@2x.png" >/dev/null 2>&1
         sips -z 180 180 "$REPO_ROOT/web/icon-512.png" --out "$app_dir/AppIcon60x60@3x.png" >/dev/null 2>&1
         sips -z 152 152 "$REPO_ROOT/web/icon-512.png" --out "$app_dir/AppIcon76x76@2x.png" >/dev/null 2>&1
+        local xcassets="$build_dir/Assets.xcassets"
+        mkdir -p "$xcassets/AppIcon.appiconset"
+        sips -z 1024 1024 "$REPO_ROOT/web/icon-512.png" --out "$xcassets/AppIcon.appiconset/icon-1024.png" >/dev/null 2>&1
+        cat > "$xcassets/Contents.json" <<'JSON'
+{"info":{"author":"xcode","version":1}}
+JSON
+        cat > "$xcassets/AppIcon.appiconset/Contents.json" <<'JSON'
+{"images":[{"filename":"icon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+JSON
+        xcrun actool "$xcassets" --compile "$app_dir" --platform "$sdk_name" \
+            --minimum-deployment-target 16.0 --app-icon AppIcon \
+            --output-partial-info-plist "$build_dir/assetcatalog_info.plist" >/dev/null 2>&1 || true
     fi
 
     if [ "$sdk_name" = "iphonesimulator" ]; then

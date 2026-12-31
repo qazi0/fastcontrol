@@ -1,8 +1,8 @@
 /*
  * fastcontrol: Native iOS Live Screen Viewer
- * Zero-copy VideoToolbox AVSampleBufferDisplayLayer + C17 md_transport_client + AudioUnit RemoteIO.
- * Supports iPhone/iPad -> Mac, Windows, and Android hosts with 120 Hz ProMotion, touch/trackpad,
- * remote keyboard, clipboard paste, and low-latency audio.
+ * Zero-copy VideoToolbox AVSampleBufferVideoRenderer (direct off-main-thread enqueue) +
+ * C17 md_transport_client + wait-free SPSC AudioUnit RemoteIO + atomic clipboard paste.
+ * Supports iPhone/iPad -> Mac, Windows, and Android hosts up to 120 Hz ProMotion.
  */
 
 #import "FcIosScreenViewController.h"
@@ -282,31 +282,37 @@ private:
 };
 
 /* =========================================================================
- * Low-Latency iOS AudioUnit RemoteIO PCM16 Player
+ * Wait-Free SPSC CoreAudio RemoteIO PCM16 Player (Zero RT Locks + Cosine PLC)
  * ========================================================================= */
 
 class FcIosAudioPlayer {
 public:
     FcIosAudioPlayer() {
         ring_.assign(kRingSamples, 0);
-        pthread_mutex_init(&mu_, NULL);
+        pthread_mutex_init(&ctrl_mu_, NULL);
+        read_pos_.store(0u, std::memory_order_relaxed);
+        write_pos_.store(0u, std::memory_order_relaxed);
+        primed_.store(false, std::memory_order_relaxed);
+        running_.store(false, std::memory_order_relaxed);
+        drop_to_.store(0u, std::memory_order_relaxed);
     }
 
     ~FcIosAudioPlayer() {
         stop();
-        pthread_mutex_destroy(&mu_);
+        pthread_mutex_destroy(&ctrl_mu_);
     }
 
     bool start(uint32_t sample_rate, uint8_t channels) {
         if (sample_rate == 0u) sample_rate = 48000u;
         if (channels == 0u || channels > 2u) channels = 2u;
-        pthread_mutex_lock(&mu_);
-        if (running_ && sample_rate_ == sample_rate && channels_ == channels) {
-            pthread_mutex_unlock(&mu_);
+
+        pthread_mutex_lock(&ctrl_mu_);
+        if (running_.load(std::memory_order_acquire) &&
+            sample_rate_ == sample_rate && channels_ == channels) {
+            pthread_mutex_unlock(&ctrl_mu_);
             return true;
         }
-        pthread_mutex_unlock(&mu_);
-        stop();
+        stopLocked();
 
         AVAudioSession *session = [AVAudioSession sharedInstance];
         [session setCategory:AVAudioSessionCategoryPlayback
@@ -322,10 +328,16 @@ public:
         desc.componentSubType = kAudioUnitSubType_RemoteIO;
         desc.componentManufacturer = kAudioUnitManufacturer_Apple;
         AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-        if (!comp) return false;
+        if (!comp) {
+            pthread_mutex_unlock(&ctrl_mu_);
+            return false;
+        }
 
         AudioUnit au = NULL;
-        if (AudioComponentInstanceNew(comp, &au) != noErr || !au) return false;
+        if (AudioComponentInstanceNew(comp, &au) != noErr || !au) {
+            pthread_mutex_unlock(&ctrl_mu_);
+            return false;
+        }
 
         AudioStreamBasicDescription asbd;
         std::memset(&asbd, 0, sizeof(asbd));
@@ -346,6 +358,7 @@ public:
                                            sizeof(asbd));
         if (st != noErr) {
             AudioComponentInstanceDispose(au);
+            pthread_mutex_unlock(&ctrl_mu_);
             return false;
         }
 
@@ -358,67 +371,99 @@ public:
                                   0,
                                   &cb,
                                   sizeof(cb));
-        if (st != noErr || AudioUnitInitialize(au) != noErr || AudioOutputUnitStart(au) != noErr) {
+        if (st != noErr || AudioUnitInitialize(au) != noErr) {
             AudioComponentInstanceDispose(au);
+            pthread_mutex_unlock(&ctrl_mu_);
             return false;
         }
 
-        pthread_mutex_lock(&mu_);
-        au_ = au;
         sample_rate_ = sample_rate;
         channels_ = channels;
-        read_pos_ = 0u;
-        write_pos_ = 0u;
-        primed_ = false;
-        running_ = true;
-        pthread_mutex_unlock(&mu_);
+        last_l_ = 0;
+        last_r_ = 0;
+        last_seq_ = 0u;
+        have_seq_ = false;
+        read_pos_.store(0u, std::memory_order_relaxed);
+        write_pos_.store(0u, std::memory_order_relaxed);
+        drop_to_.store(0u, std::memory_order_relaxed);
+        primed_.store(false, std::memory_order_relaxed);
+        au_ = au;
+        running_.store(true, std::memory_order_release);
+
+        if (AudioOutputUnitStart(au) != noErr) {
+            stopLocked();
+            pthread_mutex_unlock(&ctrl_mu_);
+            return false;
+        }
+        pthread_mutex_unlock(&ctrl_mu_);
         return true;
     }
 
-    void pushPcm16(const uint8_t *data, size_t len, uint32_t sample_rate, uint8_t channels) {
+    void pushPcm16(const uint8_t *data, size_t len, uint32_t seq, uint32_t sample_rate, uint8_t channels) {
         if (!data || len < 4u) return;
-        if (!running_ || sample_rate_ != sample_rate || channels_ != channels) {
+        if (!running_.load(std::memory_order_acquire) || sample_rate_ != sample_rate || channels_ != channels) {
             if (!start(sample_rate, channels)) return;
         }
+        /* Reject stale out-of-order audio packets (wrap-safe signed 32-bit delta). */
+        if (have_seq_ && (int32_t)(seq - last_seq_) <= 0) {
+            return;
+        }
+        last_seq_ = seq;
+        have_seq_ = true;
+
         const int16_t *samples = (const int16_t *)data;
         size_t count = len / 2u;
 
-        pthread_mutex_lock(&mu_);
-        size_t max_buf = (size_t)sample_rate_ * (size_t)channels_ / 8u; /* ~125 ms max latency cap */
-        size_t buffered = write_pos_ - read_pos_;
+        size_t w = write_pos_.load(std::memory_order_relaxed);
+        size_t r = read_pos_.load(std::memory_order_acquire);
+        size_t buffered = w - r;
+        size_t max_buf = (size_t)sample_rate_ * (size_t)channels_ / 10u; /* 100 ms ceiling */
         if (buffered + count > max_buf) {
-            size_t target = (size_t)sample_rate_ * (size_t)channels_ / 30u; /* trim to ~33 ms */
-            if (buffered > target) {
-                read_pos_ = write_pos_ - target;
+            size_t target = (size_t)sample_rate_ * (size_t)channels_ / 40u; /* trim to 25 ms */
+            if (w > target) {
+                drop_to_.store(w - target, std::memory_order_release);
             }
         }
+        size_t free_space = kRingSamples - buffered;
+        if (count >= free_space) {
+            return;
+        }
         for (size_t i = 0u; i < count; ++i) {
-            ring_[(write_pos_++) & kRingMask] = samples[i];
+            ring_[(w + i) & kRingMask] = samples[i];
         }
+        size_t next_w = w + count;
+        write_pos_.store(next_w, std::memory_order_release);
+
         size_t prime_threshold = (size_t)sample_rate_ * (size_t)channels_ / 50u; /* 20 ms */
-        if (!primed_ && (write_pos_ - read_pos_) >= prime_threshold) {
-            primed_ = true;
+        if (!primed_.load(std::memory_order_relaxed) && (next_w - r) >= prime_threshold) {
+            primed_.store(true, std::memory_order_release);
         }
-        pthread_mutex_unlock(&mu_);
     }
 
     void stop() {
-        pthread_mutex_lock(&mu_);
+        pthread_mutex_lock(&ctrl_mu_);
+        stopLocked();
+        pthread_mutex_unlock(&ctrl_mu_);
+    }
+
+private:
+    void stopLocked() {
+        running_.store(false, std::memory_order_release);
+        primed_.store(false, std::memory_order_release);
         AudioUnit au = au_;
         au_ = NULL;
-        running_ = false;
-        primed_ = false;
-        read_pos_ = 0u;
-        write_pos_ = 0u;
-        pthread_mutex_unlock(&mu_);
         if (au) {
             AudioOutputUnitStop(au);
             AudioUnitUninitialize(au);
             AudioComponentInstanceDispose(au);
         }
+        read_pos_.store(0u, std::memory_order_relaxed);
+        write_pos_.store(0u, std::memory_order_relaxed);
+        drop_to_.store(0u, std::memory_order_relaxed);
+        have_seq_ = false;
     }
 
-private:
+    /* Strictly wait-free CoreAudio RT thread callback: ZERO mutexes, ZERO allocations. */
     static OSStatus renderCallback(void *inRefCon,
                                    AudioUnitRenderActionFlags *ioActionFlags,
                                    const AudioTimeStamp *inTimeStamp,
@@ -433,37 +478,75 @@ private:
         int16_t *out = (int16_t *)ioData->mBuffers[0].mData;
         if (!out) return noErr;
 
-        pthread_mutex_lock(&self->mu_);
-        size_t needed = (size_t)inNumberFrames * (size_t)self->channels_;
-        size_t avail = self->write_pos_ - self->read_pos_;
-        if (!self->primed_ || avail == 0u) {
+        uint8_t ch = self->channels_;
+        size_t needed = (size_t)inNumberFrames * (size_t)ch;
+
+        if (!self->running_.load(std::memory_order_acquire) ||
+            !self->primed_.load(std::memory_order_acquire)) {
             std::memset(out, 0, needed * sizeof(int16_t));
-            pthread_mutex_unlock(&self->mu_);
             return noErr;
         }
+
+        size_t r = self->read_pos_.load(std::memory_order_relaxed);
+        size_t w = self->write_pos_.load(std::memory_order_acquire);
+        size_t want_drop = self->drop_to_.load(std::memory_order_acquire);
+        if (want_drop > r && want_drop <= w) {
+            /* Keep frame alignment (even sample count for stereo). */
+            r = want_drop - (want_drop % ch);
+        }
+
+        size_t avail = (w >= r) ? (w - r) : 0u;
         size_t take = std::min(needed, avail);
         for (size_t i = 0u; i < take; ++i) {
-            out[i] = self->ring_[(self->read_pos_++) & kRingMask];
+            out[i] = self->ring_[(r + i) & kRingMask];
         }
+        r += take;
+        self->read_pos_.store(r, std::memory_order_release);
+
+        if (take >= ch) {
+            self->last_l_ = out[take - ch];
+            self->last_r_ = (ch == 2u) ? out[take - 1u] : self->last_l_;
+        }
+
         if (take < needed) {
-            std::memset(out + take, 0, (needed - take) * sizeof(int16_t));
-            self->primed_ = false;
+            /* 3 ms cosine fade-out on underrun prevents audible clicks. */
+            size_t rem_frames = (needed - take) / ch;
+            size_t fade_frames = std::min(rem_frames, (size_t)(self->sample_rate_ * 3u / 1000u));
+            for (size_t f = 0u; f < fade_frames; ++f) {
+                double t = (double)(f + 1u) / (double)(fade_frames + 1u);
+                double gain = 0.5 * (1.0 + std::cos(3.14159265358979323846 * t));
+                out[take + f * ch] = (int16_t)std::llround((double)self->last_l_ * gain);
+                if (ch == 2u) {
+                    out[take + f * ch + 1u] = (int16_t)std::llround((double)self->last_r_ * gain);
+                }
+            }
+            size_t zero_off = take + fade_frames * ch;
+            if (zero_off < needed) {
+                std::memset(out + zero_off, 0, (needed - zero_off) * sizeof(int16_t));
+            }
+            self->last_l_ = 0;
+            self->last_r_ = 0;
+            self->primed_.store(false, std::memory_order_release);
         }
-        pthread_mutex_unlock(&self->mu_);
         return noErr;
     }
 
     static constexpr size_t kRingSamples = 65536u;
     static constexpr size_t kRingMask = kRingSamples - 1u;
-    pthread_mutex_t mu_;
+    pthread_mutex_t ctrl_mu_;
     AudioUnit au_ = NULL;
     std::vector<int16_t> ring_;
-    size_t read_pos_ = 0u;
-    size_t write_pos_ = 0u;
+    std::atomic<size_t> read_pos_;
+    std::atomic<size_t> write_pos_;
+    std::atomic<size_t> drop_to_;
+    std::atomic<bool> primed_;
+    std::atomic<bool> running_;
     uint32_t sample_rate_ = 48000u;
     uint8_t channels_ = 2u;
-    bool primed_ = false;
-    bool running_ = false;
+    int16_t last_l_ = 0;
+    int16_t last_r_ = 0;
+    uint32_t last_seq_ = 0u;
+    bool have_seq_ = false;
 };
 
 /* =========================================================================
@@ -621,7 +704,6 @@ static void append_ep_ios(MdEndpoint *paths,
     UIView *_stageView;
     UIView *_videoCanvasView;
     AVSampleBufferDisplayLayer *_displayLayer;
-    UIView *_cursorDot;
     UIActivityIndicatorView *_spinner;
     UILabel *_statusOverlayLabel;
 
@@ -635,7 +717,10 @@ static void append_ep_ios(MdEndpoint *paths,
     NSLayoutConstraint *_bottomBarBottomConstraint;
 
     dispatch_queue_t _sessionQueue;
-    dispatch_queue_t _decodeQueue;
+    pthread_mutex_t _lifecycleMu;
+    pthread_mutex_t _assemblerMu;
+    NSURLSession *_bootstrapSession;
+    NSURLSessionDataTask *_bootstrapTask;
     MdIdentity _clientId;
     MdTransport *_transport;
     FcIosSampleBufferAssembler *_assembler;
@@ -643,8 +728,11 @@ static void append_ep_ios(MdEndpoint *paths,
     std::atomic<bool> _stopping;
     std::atomic<bool> _connected;
     std::atomic<bool> _audioEnabled;
+    std::atomic<bool> _firstFrameShown;
     std::atomic<uint64_t> _framesDecoded;
     std::atomic<uint32_t> _fpsX10;
+    std::atomic<uint16_t> _lastVideoW;
+    std::atomic<uint16_t> _lastVideoH;
     uint64_t _fpsWinStartUs;
     uint32_t _fpsWinFrames;
 
@@ -652,8 +740,6 @@ static void append_ep_ios(MdEndpoint *paths,
     BOOL _isWindowsHost;
     BOOL _trackpadMode;
     BOOL _macroTrayVisible;
-    BOOL _keyboardVisible;
-    CGFloat _keyboardHeight;
 
     uint16_t _videoW;
     uint16_t _videoH;
@@ -704,14 +790,18 @@ static void ios_on_session_state(void *user_ctx,
         _cfg = config;
         _stateCallback = [callback copy];
         _sessionQueue = dispatch_queue_create("com.fastcontrol.ios.screen.session", DISPATCH_QUEUE_SERIAL);
-        _decodeQueue = dispatch_queue_create("com.fastcontrol.ios.screen.decode", DISPATCH_QUEUE_SERIAL);
+        pthread_mutex_init(&_lifecycleMu, NULL);
+        pthread_mutex_init(&_assemblerMu, NULL);
         _assembler = new FcIosSampleBufferAssembler();
         _audioPlayer = new FcIosAudioPlayer();
         _stopping.store(false, std::memory_order_relaxed);
         _connected.store(false, std::memory_order_relaxed);
         _audioEnabled.store(config.streamAudio ? true : false, std::memory_order_relaxed);
+        _firstFrameShown.store(false, std::memory_order_relaxed);
         _framesDecoded.store(0u, std::memory_order_relaxed);
         _fpsX10.store(0u, std::memory_order_relaxed);
+        _lastVideoW.store(0u, std::memory_order_relaxed);
+        _lastVideoH.store(0u, std::memory_order_relaxed);
         _fpsWinStartUs = 0u;
         _fpsWinFrames = 0u;
 
@@ -730,10 +820,14 @@ static void ios_on_session_state(void *user_ctx,
 
 - (void)dealloc {
     [self teardownSessionSync];
-    delete _audioPlayer;
-    _audioPlayer = NULL;
+    pthread_mutex_lock(&_assemblerMu);
     delete _assembler;
     _assembler = NULL;
+    pthread_mutex_unlock(&_assemblerMu);
+    delete _audioPlayer;
+    _audioPlayer = NULL;
+    pthread_mutex_destroy(&_assemblerMu);
+    pthread_mutex_destroy(&_lifecycleMu);
 }
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
@@ -746,7 +840,7 @@ static void ios_on_session_state(void *user_ctx,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.045 blue:0.055 alpha:1.0];
+    self.view.backgroundColor = [UIColor colorWithRed:0.035 green:0.039 blue:0.047 alpha:1.0];
 
     [self buildUi];
     [self attachGestures];
@@ -756,8 +850,16 @@ static void ios_on_session_state(void *user_ctx,
                                                  name:UIKeyboardWillChangeFrameNotification
                                                object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onAppWillResignActive:)
+                                                 name:UIApplicationWillResignActiveNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(onAppDidBecomeActive:)
                                                  name:UIApplicationDidBecomeActiveNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(onAudioSessionInterruption:)
+                                                 name:AVAudioSessionInterruptionNotification
                                                object:nil];
 
     __weak FcIosScreenViewController *weakSelf = self;
@@ -771,6 +873,11 @@ static void ios_on_session_state(void *user_ctx,
     [self startSessionAsync];
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+}
+
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self layoutVideoCanvas];
@@ -778,6 +885,7 @@ static void ios_on_session_state(void *user_ctx,
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
     [_statsTimer invalidate];
     _statsTimer = nil;
     [_deleteRepeatTimer invalidate];
@@ -790,7 +898,7 @@ static void ios_on_session_state(void *user_ctx,
                            action:(SEL)action {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.baseForegroundColor = [UIColor colorWithWhite:0.93 alpha:1.0];
-    cfg.background.backgroundColor = [UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0];
+    cfg.background.backgroundColor = [UIColor colorWithRed:0.11 green:0.12 blue:0.145 alpha:1.0];
     cfg.background.cornerRadius = 10.0;
     cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 10, 0, 10);
     cfg.imagePadding = 5.0;
@@ -812,8 +920,8 @@ static void ios_on_session_state(void *user_ctx,
 }
 
 - (void)buildUi {
-    UIColor *barBg = [UIColor colorWithRed:0.07 green:0.08 blue:0.10 alpha:0.96];
-    UIColor *lineCol = [UIColor colorWithWhite:1.0 alpha:0.10];
+    UIColor *barBg = [UIColor colorWithRed:0.06 green:0.067 blue:0.082 alpha:0.96];
+    UIColor *lineCol = [UIColor colorWithWhite:1.0 alpha:0.09];
 
     /* Top Bar */
     _topBar = [[UIView alloc] init];
@@ -836,7 +944,7 @@ static void ios_on_session_state(void *user_ctx,
     _statsLabel = [[UILabel alloc] init];
     _statsLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _statsLabel.text = @"Connecting";
-    _statsLabel.textColor = [UIColor colorWithWhite:0.62 alpha:1.0];
+    _statsLabel.textColor = [UIColor colorWithWhite:0.58 alpha:1.0];
     _statsLabel.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightRegular];
     [_topBar addSubview:_statsLabel];
 
@@ -860,7 +968,7 @@ static void ios_on_session_state(void *user_ctx,
     /* Video Stage */
     _stageView = [[UIView alloc] init];
     _stageView.translatesAutoresizingMaskIntoConstraints = NO;
-    _stageView.backgroundColor = [UIColor colorWithRed:0.03 green:0.035 blue:0.045 alpha:1.0];
+    _stageView.backgroundColor = [UIColor blackColor];
     _stageView.clipsToBounds = YES;
     [self.view addSubview:_stageView];
 
@@ -873,15 +981,6 @@ static void ios_on_session_state(void *user_ctx,
     _displayLayer.backgroundColor = [UIColor blackColor].CGColor;
     [_videoCanvasView.layer addSublayer:_displayLayer];
 
-    _cursorDot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 12)];
-    _cursorDot.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.92];
-    _cursorDot.layer.cornerRadius = 6.0;
-    _cursorDot.layer.borderColor = [UIColor colorWithWhite:0.0 alpha:0.75].CGColor;
-    _cursorDot.layer.borderWidth = 1.5;
-    _cursorDot.hidden = !_trackpadMode;
-    _cursorDot.userInteractionEnabled = NO;
-    [_videoCanvasView addSubview:_cursorDot];
-
     _spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
     _spinner.translatesAutoresizingMaskIntoConstraints = NO;
     _spinner.color = [UIColor whiteColor];
@@ -891,7 +990,7 @@ static void ios_on_session_state(void *user_ctx,
     _statusOverlayLabel = [[UILabel alloc] init];
     _statusOverlayLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _statusOverlayLabel.text = @"Connecting To Screen...";
-    _statusOverlayLabel.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    _statusOverlayLabel.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
     _statusOverlayLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
     _statusOverlayLabel.textAlignment = NSTextAlignmentCenter;
     _statusOverlayLabel.numberOfLines = 2;
@@ -934,7 +1033,7 @@ static void ios_on_session_state(void *user_ctx,
         [trayStack addArrangedSubview:sb];
     }
 
-    /* Bottom Dock Bar */
+    /* Compact Icon-First Bottom Dock (Matches Android Dock Order) */
     _bottomBar = [[UIView alloc] init];
     _bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
     _bottomBar.backgroundColor = barBg;
@@ -953,24 +1052,22 @@ static void ios_on_session_state(void *user_ctx,
     [_bottomBar addSubview:dock];
 
     if (_isAndroidHost) {
-        UIButton *backBtn = [self makeDockButtonTitle:@"Back" systemIcon:@"chevron.backward" action:@selector(onAndroidBack)];
-        UIButton *homeBtn = [self makeDockButtonTitle:@"Home" systemIcon:@"circle" action:@selector(onAndroidHome)];
-        UIButton *recBtn = [self makeDockButtonTitle:@"Recents" systemIcon:@"square" action:@selector(onAndroidRecents)];
+        UIButton *backBtn = [self makeDockButtonTitle:nil systemIcon:@"chevron.backward" action:@selector(onAndroidBack)];
+        UIButton *homeBtn = [self makeDockButtonTitle:nil systemIcon:@"circle" action:@selector(onAndroidHome)];
+        UIButton *recBtn = [self makeDockButtonTitle:nil systemIcon:@"square" action:@selector(onAndroidRecents)];
         _kbButton = [self makeDockButtonTitle:nil systemIcon:@"keyboard" action:@selector(onToggleKeyboard)];
         [dock addArrangedSubview:backBtn];
         [dock addArrangedSubview:homeBtn];
         [dock addArrangedSubview:recBtn];
         [dock addArrangedSubview:_kbButton];
     } else {
-        _cmdButton = [self makeDockButtonTitle:(_isWindowsHost ? @"Ctrl" : @"Cmd")
-                                    systemIcon:@"command"
-                                        action:@selector(onToggleMacroTray)];
+        _cmdButton = [self makeDockButtonTitle:nil systemIcon:@"command" action:@selector(onToggleMacroTray)];
         _kbButton = [self makeDockButtonTitle:nil systemIcon:@"keyboard" action:@selector(onToggleKeyboard)];
         _delButton = [self makeDockButtonTitle:nil systemIcon:@"delete.left" action:@selector(onDeleteTapped)];
         [_delButton addTarget:self action:@selector(onDeleteTouchDown) forControlEvents:UIControlEventTouchDown];
         [_delButton addTarget:self action:@selector(onDeleteTouchUp)
              forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
-        _rclickButton = [self makeDockButtonTitle:@"R-Click" systemIcon:nil action:@selector(onRightClickTapped)];
+        _rclickButton = [self makeDockButtonTitle:nil systemIcon:@"computermouse" action:@selector(onRightClickTapped)];
         [dock addArrangedSubview:_cmdButton];
         [dock addArrangedSubview:_kbButton];
         [dock addArrangedSubview:_delButton];
@@ -1031,10 +1128,10 @@ static void ios_on_session_state(void *user_ctx,
         [botLine.topAnchor constraintEqualToAnchor:_bottomBar.topAnchor],
         [botLine.heightAnchor constraintEqualToConstant:1.0],
 
-        [dock.topAnchor constraintEqualToAnchor:_bottomBar.topAnchor constant:8.0],
+        [dock.topAnchor constraintEqualToAnchor:_bottomBar.topAnchor constant:6.0],
         [dock.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10.0],
         [dock.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10.0],
-        [dock.bottomAnchor constraintEqualToAnchor:_bottomBar.safeAreaLayoutGuide.bottomAnchor constant:-8.0],
+        [dock.bottomAnchor constraintEqualToAnchor:_bottomBar.safeAreaLayoutGuide.bottomAnchor constant:-6.0],
 
         [_macroTray.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [_macroTray.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
@@ -1102,7 +1199,7 @@ static void ios_on_session_state(void *user_ctx,
 }
 
 /* =========================================================================
- * Geometry, Zoom, And Cursor Mapping
+ * Geometry, Zoom, And Input Mapping
  * ========================================================================= */
 
 - (CGRect)aspectFitRectInStage {
@@ -1136,12 +1233,7 @@ static void ios_on_session_state(void *user_ctx,
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _displayLayer.frame = _videoCanvasView.bounds;
-    [self updateCursorDotPosition];
     [CATransaction commit];
-}
-
-- (void)updateCursorDotPosition {
-    _cursorDot.hidden = YES;
 }
 
 - (void)mapStagePoint:(CGPoint)pt outNx:(int32_t *)outNx outNy:(int32_t *)outNy {
@@ -1159,74 +1251,76 @@ static void ios_on_session_state(void *user_ctx,
     _cursorNormY = ny;
     *outNx = (int32_t)std::llround(nx * 65535.0);
     *outNy = (int32_t)std::llround(ny * 65535.0);
-    [self updateCursorDotPosition];
 }
 
 /* =========================================================================
- * Input Injection Helpers
+ * Thread-Safe Transport Accessors & Input Injection
  * ========================================================================= */
 
 - (void)sendMouseEvent:(MdMouseEvent)ev fast:(BOOL)fast {
-    MdTransport *tr = _transport;
-    if (!tr || !_connected.load(std::memory_order_acquire)) return;
     uint8_t buf[32];
     size_t len = 0u;
     if (md_input_encode_mouse(&ev, buf, sizeof(buf), &len) != MD_OK) return;
-    if (fast) {
-        md_transport_client_send_mouse_fast(tr, buf, len);
-    } else {
-        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_MOUSE, buf, len);
+    pthread_mutex_lock(&_lifecycleMu);
+    MdTransport *tr = (!_stopping.load(std::memory_order_acquire) && _connected.load(std::memory_order_acquire))
+        ? _transport : NULL;
+    if (tr) {
+        if (fast) md_transport_client_send_mouse_fast(tr, buf, len);
+        else md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_MOUSE, buf, len);
     }
+    pthread_mutex_unlock(&_lifecycleMu);
 }
 
 - (void)sendScrollDx:(int32_t)dx dy:(int32_t)dy phase:(uint8_t)phase {
-    MdTransport *tr = _transport;
-    if (!tr || !_connected.load(std::memory_order_acquire)) return;
-    MdScrollEvent ev;
-    ev.dx_px = dx;
-    ev.dy_px = dy;
-    ev.modifiers = 0u;
-    ev.phase = phase;
+    MdScrollEvent ev = {dx, dy, 0u, phase};
     uint8_t buf[32];
     size_t len = 0u;
-    if (md_input_encode_scroll(&ev, buf, sizeof(buf), &len) == MD_OK) {
-        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_SCROLL, buf, len);
-    }
+    if (md_input_encode_scroll(&ev, buf, sizeof(buf), &len) != MD_OK) return;
+    pthread_mutex_lock(&_lifecycleMu);
+    MdTransport *tr = (!_stopping.load(std::memory_order_acquire) && _connected.load(std::memory_order_acquire))
+        ? _transport : NULL;
+    if (tr) md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_SCROLL, buf, len);
+    pthread_mutex_unlock(&_lifecycleMu);
 }
 
 - (void)sendMacKeycode:(uint16_t)keycode modifiers:(uint8_t)mods {
-    MdTransport *tr = _transport;
-    if (!tr || !_connected.load(std::memory_order_acquire)) return;
     MdKeyEvent down = {keycode, 1u, mods};
     MdKeyEvent up = {keycode, 0u, mods};
-    uint8_t buf[16];
-    size_t len = 0u;
-    if (md_input_encode_key(&down, buf, sizeof(buf), &len) == MD_OK) {
-        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_KEY, buf, len);
+    uint8_t b1[16], b2[16];
+    size_t l1 = 0u, l2 = 0u;
+    if (md_input_encode_key(&down, b1, sizeof(b1), &l1) != MD_OK ||
+        md_input_encode_key(&up, b2, sizeof(b2), &l2) != MD_OK) return;
+    pthread_mutex_lock(&_lifecycleMu);
+    MdTransport *tr = (!_stopping.load(std::memory_order_acquire) && _connected.load(std::memory_order_acquire))
+        ? _transport : NULL;
+    if (tr) {
+        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_KEY, b1, l1);
+        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_KEY, b2, l2);
     }
-    if (md_input_encode_key(&up, buf, sizeof(buf), &len) == MD_OK) {
-        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_KEY, buf, len);
-    }
+    pthread_mutex_unlock(&_lifecycleMu);
 }
 
 - (void)sendTextUtf8:(NSString *)text {
-    MdTransport *tr = _transport;
-    if (!tr || !_connected.load(std::memory_order_acquire) || text.length == 0) return;
+    if (text.length == 0) return;
     NSData *d = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if (d.length > 0 && d.length <= 1024) {
-        md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_TEXT, (const uint8_t *)d.bytes, d.length);
-    }
+    if (d.length == 0 || d.length > 1024) return;
+    pthread_mutex_lock(&_lifecycleMu);
+    MdTransport *tr = (!_stopping.load(std::memory_order_acquire) && _connected.load(std::memory_order_acquire))
+        ? _transport : NULL;
+    if (tr) md_transport_client_send_ctrl(tr, MD_CTRL_INPUT_TEXT, (const uint8_t *)d.bytes, d.length);
+    pthread_mutex_unlock(&_lifecycleMu);
 }
 
 - (void)sendAndroidAction:(uint8_t)actionId arg:(uint8_t)arg {
-    MdTransport *tr = _transport;
-    if (!tr || !_connected.load(std::memory_order_acquire)) return;
     MdAndroidActionCmd cmd = {actionId, arg};
     uint8_t buf[8];
     size_t len = 0u;
-    if (md_input_encode_android_action(&cmd, buf, sizeof(buf), &len) == MD_OK) {
-        md_transport_client_send_ctrl(tr, MD_CTRL_ANDROID_ACTION, buf, len);
-    }
+    if (md_input_encode_android_action(&cmd, buf, sizeof(buf), &len) != MD_OK) return;
+    pthread_mutex_lock(&_lifecycleMu);
+    MdTransport *tr = (!_stopping.load(std::memory_order_acquire) && _connected.load(std::memory_order_acquire))
+        ? _transport : NULL;
+    if (tr) md_transport_client_send_ctrl(tr, MD_CTRL_ANDROID_ACTION, buf, len);
+    pthread_mutex_unlock(&_lifecycleMu);
 }
 
 /* =========================================================================
@@ -1236,25 +1330,17 @@ static void ios_on_session_state(void *user_ctx,
 - (void)onSingleTap:(UITapGestureRecognizer *)gr {
     int32_t nx = (int32_t)std::llround(_cursorNormX * 65535.0);
     int32_t ny = (int32_t)std::llround(_cursorNormY * 65535.0);
-    if (!_trackpadMode) {
-        [self mapStagePoint:[gr locationInView:_stageView] outNx:&nx outNy:&ny];
-    }
-    MdMouseEvent down = {MD_MOUSE_DOWN, MD_BTN_LEFT, 1u, 0u, nx, ny};
-    MdMouseEvent up = {MD_MOUSE_UP, MD_BTN_LEFT, 1u, 0u, nx, ny};
-    [self sendMouseEvent:down fast:NO];
-    [self sendMouseEvent:up fast:NO];
+    if (!_trackpadMode) [self mapStagePoint:[gr locationInView:_stageView] outNx:&nx outNy:&ny];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_DOWN, MD_BTN_LEFT, 1u, 0u, nx, ny} fast:NO];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_UP, MD_BTN_LEFT, 1u, 0u, nx, ny} fast:NO];
 }
 
 - (void)onDoubleTap:(UITapGestureRecognizer *)gr {
     int32_t nx = (int32_t)std::llround(_cursorNormX * 65535.0);
     int32_t ny = (int32_t)std::llround(_cursorNormY * 65535.0);
-    if (!_trackpadMode) {
-        [self mapStagePoint:[gr locationInView:_stageView] outNx:&nx outNy:&ny];
-    }
-    MdMouseEvent down = {MD_MOUSE_DOWN, MD_BTN_LEFT, 2u, 0u, nx, ny};
-    MdMouseEvent up = {MD_MOUSE_UP, MD_BTN_LEFT, 2u, 0u, nx, ny};
-    [self sendMouseEvent:down fast:NO];
-    [self sendMouseEvent:up fast:NO];
+    if (!_trackpadMode) [self mapStagePoint:[gr locationInView:_stageView] outNx:&nx outNy:&ny];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_DOWN, MD_BTN_LEFT, 2u, 0u, nx, ny} fast:NO];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_UP, MD_BTN_LEFT, 2u, 0u, nx, ny} fast:NO];
 }
 
 - (void)onTwoFingerTap:(UITapGestureRecognizer *)gr {
@@ -1266,13 +1352,9 @@ static void ios_on_session_state(void *user_ctx,
     if (gr.state != UIGestureRecognizerStateBegan) return;
     int32_t nx = (int32_t)std::llround(_cursorNormX * 65535.0);
     int32_t ny = (int32_t)std::llround(_cursorNormY * 65535.0);
-    if (!_trackpadMode) {
-        [self mapStagePoint:[gr locationInView:_stageView] outNx:&nx outNy:&ny];
-    }
-    MdMouseEvent down = {MD_MOUSE_DOWN, MD_BTN_RIGHT, 1u, 0u, nx, ny};
-    MdMouseEvent up = {MD_MOUSE_UP, MD_BTN_RIGHT, 1u, 0u, nx, ny};
-    [self sendMouseEvent:down fast:NO];
-    [self sendMouseEvent:up fast:NO];
+    if (!_trackpadMode) [self mapStagePoint:[gr locationInView:_stageView] outNx:&nx outNy:&ny];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_DOWN, MD_BTN_RIGHT, 1u, 0u, nx, ny} fast:NO];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_UP, MD_BTN_RIGHT, 1u, 0u, nx, ny} fast:NO];
 }
 
 - (void)onOneFingerPan:(UIPanGestureRecognizer *)gr {
@@ -1289,12 +1371,8 @@ static void ios_on_session_state(void *user_ctx,
         if (fit.size.width > 1.0 && fit.size.height > 1.0) {
             _cursorNormX = std::max(0.0, std::min(1.0, _cursorNormX + (dx * 1.4) / fit.size.width));
             _cursorNormY = std::max(0.0, std::min(1.0, _cursorNormY + (dy * 1.4) / fit.size.height));
-            [self updateCursorDotPosition];
             MdMouseEvent mv = {
-                MD_MOUSE_MOVE_ABS,
-                MD_BTN_NONE,
-                0u,
-                0u,
+                MD_MOUSE_MOVE_ABS, MD_BTN_NONE, 0u, 0u,
                 (int32_t)std::llround(_cursorNormX * 65535.0),
                 (int32_t)std::llround(_cursorNormY * 65535.0)
             };
@@ -1307,15 +1385,12 @@ static void ios_on_session_state(void *user_ctx,
     [self mapStagePoint:pt outNx:&nx outNy:&ny];
     if (gr.state == UIGestureRecognizerStateBegan) {
         _draggingButtonDown = YES;
-        MdMouseEvent down = {MD_MOUSE_DOWN, MD_BTN_LEFT, 1u, 0u, nx, ny};
-        [self sendMouseEvent:down fast:NO];
+        [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_DOWN, MD_BTN_LEFT, 1u, 0u, nx, ny} fast:NO];
     } else if (gr.state == UIGestureRecognizerStateChanged) {
-        MdMouseEvent mv = {MD_MOUSE_MOVE_ABS, MD_BTN_LEFT, 0u, 0u, nx, ny};
-        [self sendMouseEvent:mv fast:YES];
+        [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_MOVE_ABS, MD_BTN_LEFT, 0u, 0u, nx, ny} fast:YES];
     } else if (_draggingButtonDown) {
         _draggingButtonDown = NO;
-        MdMouseEvent up = {MD_MOUSE_UP, MD_BTN_LEFT, 1u, 0u, nx, ny};
-        [self sendMouseEvent:up fast:NO];
+        [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_UP, MD_BTN_LEFT, 1u, 0u, nx, ny} fast:NO];
     }
 }
 
@@ -1353,7 +1428,7 @@ static void ios_on_session_state(void *user_ctx,
 }
 
 /* =========================================================================
- * Toolbar & Keyboard Actions
+ * Toolbar, Keyboard, And Atomic Clipboard Paste
  * ========================================================================= */
 
 - (void)onToggleInputMode {
@@ -1363,7 +1438,6 @@ static void ios_on_session_state(void *user_ctx,
         initWithString:(_trackpadMode ? @"Trackpad" : @"Touch")
             attributes:@{ NSFontAttributeName : [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium] }];
     _modeButton.configuration = cfg;
-    [self updateCursorDotPosition];
 }
 
 - (void)onToggleAudio {
@@ -1384,6 +1458,11 @@ static void ios_on_session_state(void *user_ctx,
 - (void)onToggleMacroTray {
     _macroTrayVisible = !_macroTrayVisible;
     _macroTray.hidden = !_macroTrayVisible;
+    UIButtonConfiguration *cfg = _cmdButton.configuration;
+    cfg.background.backgroundColor = _macroTrayVisible
+        ? [UIColor colorWithRed:0.20 green:0.22 blue:0.28 alpha:1.0]
+        : [UIColor colorWithRed:0.11 green:0.12 blue:0.145 alpha:1.0];
+    _cmdButton.configuration = cfg;
 }
 
 - (void)onToggleKeyboard {
@@ -1396,9 +1475,9 @@ static void ios_on_session_state(void *user_ctx,
 
 - (void)handleKeyboardText:(NSString *)text {
     if ([text isEqualToString:@"\n"]) {
-        [self sendMacKeycode:36 modifiers:0]; /* kVK_Return */
+        [self sendMacKeycode:36 modifiers:0];
     } else if ([text isEqualToString:@"\t"]) {
-        [self sendMacKeycode:48 modifiers:0]; /* kVK_Tab */
+        [self sendMacKeycode:48 modifiers:0];
     } else {
         [self sendTextUtf8:text];
     }
@@ -1434,10 +1513,8 @@ static void ios_on_session_state(void *user_ctx,
 - (void)onRightClickTapped {
     int32_t nx = (int32_t)std::llround(_cursorNormX * 65535.0);
     int32_t ny = (int32_t)std::llround(_cursorNormY * 65535.0);
-    MdMouseEvent down = {MD_MOUSE_DOWN, MD_BTN_RIGHT, 1u, 0u, nx, ny};
-    MdMouseEvent up = {MD_MOUSE_UP, MD_BTN_RIGHT, 1u, 0u, nx, ny};
-    [self sendMouseEvent:down fast:NO];
-    [self sendMouseEvent:up fast:NO];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_DOWN, MD_BTN_RIGHT, 1u, 0u, nx, ny} fast:NO];
+    [self sendMouseEvent:(MdMouseEvent){MD_MOUSE_UP, MD_BTN_RIGHT, 1u, 0u, nx, ny} fast:NO];
 }
 
 - (void)onAndroidBack    { [self sendAndroidAction:MD_ANDROID_ACTION_BACK arg:0]; }
@@ -1465,27 +1542,69 @@ static void ios_on_session_state(void *user_ctx,
     }
 }
 
+/* Atomic HTTP POST /api/clipboard?paste=1 matching Android, with UDP + Cmd+V fallback. */
 - (void)pasteIosClipboardToHost {
     NSString *clip = [UIPasteboard generalPasteboard].string;
     uint8_t mod = _isWindowsHost ? MD_MOD_CTRL : MD_MOD_CMD;
-    if (clip.length > 0 && _transport && _connected.load(std::memory_order_acquire)) {
-        NSData *d = [clip dataUsingEncoding:NSUTF8StringEncoding];
-        if (d.length > 0 && d.length <= 65536) {
-            md_transport_client_send_ctrl(_transport, MD_CTRL_CLIPBOARD_TEXT, (const uint8_t *)d.bytes, d.length);
-        }
+    if (clip.length == 0) {
+        [self sendMacKeycode:9 modifiers:mod];
+        return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
-                   dispatch_get_main_queue(), ^{
-                       [self sendMacKeycode:9 modifiers:mod]; /* kVK_ANSI_V */
-                   });
+
+    NSString *baseClean = _cfg.baseUrl ?: @"";
+    while ([baseClean hasSuffix:@"/"]) baseClean = [baseClean substringToIndex:baseClean.length - 1];
+    NSURL *clipUrl = [NSURL URLWithString:[baseClean stringByAppendingString:@"/api/clipboard?paste=1"]];
+    if (!clipUrl) {
+        [self sendMacKeycode:9 modifiers:mod];
+        return;
+    }
+
+    NSData *body = [NSJSONSerialization dataWithJSONObject:@{ @"text" : clip } options:0 error:nil];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:clipUrl
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:4.0];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if (_cfg.token.length > 0) {
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", _cfg.token] forHTTPHeaderField:@"Authorization"];
+    }
+    req.HTTPBody = body;
+
+    NSURLSessionConfiguration *scfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    scfg.timeoutIntervalForRequest = 4.0;
+    scfg.timeoutIntervalForResource = 5.0;
+    FcIosScreenPinDelegate *del = [[FcIosScreenPinDelegate alloc] init];
+    if (_cfg.tlsPin.length == 64) del.expectedPin = _cfg.tlsPin.lowercaseString;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:scfg delegate:del delegateQueue:nil];
+    __weak FcIosScreenViewController *weakSelf = self;
+    [[sess dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        (void)d;
+        NSInteger st = [r isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)r).statusCode : 0;
+        if (e || st < 200 || st >= 300) {
+            FcIosScreenViewController *strong = weakSelf;
+            if (!strong) return;
+            NSData *utf8 = [clip dataUsingEncoding:NSUTF8StringEncoding];
+            if (utf8.length > 0 && utf8.length <= 65536) {
+                pthread_mutex_lock(&strong->_lifecycleMu);
+                if (!strong->_stopping.load(std::memory_order_acquire) && strong->_transport) {
+                    md_transport_client_send_ctrl(strong->_transport, MD_CTRL_CLIPBOARD_TEXT,
+                                                  (const uint8_t *)utf8.bytes, utf8.length);
+                }
+                pthread_mutex_unlock(&strong->_lifecycleMu);
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                               [strong sendMacKeycode:9 modifiers:mod];
+                           });
+        }
+    }] resume];
+    [sess finishTasksAndInvalidate];
 }
 
 - (void)onKeyboardFrameChange:(NSNotification *)note {
     CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect inView = [self.view convertRect:endFrame fromView:nil];
     CGFloat overlap = std::max((CGFloat)0.0, self.view.bounds.size.height - inView.origin.y);
-    _keyboardHeight = overlap;
-    _keyboardVisible = (overlap > 20.0);
     _bottomBarBottomConstraint.constant = -overlap;
     NSTimeInterval dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     [UIView animateWithDuration:std::max(0.15, dur) animations:^{
@@ -1494,14 +1613,32 @@ static void ios_on_session_state(void *user_ctx,
     }];
 }
 
+- (void)onAppWillResignActive:(NSNotification *)note {
+    (void)note;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+}
+
 - (void)onAppDidBecomeActive:(NSNotification *)note {
     (void)note;
     if (_stopping.load(std::memory_order_acquire)) return;
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
     dispatch_async(_sessionQueue, ^{
-        if (self->_transport && !self->_stopping.load(std::memory_order_acquire)) {
-            md_transport_client_resume(self->_transport, true);
-        }
+        pthread_mutex_lock(&self->_lifecycleMu);
+        MdTransport *tr = !self->_stopping.load(std::memory_order_acquire) ? self->_transport : NULL;
+        if (tr) md_transport_client_resume(tr, true);
+        pthread_mutex_unlock(&self->_lifecycleMu);
     });
+}
+
+- (void)onAudioSessionInterruption:(NSNotification *)note {
+    NSUInteger type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        if (_audioPlayer) _audioPlayer->stop();
+    } else if (type == AVAudioSessionInterruptionTypeEnded) {
+        if (_audioEnabled.load(std::memory_order_acquire) && _audioPlayer) {
+            _audioPlayer->start(48000u, 2u);
+        }
+    }
 }
 
 - (void)onCloseTapped {
@@ -1510,6 +1647,7 @@ static void ios_on_session_state(void *user_ctx,
 
 - (void)closeViewer {
     if (_stopping.exchange(true, std::memory_order_acq_rel)) return;
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
     [_kbSink resignFirstResponder];
     [self teardownSessionSync];
     [self notifyStateCovered:NO phase:@"closed" error:nil];
@@ -1517,7 +1655,7 @@ static void ios_on_session_state(void *user_ctx,
 }
 
 /* =========================================================================
- * Bootstrap + C17 md_transport_client Session Lifecycle
+ * Race-Free Bootstrap + C17 md_transport_client Session Lifecycle
  * ========================================================================= */
 
 - (void)notifyStateCovered:(BOOL)covered phase:(NSString *)phase error:(NSString *)err {
@@ -1543,9 +1681,11 @@ static void ios_on_session_state(void *user_ctx,
 
 - (void)applyCurrentStreamConfig {
     dispatch_async(_sessionQueue, ^{
-        if (!self->_transport || self->_stopping.load(std::memory_order_acquire)) return;
         MdStreamConfig sc = [self buildStreamConfig];
-        md_transport_client_set_stream_config(self->_transport, &sc);
+        pthread_mutex_lock(&self->_lifecycleMu);
+        MdTransport *tr = !self->_stopping.load(std::memory_order_acquire) ? self->_transport : NULL;
+        if (tr) md_transport_client_set_stream_config(tr, &sc);
+        pthread_mutex_unlock(&self->_lifecycleMu);
     });
 }
 
@@ -1586,9 +1726,7 @@ static void ios_on_session_state(void *user_ctx,
     NSData *reqBody = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
 
     NSString *baseClean = _cfg.baseUrl ?: @"";
-    while ([baseClean hasSuffix:@"/"]) {
-        baseClean = [baseClean substringToIndex:baseClean.length - 1];
-    }
+    while ([baseClean hasSuffix:@"/"]) baseClean = [baseClean substringToIndex:baseClean.length - 1];
     NSURL *bootUrl = [NSURL URLWithString:[baseClean stringByAppendingString:@"/api/screen/bootstrap"]];
     if (!bootUrl) {
         [self showConnectFailure:@"Invalid Server Address"];
@@ -1616,18 +1754,38 @@ static void ios_on_session_state(void *user_ctx,
     __block NSInteger statusCode = 0;
     __block NSData *respData = nil;
     __block NSError *respErr = nil;
-    [[session dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
-            statusCode = ((NSHTTPURLResponse *)r).statusCode;
-        }
-        respData = d;
-        respErr = e;
-        dispatch_semaphore_signal(sem);
-    }] resume];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req
+                                            completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                                                if ([r isKindOfClass:[NSHTTPURLResponse class]]) {
+                                                    statusCode = ((NSHTTPURLResponse *)r).statusCode;
+                                                }
+                                                respData = d;
+                                                respErr = e;
+                                                dispatch_semaphore_signal(sem);
+                                            }];
+
+    pthread_mutex_lock(&_lifecycleMu);
+    if (_stopping.load(std::memory_order_acquire)) {
+        pthread_mutex_unlock(&_lifecycleMu);
+        [task cancel];
+        [session invalidateAndCancel];
+        return;
+    }
+    _bootstrapSession = session;
+    _bootstrapTask = task;
+    pthread_mutex_unlock(&_lifecycleMu);
+
+    [task resume];
     [session finishTasksAndInvalidate];
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)));
 
-    if (_stopping.load(std::memory_order_acquire)) return;
+    pthread_mutex_lock(&_lifecycleMu);
+    _bootstrapTask = nil;
+    _bootstrapSession = nil;
+    bool stoppedNow = _stopping.load(std::memory_order_acquire);
+    pthread_mutex_unlock(&_lifecycleMu);
+
+    if (stoppedNow) return;
     if (respErr || statusCode != 200 || respData.length == 0) {
         NSString *msg = respErr.localizedDescription ?:
             (statusCode == 401 ? @"Pairing Token Rejected" : @"Could Not Reach Screen Host");
@@ -1727,15 +1885,27 @@ static void ios_on_session_state(void *user_ctx,
         [self showConnectFailure:@"Could Not Start UDP Client"];
         return;
     }
+
+    /* Atomically publish _transport ONLY if teardown has not already begun. */
+    pthread_mutex_lock(&_lifecycleMu);
+    if (_stopping.load(std::memory_order_acquire)) {
+        pthread_mutex_unlock(&_lifecycleMu);
+        md_transport_stop(tr);
+        md_transport_destroy(tr);
+        return;
+    }
     _transport = tr;
+    pthread_mutex_unlock(&_lifecycleMu);
+
     st = md_transport_client_connect(tr);
-    if (st != MD_OK) {
+    if (st != MD_OK && !_stopping.load(std::memory_order_acquire)) {
         [self showConnectFailure:@"UDP Handshake Failed"];
         return;
     }
 }
 
 - (void)showConnectFailure:(NSString *)message {
+    if (_stopping.load(std::memory_order_acquire)) return;
     [self notifyStateCovered:YES phase:@"failed" error:message];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self->_spinner stopAnimating];
@@ -1748,9 +1918,23 @@ static void ios_on_session_state(void *user_ctx,
 - (void)teardownSessionSync {
     _stopping.store(true, std::memory_order_release);
     _connected.store(false, std::memory_order_release);
-    if (_audioPlayer) _audioPlayer->stop();
-    MdTransport *tr = _transport;
+
+    NSURLSessionDataTask *btask = nil;
+    NSURLSession *bsess = nil;
+    MdTransport *tr = NULL;
+
+    pthread_mutex_lock(&_lifecycleMu);
+    btask = _bootstrapTask;
+    _bootstrapTask = nil;
+    bsess = _bootstrapSession;
+    _bootstrapSession = nil;
+    tr = _transport;
     _transport = NULL;
+    pthread_mutex_unlock(&_lifecycleMu);
+
+    if (btask) [btask cancel];
+    if (bsess) [bsess invalidateAndCancel];
+    if (_audioPlayer) _audioPlayer->stop();
     if (tr) {
         md_transport_client_disconnect(tr);
         md_transport_stop(tr);
@@ -1759,59 +1943,96 @@ static void ios_on_session_state(void *user_ctx,
     md_identity_wipe(&_clientId);
 }
 
+/* Zero-copy direct off-main-thread VideoToolbox enqueue (iOS 17+ AVSampleBufferVideoRenderer). */
 - (void)handleVideoFrameBytes:(const uint8_t *)bytes
                           len:(size_t)len
                         codec:(MdVideoCodec)codec
                         width:(uint16_t)width
                        height:(uint16_t)height {
     if (_stopping.load(std::memory_order_acquire) || !bytes || len < 4u) return;
-    NSData *copy = [NSData dataWithBytes:bytes length:len];
-    dispatch_async(_decodeQueue, ^{
-        if (self->_stopping.load(std::memory_order_acquire) || !self->_assembler) return;
-        bool isKey = false, fmtChanged = false, configOnly = false;
-        CMSampleBufferRef sb = self->_assembler->createSampleBuffer(
-            (const uint8_t *)copy.bytes, copy.length, codec, &isKey, &fmtChanged, &configOnly);
-        if (!sb) {
-            if (!configOnly && self->_transport) {
-                md_transport_client_request_idr(self->_transport);
-            }
-            return;
+
+    bool isKey = false, fmtChanged = false, configOnly = false;
+    CMSampleBufferRef sb = NULL;
+    uint16_t fw = width;
+    uint16_t fh = height;
+
+    pthread_mutex_lock(&_assemblerMu);
+    if (!_stopping.load(std::memory_order_acquire) && _assembler) {
+        sb = _assembler->createSampleBuffer(bytes, len, codec, &isKey, &fmtChanged, &configOnly);
+        if (sb) {
+            if (_assembler->width() > 0u) fw = _assembler->width();
+            if (_assembler->height() > 0u) fh = _assembler->height();
         }
-        uint16_t fw = self->_assembler->width() ?: width;
-        uint16_t fh = self->_assembler->height() ?: height;
-        self->_framesDecoded.fetch_add(1u, std::memory_order_relaxed);
-        uint64_t nowUs = md_now_us();
-        if (self->_fpsWinStartUs == 0u) {
-            self->_fpsWinStartUs = nowUs;
-            self->_fpsWinFrames = 1u;
-        } else {
-            self->_fpsWinFrames++;
-            uint64_t dt = (nowUs > self->_fpsWinStartUs) ? (nowUs - self->_fpsWinStartUs) : 0u;
-            if (dt >= 500000u) {
-                self->_fpsX10.store((uint32_t)((uint64_t)self->_fpsWinFrames * 10000000ULL / dt),
-                                    std::memory_order_relaxed);
-                self->_fpsWinStartUs = nowUs;
-                self->_fpsWinFrames = 0u;
+    }
+    pthread_mutex_unlock(&_assemblerMu);
+
+    if (!sb) {
+        if (!configOnly) {
+            pthread_mutex_lock(&_lifecycleMu);
+            if (!_stopping.load(std::memory_order_acquire) && _transport) {
+                md_transport_client_request_idr(_transport);
             }
+            pthread_mutex_unlock(&_lifecycleMu);
         }
-        CFRetain(sb);
+        return;
+    }
+
+    _framesDecoded.fetch_add(1u, std::memory_order_relaxed);
+    uint64_t nowUs = md_now_us();
+    if (_fpsWinStartUs == 0u) {
+        _fpsWinStartUs = nowUs;
+        _fpsWinFrames = 1u;
+    } else {
+        _fpsWinFrames++;
+        uint64_t dt = (nowUs > _fpsWinStartUs) ? (nowUs - _fpsWinStartUs) : 0u;
+        if (dt >= 500000u) {
+            _fpsX10.store((uint32_t)((uint64_t)_fpsWinFrames * 10000000ULL / dt),
+                          std::memory_order_relaxed);
+            _fpsWinStartUs = nowUs;
+            _fpsWinFrames = 0u;
+        }
+    }
+
+    if (@available(iOS 17.0, *)) {
+        AVSampleBufferDisplayLayer *layer = _displayLayer;
+        if (layer) {
+            AVSampleBufferVideoRenderer *r = layer.sampleBufferRenderer;
+            if (r.status == AVQueuedSampleBufferRenderingStatusFailed || fmtChanged) {
+                [r flush];
+            }
+            [r enqueueSampleBuffer:sb];
+        }
+        CFRelease(sb);
+        bool firstHide = !_firstFrameShown.exchange(true, std::memory_order_acq_rel);
+        bool dimChanged = (fw > 0u && fh > 0u &&
+                           (fw != _lastVideoW.load(std::memory_order_relaxed) ||
+                            fh != _lastVideoH.load(std::memory_order_relaxed)));
+        if (firstHide || dimChanged) {
+            _lastVideoW.store(fw, std::memory_order_relaxed);
+            _lastVideoH.store(fh, std::memory_order_relaxed);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_stopping.load(std::memory_order_acquire)) return;
+                if (fw > 0u && fh > 0u && (fw != self->_videoW || fh != self->_videoH)) {
+                    self->_videoW = fw;
+                    self->_videoH = fh;
+                    [self layoutVideoCanvas];
+                }
+                if (!self->_statusOverlayLabel.hidden) {
+                    [self->_spinner stopAnimating];
+                    self->_statusOverlayLabel.hidden = YES;
+                }
+            });
+        }
+    } else {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!self->_stopping.load(std::memory_order_acquire) && self->_displayLayer) {
-                if (@available(iOS 17.0, *)) {
-                    AVSampleBufferVideoRenderer *r = self->_displayLayer.sampleBufferRenderer;
-                    if (r.status == AVQueuedSampleBufferRenderingStatusFailed || fmtChanged) {
-                        [r flush];
-                    }
-                    [r enqueueSampleBuffer:sb];
-                } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                    if (self->_displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed || fmtChanged) {
-                        [self->_displayLayer flush];
-                    }
-                    [self->_displayLayer enqueueSampleBuffer:sb];
-#pragma clang diagnostic pop
+                if (self->_displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed || fmtChanged) {
+                    [self->_displayLayer flush];
                 }
+                [self->_displayLayer enqueueSampleBuffer:sb];
+#pragma clang diagnostic pop
                 if (fw > 0u && fh > 0u && (fw != self->_videoW || fh != self->_videoH)) {
                     self->_videoW = fw;
                     self->_videoH = fh;
@@ -1824,15 +2045,20 @@ static void ios_on_session_state(void *user_ctx,
             }
             CFRelease(sb);
         });
-        CFRelease(sb);
-    });
+    }
 }
 
 - (void)refreshStatsHud {
-    MdTransport *tr = _transport;
-    if (!tr || _stopping.load(std::memory_order_acquire)) return;
+    if (_stopping.load(std::memory_order_acquire)) return;
     MdTelemetrySnapshot snap;
-    md_transport_get_telemetry(tr, &snap);
+    bool haveSnap = false;
+    pthread_mutex_lock(&_lifecycleMu);
+    if (!_stopping.load(std::memory_order_acquire) && _transport) {
+        md_transport_get_telemetry(_transport, &snap);
+        haveSnap = true;
+    }
+    pthread_mutex_unlock(&_lifecycleMu);
+    if (!haveSnap) return;
     uint32_t fps = _fpsX10.load(std::memory_order_relaxed) / 10u;
     uint32_t rttMs = (snap.rtt_us + 500u) / 1000u;
     if (_connected.load(std::memory_order_acquire)) {
@@ -1867,12 +2093,12 @@ static void ios_on_audio_frame(void *user_ctx,
                                uint8_t channels,
                                uint8_t format,
                                uint16_t frame_samples) {
-    (void)seq; (void)pts_us; (void)frame_samples;
+    (void)pts_us; (void)frame_samples;
     FcIosScreenViewController *vc = (__bridge FcIosScreenViewController *)user_ctx;
     if (!vc || format != MD_AUDIO_FMT_PCM16) return;
     if (!vc->_audioEnabled.load(std::memory_order_acquire)) return;
     if (vc->_audioPlayer) {
-        vc->_audioPlayer->pushPcm16(audio_data, audio_len, sample_rate, channels);
+        vc->_audioPlayer->pushPcm16(audio_data, audio_len, seq, sample_rate, channels);
     }
 }
 
