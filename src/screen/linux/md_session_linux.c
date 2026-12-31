@@ -41,6 +41,14 @@
 #define PORTAL_REQUEST    "org.freedesktop.portal.Request"
 
 #define MUTTER_DISPLAYS   "org.gnome.Mutter.DisplayConfig"
+/* GNOME Shell itself; org.gnome.ScreenSaver is a separate process that forwards to it. */
+#define SHELL_SHIELD      "org.gnome.Shell.ScreenShield"
+#define SHELL_SAVER       "org.gnome.ScreenSaver"
+#define SHELL_SAVER_PATH  "/org/gnome/ScreenSaver"
+#define LOGIND            "org.freedesktop.login1"
+#define LOGIND_SELF       "/org/freedesktop/login1/user/self"
+#define LOGIND_USER       "org.freedesktop.login1.User"
+#define LOGIND_SESSION    "org.freedesktop.login1.Session"
 
 #define MUTTER_CURSOR_EMBEDDED 1u
 #define MUTTER_CURSOR_METADATA 2u
@@ -53,6 +61,7 @@
 #define PORTAL_RESPONSE_CANCELLED    1u
 
 #define CALL_TIMEOUT_MS 10000
+#define ASK_TIMEOUT_MS  1000
 #define NO_TIMEOUT      (-1)
 /* A session the portal remembers starts well within this. */
 #define DIALOG_NOTICE_MS 2000
@@ -243,19 +252,25 @@ static MdStatus wait_message(MdLinuxSession *s, int cancel_fd, int timeout_ms,
     }
 }
 
-/* Send msg (consumed) and wait for its reply. */
+/* Send msg (consumed) and wait for its reply, which may be an error. */
+static MdStatus exchange(MdLinuxSession *s, int cancel_fd, int timeout_ms, DBusMessage *msg,
+                         DBusMessage **out_reply) {
+    dbus_uint32_t serial = 0u;
+    bool sent = dbus_connection_send(s->conn, msg, &serial) != FALSE;
+    dbus_message_unref(msg);
+    if (!sent) return MD_ERR_NOMEM;
+    return wait_message(s, cancel_fd, timeout_ms, serial, NULL, NULL, out_reply);
+}
+
+/* Send msg (consumed) and wait for a successful reply. */
 static MdStatus call(MdLinuxSession *s, int cancel_fd, DBusMessage *msg, DBusMessage **out_reply) {
     *out_reply = NULL;
     if (msg == NULL) return MD_ERR_NOMEM;
     char member[96];
     (void)snprintf(member, sizeof(member), "%s", dbus_message_get_member(msg));
-    dbus_uint32_t serial = 0u;
-    bool sent = dbus_connection_send(s->conn, msg, &serial) != FALSE;
-    dbus_message_unref(msg);
-    if (!sent) return MD_ERR_NOMEM;
 
     DBusMessage *reply = NULL;
-    MdStatus st = wait_message(s, cancel_fd, CALL_TIMEOUT_MS, serial, NULL, NULL, &reply);
+    MdStatus st = exchange(s, cancel_fd, CALL_TIMEOUT_MS, msg, &reply);
     if (st == MD_ERR_TIMEOUT) fprintf(stderr, "screen: no answer to %s\n", member);
     if (st != MD_OK) return st;
     DBusError err;
@@ -314,6 +329,102 @@ static bool watch_service(MdLinuxSession *s) {
                    "',member='NameOwnerChanged',arg0='%s'",
                    s->backend == MD_LINUX_BACKEND_MUTTER ? MUTTER_RD : PORTAL);
     return add_match(s->conn, rule);
+}
+
+/* =========================================================================
+ * Waking a blank screen
+ * ========================================================================= */
+
+/* Ask (msg is consumed) something this desktop may have nobody to answer: failing is silent. */
+static DBusMessage *ask(MdLinuxSession *s, int cancel_fd, DBusMessage *msg) {
+    if (msg == NULL) return NULL;
+    dbus_message_set_auto_start(msg, FALSE);
+    DBusMessage *reply = NULL;
+    if (exchange(s, cancel_fd, ASK_TIMEOUT_MS, msg, &reply) != MD_OK) return NULL;
+    if (dbus_message_get_type(reply) == DBUS_MESSAGE_TYPE_METHOD_RETURN) return reply;
+    dbus_message_unref(reply);
+    return NULL;
+}
+
+/* *out_value stays valid until the caller drops the reply. */
+static DBusMessage *ask_property(MdLinuxSession *s, int cancel_fd, const char *path,
+                                 const char *iface, const char *name, int type,
+                                 DBusMessageIter *out_value) {
+    DBusMessage *msg = new_call(LOGIND, path, DBUS_INTERFACE_PROPERTIES, "Get");
+    if (msg == NULL) return NULL;
+    (void)dbus_message_append_args(msg, DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &name,
+                                   DBUS_TYPE_INVALID);
+    DBusMessage *reply = ask(s, cancel_fd, msg);
+    if (reply == NULL) return NULL;
+    DBusMessageIter it;
+    if (dbus_message_iter_init(reply, &it) &&
+        dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_VARIANT) {
+        dbus_message_iter_recurse(&it, out_value);
+        if (dbus_message_iter_get_arg_type(out_value) == type) return reply;
+    }
+    dbus_message_unref(reply);
+    return NULL;
+}
+
+static bool session_unlocked(MdLinuxSession *logind, int cancel_fd, const char *path) {
+    DBusMessageIter value;
+    DBusMessage *reply = ask_property(logind, cancel_fd, path, LOGIND_SESSION, "LockedHint",
+                                      DBUS_TYPE_BOOLEAN, &value);
+    if (reply == NULL) return false;
+    dbus_bool_t locked = TRUE;
+    dbus_message_iter_get_basic(&value, &locked);
+    dbus_message_unref(reply);
+    return locked == FALSE;
+}
+
+/* True only when logind knows every session of this user to be unlocked. All of them, because the
+ * relay may have been started from another one than the desktop, over SSH for example. */
+static bool surely_unlocked(int cancel_fd) {
+    DBusConnection *conn = dbus_bus_get_private(DBUS_BUS_SYSTEM, NULL);
+    if (conn == NULL) return false;
+    dbus_connection_set_exit_on_disconnect(conn, FALSE);
+    MdLinuxSession logind = {.conn = conn}; /* only for waiting on this connection */
+    DBusMessageIter value;
+    DBusMessage *reply = ask_property(&logind, cancel_fd, LOGIND_SELF, LOGIND_USER, "Sessions",
+                                      DBUS_TYPE_ARRAY, &value);
+    bool unlocked = false;
+    if (reply != NULL) {
+        DBusMessageIter list;
+        dbus_message_iter_recurse(&value, &list);
+        unlocked = dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_STRUCT;
+        while (unlocked && dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_STRUCT) {
+            DBusMessageIter item; /* id, object path */
+            char path[PATH_CAP];
+            dbus_message_iter_recurse(&list, &item);
+            unlocked = dbus_message_iter_next(&item) && read_string(&item, path, sizeof(path)) &&
+                       session_unlocked(&logind, cancel_fd, path);
+            (void)dbus_message_iter_next(&list);
+        }
+        dbus_message_unref(reply);
+    }
+    dbus_connection_close(conn);
+    dbus_connection_unref(conn);
+    return unlocked;
+}
+
+/* GNOME refuses new sessions while the screen is blank, even when it is not locked, and only a
+ * session can send the pointer motion that would wake it. SetActive(false) wakes it, but it also
+ * unlocks a locked desktop without a password, so a desktop that may be locked is left alone. */
+static void wake_blank_screen(MdLinuxSession *s, int cancel_fd) {
+    DBusMessage *reply =
+        ask(s, cancel_fd, new_call(SHELL_SHIELD, SHELL_SAVER_PATH, SHELL_SAVER, "GetActive"));
+    if (reply == NULL) return;
+    dbus_bool_t blank = FALSE;
+    (void)dbus_message_get_args(reply, NULL, DBUS_TYPE_BOOLEAN, &blank, DBUS_TYPE_INVALID);
+    dbus_message_unref(reply);
+    if (!blank || !surely_unlocked(cancel_fd)) return;
+
+    DBusMessage *msg = new_call(SHELL_SHIELD, SHELL_SAVER_PATH, SHELL_SAVER, "SetActive");
+    if (msg == NULL) return;
+    dbus_bool_t active = FALSE;
+    (void)dbus_message_append_args(msg, DBUS_TYPE_BOOLEAN, &active, DBUS_TYPE_INVALID);
+    reply = ask(s, cancel_fd, msg);
+    if (reply != NULL) dbus_message_unref(reply);
 }
 
 /* =========================================================================
@@ -1062,6 +1173,7 @@ MdStatus md_linux_session_open(const char *data_dir,
     }
     dbus_connection_set_exit_on_disconnect(s->conn, FALSE);
 
+    wake_blank_screen(s, cancel_fd);
     bool mutter = s->backend == MD_LINUX_BACKEND_MUTTER;
     MdStatus st = mutter ? mutter_open(s, embed_cursor, cancel_fd)
                          : portal_open(s, data_dir, embed_cursor, cancel_fd, &out_info->pipewire_fd);

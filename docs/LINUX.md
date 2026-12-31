@@ -56,7 +56,7 @@ Environment=FASTCONTROL_SCREEN_BACKEND=mutter
 
 ### Limits
 
-- The user must be logged in to the desktop. A locked GNOME screen ends the session and refuses new ones until it is unlocked.
+- The user must be logged in to the desktop. A locked GNOME screen ends the session and refuses new ones until it is unlocked. A screen that is only blank is woken when a viewer connects.
 - The monitor is streamed at its own size unless the viewer asks for a smaller one, up to the largest picture the GPU can encode. `vainfo -a` lists that as `VAConfigAttribMaxPictureWidth` and `VAConfigAttribMaxPictureHeight`; a larger monitor is scaled down.
 - Computer sound is not sent. Wayland gives other programs no window list, so choosing or cropping to one window is not available.
 - The keyboard maps by position. On a Mac viewer, Control is Ctrl and Command is the Super key.

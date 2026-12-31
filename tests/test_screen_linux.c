@@ -2,16 +2,20 @@
  * Native Linux PipeWire + VAAPI Screen Host Test Suite
  *
  * The encoder tests use the machine's real hardware encoder and are skipped without one. No test
- * opens a screen sharing session: main() points the process at a session bus that does not exist,
- * so running this on a desktop never shows a dialog, captures the screen or sends input.
+ * opens a screen sharing session: main() points the process at D-Bus addresses of its own, where
+ * only the stand-in below ever answers, so running this on a desktop never shows a dialog, wakes or
+ * captures the screen or sends input.
  *
  * Copyright (c) 2026 Siraj Qazi
  * MIT License
  */
 
+#include <dbus/dbus.h>
 #include <dirent.h>
 #include <drm_fourcc.h>
 #include <linux/input-event-codes.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -359,6 +363,171 @@ static void test_encoder_hevc(void) {
 }
 
 /* =========================================================================
+ * Waking a blank screen, against a stand-in for the bus, GNOME Shell and logind
+ * ========================================================================= */
+
+#define DESKTOP_SESSION "/org/freedesktop/login1/session/_32"
+#define SSH_SESSION     "/org/freedesktop/login1/session/_35"
+#define MAX_BUS_PEERS   4u
+
+typedef enum FakeLogind { LOGIND_ANSWERS, LOGIND_MISSING, LOGIND_SILENT } FakeLogind;
+
+static char g_bus_address[128];
+
+typedef struct FakeDesktop {
+    bool blank;
+    bool desktop_locked;
+    bool ssh_locked;
+    FakeLogind logind;
+
+    unsigned woken; /* SetActive(false) calls */
+    unsigned opened; /* CreateSession calls */
+    _Atomic bool stop;
+    DBusServer *server;
+    DBusWatch *watch;
+    DBusConnection *peers[MAX_BUS_PEERS];
+    size_t peer_count;
+    pthread_t thread;
+} FakeDesktop;
+
+static dbus_bool_t fake_add_watch(DBusWatch *watch, void *data) {
+    ((FakeDesktop *)data)->watch = watch;
+    return TRUE;
+}
+
+static void fake_remove_watch(DBusWatch *watch, void *data) {
+    (void)watch;
+    ((FakeDesktop *)data)->watch = NULL;
+}
+
+static void fake_new_peer(DBusServer *server, DBusConnection *conn, void *data) {
+    (void)server;
+    FakeDesktop *d = data;
+    if (d->peer_count < MAX_BUS_PEERS) d->peers[d->peer_count++] = dbus_connection_ref(conn);
+}
+
+static void put_session(DBusMessageIter *list, const char *id, const char *path) {
+    DBusMessageIter item;
+    (void)dbus_message_iter_open_container(list, DBUS_TYPE_STRUCT, NULL, &item);
+    (void)dbus_message_iter_append_basic(&item, DBUS_TYPE_STRING, &id);
+    (void)dbus_message_iter_append_basic(&item, DBUS_TYPE_OBJECT_PATH, &path);
+    (void)dbus_message_iter_close_container(list, &item);
+}
+
+static void put_property(const FakeDesktop *d, DBusMessage *msg, DBusMessage *reply) {
+    DBusMessageIter it;
+    DBusMessageIter variant;
+    dbus_message_iter_init_append(reply, &it);
+    if (dbus_message_has_path(msg, "/org/freedesktop/login1/user/self")) {
+        DBusMessageIter list;
+        (void)dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "a(so)", &variant);
+        (void)dbus_message_iter_open_container(&variant, DBUS_TYPE_ARRAY, "(so)", &list);
+        put_session(&list, "5", SSH_SESSION);
+        put_session(&list, "2", DESKTOP_SESSION);
+        (void)dbus_message_iter_close_container(&variant, &list);
+    } else {
+        dbus_bool_t locked = dbus_message_has_path(msg, DESKTOP_SESSION) ? d->desktop_locked
+                                                                         : d->ssh_locked;
+        (void)dbus_message_iter_open_container(&it, DBUS_TYPE_VARIANT, "b", &variant);
+        (void)dbus_message_iter_append_basic(&variant, DBUS_TYPE_BOOLEAN, &locked);
+    }
+    (void)dbus_message_iter_close_container(&it, &variant);
+}
+
+static void fake_answer(FakeDesktop *d, DBusConnection *conn, DBusMessage *msg) {
+    if (dbus_message_get_type(msg) != DBUS_MESSAGE_TYPE_METHOD_CALL ||
+        dbus_message_get_no_reply(msg)) {
+        return;
+    }
+    bool property = dbus_message_is_method_call(msg, DBUS_INTERFACE_PROPERTIES, "Get") != FALSE;
+    if (property && d->logind == LOGIND_SILENT) return;
+    DBusMessage *reply = dbus_message_new_method_return(msg);
+    if (dbus_message_has_member(msg, "Hello")) {
+        const char *name = ":1.1";
+        (void)dbus_message_append_args(reply, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID);
+    } else if (dbus_message_has_member(msg, "GetActive")) {
+        dbus_bool_t active = d->blank ? TRUE : FALSE;
+        (void)dbus_message_append_args(reply, DBUS_TYPE_BOOLEAN, &active, DBUS_TYPE_INVALID);
+    } else if (dbus_message_has_member(msg, "SetActive")) {
+        dbus_bool_t active = TRUE;
+        (void)dbus_message_get_args(msg, NULL, DBUS_TYPE_BOOLEAN, &active, DBUS_TYPE_INVALID);
+        if (!active) d->woken++;
+    } else if (property && d->logind == LOGIND_ANSWERS) {
+        put_property(d, msg, reply);
+    } else {
+        if (dbus_message_has_member(msg, "CreateSession")) d->opened++;
+        dbus_message_unref(reply);
+        reply = dbus_message_new_error(msg, DBUS_ERROR_SERVICE_UNKNOWN, "not on this desktop");
+    }
+    (void)dbus_connection_send(conn, reply, NULL);
+    dbus_message_unref(reply);
+    dbus_connection_flush(conn);
+}
+
+static void *fake_desktop_thread(void *arg) {
+    FakeDesktop *d = arg;
+    while (!atomic_load(&d->stop)) {
+        if (d->watch != NULL) (void)dbus_watch_handle(d->watch, DBUS_WATCH_READABLE);
+        for (size_t i = 0u; i < d->peer_count; ++i) {
+            (void)dbus_connection_read_write(d->peers[i], 0);
+            DBusMessage *msg = NULL;
+            while ((msg = dbus_connection_pop_message(d->peers[i])) != NULL) {
+                fake_answer(d, d->peers[i], msg);
+                dbus_message_unref(msg);
+            }
+        }
+        sleep_ms(1);
+    }
+    return NULL;
+}
+
+/* Try to open a session on the stand-in desktop, which never grants one. */
+static bool open_on(FakeDesktop *d) {
+    d->server = dbus_server_listen(g_bus_address, NULL);
+    if (d->server == NULL) return false;
+    dbus_server_set_new_connection_function(d->server, fake_new_peer, d, NULL);
+    bool ok = dbus_server_set_watch_functions(d->server, fake_add_watch, fake_remove_watch, NULL, d,
+                                              NULL) != FALSE &&
+              pthread_create(&d->thread, NULL, fake_desktop_thread, d) == 0;
+    if (ok) {
+        MdLinuxSession *session = NULL;
+        MdLinuxStreamInfo info;
+        ok = md_linux_session_open("/nonexistent", false, -1, &session, &info) != MD_OK;
+        atomic_store(&d->stop, true);
+        (void)pthread_join(d->thread, NULL);
+    }
+    for (size_t i = 0u; i < d->peer_count; ++i) {
+        dbus_connection_close(d->peers[i]);
+        dbus_connection_unref(d->peers[i]);
+    }
+    dbus_server_disconnect(d->server);
+    dbus_server_unref(d->server);
+    return ok && d->opened == 1u;
+}
+
+/* SetActive(false) also unlocks a locked GNOME desktop, so it may be sent only when nothing is
+ * locked, whichever session the relay was started from. */
+static void test_blank_screen(void) {
+    (void)setenv("FASTCONTROL_SCREEN_BACKEND", "mutter", 1);
+    (void)dbus_threads_init_default();
+    FakeDesktop awake = {.blank = false};
+    CHECK(open_on(&awake) && awake.woken == 0u, "a lit screen is left alone");
+    FakeDesktop blank = {.blank = true};
+    CHECK(open_on(&blank) && blank.woken == 1u, "a blank screen is woken before the session opens");
+    FakeDesktop locked = {.blank = true, .desktop_locked = true};
+    CHECK(open_on(&locked) && locked.woken == 0u, "a locked desktop must stay locked");
+    FakeDesktop other = {.blank = true, .ssh_locked = true};
+    CHECK(open_on(&other) && other.woken == 0u, "any locked session counts");
+    FakeDesktop unknown = {.blank = true, .logind = LOGIND_MISSING};
+    CHECK(open_on(&unknown) && unknown.woken == 0u, "without logind it may be locked");
+    FakeDesktop silent = {.blank = true, .logind = LOGIND_SILENT};
+    uint64_t t0 = md_now_us();
+    CHECK(open_on(&silent) && silent.woken == 0u, "a silent logind may hide a lock");
+    CHECK(md_now_us() - t0 < 3000000u, "opening must not hang on logind");
+    (void)unsetenv("FASTCONTROL_SCREEN_BACKEND");
+}
+
+/* =========================================================================
  * Host lifecycle
  * ========================================================================= */
 
@@ -455,14 +624,20 @@ static void test_host_without_desktop(void) {
 }
 
 int main(void) {
-    (void)setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/fastcontrol-test", 1);
+    char bus_dir[] = "/tmp/fc_screen_bus_XXXXXX";
+    if (mkdtemp(bus_dir) == NULL) return 1;
+    (void)snprintf(g_bus_address, sizeof(g_bus_address), "unix:path=%s/bus", bus_dir);
+    (void)setenv("DBUS_SESSION_BUS_ADDRESS", g_bus_address, 1);
+    (void)setenv("DBUS_SYSTEM_BUS_ADDRESS", g_bus_address, 1);
     (void)unsetenv("FASTCONTROL_SCREEN_BACKEND");
     RUN_TEST(test_keycodes);
     RUN_TEST(test_keysyms);
     RUN_TEST(test_input_without_session);
     RUN_TEST(test_encoder_h264);
     RUN_TEST(test_encoder_hevc);
+    RUN_TEST(test_blank_screen);
     RUN_TEST(test_host_without_desktop);
+    remove_dir(bus_dir);
     printf("\n%d passed, %d failed, %d skipped\n", g_pass, g_fail, g_skip);
     return g_fail == 0 ? 0 : 1;
 }
