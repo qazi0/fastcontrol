@@ -59,6 +59,11 @@ typedef struct CaptureSettings {
     void *cursor_ctx;
 } CaptureSettings;
 
+/* Shared by all pipelines: a viewer drops every frame that is not newer than its last one, and
+ * the host replaces the pipeline under a connected viewer when the session has to be opened
+ * again. */
+static _Atomic uint32_t g_next_frame_id = 1u;
+
 struct MdCapturePipeline {
     MdEncodedFrameCallback cb;
     void *cb_ctx;
@@ -74,7 +79,6 @@ struct MdCapturePipeline {
     _Atomic bool running;
     _Atomic bool force_idr;
     _Atomic int exit_status;
-    _Atomic uint32_t next_frame_id;
 };
 
 typedef struct CursorShape {
@@ -287,8 +291,7 @@ static MdStatus encode_due(Capture *c, uint64_t *out_next_us) {
         if (st != MD_OK) return st;
         c->last_encode_us = now;
         uint32_t elapsed = (uint32_t)(md_now_us() - started);
-        uint32_t id =
-            atomic_fetch_add_explicit(&c->pipe->next_frame_id, 1u, memory_order_relaxed);
+        uint32_t id = atomic_fetch_add_explicit(&g_next_frame_id, 1u, memory_order_relaxed);
         c->pipe->cb(c->pipe->cb_ctx, data, len, id, started, md_linux_encoder_codec(c->enc),
                     c->enc_w, c->enc_h, key, elapsed);
         *out_next_us = now + HEARTBEAT_US;
@@ -745,7 +748,6 @@ MdStatus md_capture_create(MdVideoCodec codec,
     atomic_init(&pipe->running, false);
     atomic_init(&pipe->force_idr, false);
     atomic_init(&pipe->exit_status, MD_OK);
-    atomic_init(&pipe->next_frame_id, 1u);
     pipe->stop_fd = eventfd(0u, EFD_CLOEXEC | EFD_NONBLOCK);
     pipe->wake_fd = eventfd(0u, EFD_CLOEXEC | EFD_NONBLOCK);
     if (pipe->stop_fd < 0 || pipe->wake_fd < 0 || pthread_mutex_init(&pipe->lock, NULL) != 0) {
