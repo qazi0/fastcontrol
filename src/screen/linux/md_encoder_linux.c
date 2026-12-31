@@ -35,6 +35,8 @@
 #define HEVC_MAX_NUM_MERGE_CAND 5u
 #define COLOUR_BT709            1u
 #define INITIAL_QP              26u
+/* What every encoder is taken to manage when the driver does not name its largest picture. */
+#define FALLBACK_MAX_DIM        4096u
 
 #define HEADER_CAP 256u
 
@@ -215,12 +217,23 @@ static bool open_encode_device(MdVideoCodec codec, int *out_fd, VADisplay *out_d
     return false;
 }
 
-bool md_linux_encoder_supports(MdVideoCodec codec) {
+static uint16_t max_dim(uint32_t attrib) {
+    if (attrib == VA_ATTRIB_NOT_SUPPORTED || attrib == 0u) return FALLBACK_MAX_DIM;
+    return (uint16_t)(attrib < MD_LINUX_MAX_DIM ? attrib : MD_LINUX_MAX_DIM);
+}
+
+bool md_linux_encoder_supports(MdVideoCodec codec, uint16_t *out_max_w, uint16_t *out_max_h) {
     int fd = -1;
     VADisplay dpy = NULL;
     VAProfile profile = VAProfileNone;
     VAEntrypoint entry = VAEntrypointEncSlice;
     if (!open_encode_device(codec, &fd, &dpy, &profile, &entry)) return false;
+    VAConfigAttrib size[2] = {
+        {.type = VAConfigAttribMaxPictureWidth, .value = VA_ATTRIB_NOT_SUPPORTED},
+        {.type = VAConfigAttribMaxPictureHeight, .value = VA_ATTRIB_NOT_SUPPORTED}};
+    (void)vaGetConfigAttributes(dpy, profile, entry, size, 2);
+    if (out_max_w != NULL) *out_max_w = max_dim(size[0].value);
+    if (out_max_h != NULL) *out_max_h = max_dim(size[1].value);
     (void)vaTerminate(dpy);
     close(fd);
     return true;

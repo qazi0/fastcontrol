@@ -34,7 +34,7 @@
 /* Viewers send a keepalive every 150 ms. */
 #define VIEWER_SILENT_US      1000000u
 #define PERF_WINDOW_US        500000u
-#define DEFAULT_ABR_KBPS      10000u
+#define DEFAULT_ABR_KBPS      32000u
 #define MIN_ABR_KBPS          500u
 #define MIN_ABR_FPS           15u
 #define LIST_REPLY_CAP        32768u
@@ -629,9 +629,10 @@ typedef struct CaptureRates {
 /* What the viewer asked for, held down by what the network currently carries. */
 static CaptureRates effective_rates(ScreenHost *sh, const MdStreamConfig *cfg) {
     CaptureRates r = {.kbps = cfg->max_bitrate_kbps, .fps = cfg->target_fps};
+    if (r.kbps == 0u) r.kbps = MD_LINUX_DEFAULT_KBPS;
     uint32_t abr_kbps = atomic_load_explicit(&sh->abr_active_kbps, memory_order_acquire);
     uint32_t abr_fps = atomic_load_explicit(&sh->abr_active_fps, memory_order_acquire);
-    if (abr_kbps >= MIN_ABR_KBPS && (r.kbps == 0u || abr_kbps < r.kbps)) r.kbps = abr_kbps;
+    if (abr_kbps >= MIN_ABR_KBPS && abr_kbps < r.kbps) r.kbps = abr_kbps;
     if (abr_fps >= MIN_ABR_FPS && abr_fps < r.fps) r.fps = (uint16_t)abr_fps;
     return r;
 }
@@ -848,10 +849,10 @@ ScreenHost *screen_host_create(
     (void)pthread_cond_init(&sh->wake_cv, &attr);
     (void)pthread_condattr_destroy(&attr);
 
-    sh->stream_cfg.target_width = 1920u;
-    sh->stream_cfg.target_height = 1080u;
+    sh->stream_cfg.target_width = 0u; /* 0x0: the monitor's own size */
+    sh->stream_cfg.target_height = 0u;
     sh->stream_cfg.target_fps = 60u;
-    sh->stream_cfg.max_bitrate_kbps = 16000u;
+    sh->stream_cfg.max_bitrate_kbps = MD_LINUX_DEFAULT_KBPS;
     sh->stream_cfg.codec = MD_CODEC_HEVC;
     sh->stream_cfg.preset = MD_QUALITY_CRISP_TEXT;
     sh->stream_cfg.hi_dpi = MD_STREAM_FLAG_HIDPI;

@@ -19,6 +19,11 @@ extern "C" {
 
 typedef struct MdLinuxEncoder MdLinuxEncoder;
 
+/* What a viewer that names no bitrate gets, as on the other hosts. */
+#define MD_LINUX_DEFAULT_KBPS 65000u
+/* The largest side the hosts stream, when the GPU can encode it. */
+#define MD_LINUX_MAX_DIM      8192u
+
 /* One captured RGB image: either a single-plane DMA-BUF or a CPU mapping. */
 typedef struct MdLinuxImage {
     uint32_t drm_format; /* DRM_FORMAT_* */
@@ -31,8 +36,9 @@ typedef struct MdLinuxImage {
     const uint8_t *data;
 } MdLinuxImage;
 
-/* True when a render node on this machine can encode the codec. */
-bool md_linux_encoder_supports(MdVideoCodec codec);
+/* True when a render node on this machine can encode the codec. The largest picture it takes,
+ * at most MD_LINUX_MAX_DIM a side, is stored in *out_max_w and *out_max_h unless they are NULL. */
+bool md_linux_encoder_supports(MdVideoCodec codec, uint16_t *out_max_w, uint16_t *out_max_h);
 
 /* Falls back to the other codec when the requested one has no hardware encoder; read the
  * codec actually used with md_linux_encoder_codec(). */

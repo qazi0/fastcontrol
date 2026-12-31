@@ -340,15 +340,21 @@ static void check_codec(MdVideoCodec codec) {
     check_stream(codec, 1280u, 720u, 1280u, 720u);
     check_stream(codec, 1920u, 1080u, 1920u, 1080u); /* 1080 needs cropping */
     check_stream(codec, 1920u, 1200u, 1366u, 854u);  /* scaled, on no block boundary */
+    uint16_t max_w = 0u;
+    uint16_t max_h = 0u;
+    CHECK(md_linux_encoder_supports(codec, &max_w, &max_h), "encoder went away");
+    CHECK(max_w > 0u && max_h > 0u && max_w <= MD_LINUX_MAX_DIM && max_h <= MD_LINUX_MAX_DIM,
+          "largest picture");
+    if (max_w >= 3840u && max_h >= 2160u) check_stream(codec, 3840u, 2160u, 3840u, 2160u);
 }
 
 static void test_encoder_h264(void) {
-    SKIP_UNLESS(md_linux_encoder_supports(MD_CODEC_H264), "no H.264 hardware encoder");
+    SKIP_UNLESS(md_linux_encoder_supports(MD_CODEC_H264, NULL, NULL), "no H.264 hardware encoder");
     check_codec(MD_CODEC_H264);
 }
 
 static void test_encoder_hevc(void) {
-    SKIP_UNLESS(md_linux_encoder_supports(MD_CODEC_HEVC), "no HEVC hardware encoder");
+    SKIP_UNLESS(md_linux_encoder_supports(MD_CODEC_HEVC, NULL, NULL), "no HEVC hardware encoder");
     check_codec(MD_CODEC_HEVC);
 }
 

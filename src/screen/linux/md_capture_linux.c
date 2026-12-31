@@ -28,13 +28,11 @@
 #include <spa/param/video/format-utils.h>
 #include <spa/pod/builder.h>
 
-#define MAX_FRAME_DIM     4096u
 #define MIN_FRAME_DIM     128u
 #define MAX_STREAM_DIM    16384u
 #define MIN_FPS           1u
 #define MAX_FPS           240u
 #define DEFAULT_FPS       60u
-#define DEFAULT_KBPS      10000u
 #define HEARTBEAT_US      1000000u
 #define SOURCE_LOST_US    2000000u
 /* The compositor sends one picture at once, even of a still screen. */
@@ -132,35 +130,41 @@ typedef struct Capture {
  * ========================================================================= */
 
 static pthread_once_t g_support_once = PTHREAD_ONCE_INIT;
-static bool g_has_hevc;
-static bool g_has_h264;
+typedef struct CodecSupport {
+    bool available;
+    uint16_t max_w;
+    uint16_t max_h;
+} CodecSupport;
+static CodecSupport g_hevc;
+static CodecSupport g_h264;
 
 static void probe_codecs(void) {
-    g_has_hevc = md_linux_encoder_supports(MD_CODEC_HEVC);
-    g_has_h264 = md_linux_encoder_supports(MD_CODEC_H264);
+    g_hevc.available = md_linux_encoder_supports(MD_CODEC_HEVC, &g_hevc.max_w, &g_hevc.max_h);
+    g_h264.available = md_linux_encoder_supports(MD_CODEC_H264, &g_h264.max_w, &g_h264.max_h);
 }
 
 bool md_linux_capture_supported(void) {
     (void)pthread_once(&g_support_once, probe_codecs);
-    return g_has_hevc || g_has_h264;
+    return g_hevc.available || g_h264.available;
 }
 
 static MdVideoCodec usable_codec(MdVideoCodec requested) {
     (void)pthread_once(&g_support_once, probe_codecs);
-    if (requested == MD_CODEC_H264) return g_has_h264 ? MD_CODEC_H264 : MD_CODEC_HEVC;
-    return g_has_hevc ? MD_CODEC_HEVC : MD_CODEC_H264;
+    if (requested == MD_CODEC_H264) return g_h264.available ? MD_CODEC_H264 : MD_CODEC_HEVC;
+    return g_hevc.available ? MD_CODEC_HEVC : MD_CODEC_H264;
 }
 
 /* =========================================================================
  * Encoding
  * ========================================================================= */
 
-/* The largest even size with the stream's shape that fits the viewer; never larger than the
- * stream itself. */
+/* The largest even size with the stream's shape that fits the viewer (0 asks for the stream's own
+ * size) and the encoder; never larger than the stream itself. */
 static void fit_size(const CaptureSettings *cfg, uint32_t src_w, uint32_t src_h, uint16_t *out_w,
                      uint16_t *out_h) {
-    uint32_t max_w = cfg->width > 0u && cfg->width < MAX_FRAME_DIM ? cfg->width : MAX_FRAME_DIM;
-    uint32_t max_h = cfg->height > 0u && cfg->height < MAX_FRAME_DIM ? cfg->height : MAX_FRAME_DIM;
+    const CodecSupport *codec = cfg->codec == MD_CODEC_H264 ? &g_h264 : &g_hevc;
+    uint32_t max_w = cfg->width > 0u && cfg->width < codec->max_w ? cfg->width : codec->max_w;
+    uint32_t max_h = cfg->height > 0u && cfg->height < codec->max_h ? cfg->height : codec->max_h;
     double scale = 1.0;
     if ((double)max_w / src_w < scale) scale = (double)max_w / src_w;
     if ((double)max_h / src_h < scale) scale = (double)max_h / src_h;
@@ -724,7 +728,7 @@ static void sanitize_settings(CaptureSettings *s) {
     s->codec = usable_codec(s->codec);
     if (s->fps < MIN_FPS) s->fps = DEFAULT_FPS;
     if (s->fps > MAX_FPS) s->fps = MAX_FPS;
-    if (s->bitrate_kbps == 0u) s->bitrate_kbps = DEFAULT_KBPS;
+    if (s->bitrate_kbps == 0u) s->bitrate_kbps = MD_LINUX_DEFAULT_KBPS;
 }
 
 MdStatus md_capture_create(MdVideoCodec codec,
