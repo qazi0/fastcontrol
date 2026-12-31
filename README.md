@@ -1,6 +1,6 @@
 # FastControl
 
-Bare-metal C17 remote desktop and mobile control across macOS, Windows, and Android (60 to 120+ FPS, native resolution, hardware video, 0% idle CPU), plus cross-machine control for Codex, Claude Code, Antigravity, and Grok. Direct LAN or Tailscale, no cloud relay.
+Bare-metal C17 remote desktop and mobile control across macOS, Windows, and Android (60 to 120+ FPS, native resolution, hardware video, 0% idle CPU), plus cross-machine control for Codex, Claude Code, Antigravity, Grok, and Freefall integration for voice-driven computer use. Direct LAN or Tailscale, no cloud relay.
 
 ## Install
 
@@ -46,7 +46,7 @@ Permissions, Parakeet ANE, Freefall, SSH tunnels, and remote recovery are in [do
 - **Cross-Platform Desktop Streaming:** Stream full macOS (native Retina) or Windows screens or single windows at 60 to 120+ FPS from Android or Mac with hardware encoding, synchronized audio, automatic host speaker muting, mouse/touch/keyboard input, and clipboard sync.
 - **Android Control From Mac:** Floating phone window on Mac with Back, Home, Recents, and Screen Off controls, remote wake and unlock, clipboard sync, and 90 to 120 FPS Turbo Mode (or Pure App Mode without USB).
 - **Coding Agents Across Machines:** Browse projects, send prompts, stop runs, approve tool calls, follow subagents and swarms, attach files, and track subscription limits and costs for Codex, Claude Code, Antigravity, and Grok.
-- **Desktop Automation For AI Agents:** Screenshots, accessibility trees, Apple Vision / Windows OCR, and click/type actions via `fastcontrol gui` and `fastcontrol mcp` with automatic password redaction.
+- **Desktop Automation & Freefall Computer Use:** Screenshots, accessibility trees, Apple Vision / Windows OCR, and click/type actions via `fastcontrol gui` and `fastcontrol mcp` (with password redaction), plus optional [Freefall](https://github.com/walidboulanouar/freefall) integration on macOS for voice-driven desktop tasks.
 - **Local Voice Dictation:** On-device transcription via Parakeet on Apple Neural Engine, Whisper, or Android speech.
 - **Direct & Encrypted:** Automatic LAN discovery (mDNS) or Tailscale, TLS public-key pinning on TCP `8787`, and Noise IK encryption on UDP `47910`.
 
