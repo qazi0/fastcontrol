@@ -110,7 +110,9 @@ static id json_decode_ios(NSString *str) {
 @implementation FcIosQrScannerViewController {
     AVCaptureSession *_captureSession;
     AVCaptureVideoPreviewLayer *_previewLayer;
+    UILabel *_hintLabel;
     BOOL _delivered;
+    BOOL _cameraStarted;
 }
 
 - (void)viewDidLoad {
@@ -129,51 +131,80 @@ static id json_decode_ios(NSString *str) {
     cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [cancelBtn addTarget:self action:@selector(onCancel) forControlEvents:UIControlEventTouchUpInside];
 
-    UILabel *hintLabel = [[UILabel alloc] init];
-    hintLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    hintLabel.text = @"Point Camera At FastControl Pairing QR";
-    hintLabel.textColor = [UIColor whiteColor];
-    hintLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
-    hintLabel.textAlignment = NSTextAlignmentCenter;
+    _hintLabel = [[UILabel alloc] init];
+    _hintLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _hintLabel.text = @"Point Camera At FastControl Pairing QR";
+    _hintLabel.textColor = [UIColor whiteColor];
+    _hintLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    _hintLabel.textAlignment = NSTextAlignmentCenter;
+    _hintLabel.numberOfLines = 2;
 
-    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
-    if (device) {
-        AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:nil];
-        if (input) {
-            _captureSession = [[AVCaptureSession alloc] init];
-            if ([_captureSession canAddInput:input]) {
-                [_captureSession addInput:input];
-                AVCaptureMetadataOutput *output = [[AVCaptureMetadataOutput alloc] init];
-                if ([_captureSession canAddOutput:output]) {
-                    [_captureSession addOutput:output];
-                    [output setMetadataObjectsDelegate:self queue:dispatch_get_main_queue()];
-                    output.metadataObjectTypes = @[ AVMetadataObjectTypeQRCode ];
-                }
-                _previewLayer = [AVCaptureVideoPreviewLayer layerWithSession:_captureSession];
-                _previewLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
-                _previewLayer.frame = self.view.bounds;
-                [self.view.layer addSublayer:_previewLayer];
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    [self->_captureSession startRunning];
-                });
-            }
-        }
-    } else {
-        hintLabel.text = @"Camera Unavailable On This Device";
-    }
-
-    [self.view addSubview:hintLabel];
+    [self.view addSubview:_hintLabel];
     [self.view addSubview:cancelBtn];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [hintLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24.0],
-        [hintLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
-        [hintLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+        [_hintLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24.0],
+        [_hintLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+        [_hintLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
         [cancelBtn.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24.0],
         [cancelBtn.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [cancelBtn.heightAnchor constraintEqualToConstant:44.0],
     ]];
+
+    AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (auth == AVAuthorizationStatusAuthorized) {
+        [self startCameraCapture];
+    } else if (auth == AVAuthorizationStatusNotDetermined) {
+        _hintLabel.text = @"Allow Camera Access To Scan Pairing QR";
+        __weak FcIosQrScannerViewController *weakSelf = self;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                FcIosQrScannerViewController *strong = weakSelf;
+                if (!strong) return;
+                if (granted) {
+                    strong->_hintLabel.text = @"Point Camera At FastControl Pairing QR";
+                    [strong startCameraCapture];
+                } else {
+                    strong->_hintLabel.text = @"Camera Access Denied. Enable Camera In Settings.";
+                }
+            });
+        }];
+    } else {
+        _hintLabel.text = @"Camera Access Denied. Enable Camera In Settings.";
+    }
+}
+
+- (void)startCameraCapture {
+    if (_cameraStarted || _delivered) return;
+    AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+    if (!device) {
+        _hintLabel.text = @"Camera Unavailable On This Device";
+        return;
+    }
+    AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:nil];
+    if (!input) {
+        _hintLabel.text = @"Could Not Open Camera";
+        return;
+    }
+    _captureSession = [[AVCaptureSession alloc] init];
+    if (![_captureSession canAddInput:input]) return;
+    [_captureSession addInput:input];
+    AVCaptureMetadataOutput *output = [[AVCaptureMetadataOutput alloc] init];
+    if ([_captureSession canAddOutput:output]) {
+        [_captureSession addOutput:output];
+        [output setMetadataObjectsDelegate:self queue:dispatch_get_main_queue()];
+        output.metadataObjectTypes = @[ AVMetadataObjectTypeQRCode ];
+    }
+    _previewLayer = [AVCaptureVideoPreviewLayer layerWithSession:_captureSession];
+    _previewLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    _previewLayer.frame = self.view.bounds;
+    [self.view.layer insertSublayer:_previewLayer atIndex:0];
+    _cameraStarted = YES;
+    AVCaptureSession *sess = _captureSession;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [sess startRunning];
+    });
 }
 
 - (void)viewDidLayoutSubviews {
@@ -752,6 +783,9 @@ static void DNSSD_API ios_bonjour_browse_cb(DNSServiceRef sdRef,
     _webView.opaque = NO;
     _webView.backgroundColor = self.view.backgroundColor;
     _webView.scrollView.backgroundColor = self.view.backgroundColor;
+    _webView.scrollView.bounces = NO;
+    _webView.scrollView.alwaysBounceVertical = NO;
+    _webView.scrollView.alwaysBounceHorizontal = NO;
     _webView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
     [self.view addSubview:_webView];
 

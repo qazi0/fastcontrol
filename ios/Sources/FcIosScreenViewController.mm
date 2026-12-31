@@ -689,7 +689,7 @@ static void append_ep_ios(MdEndpoint *paths,
  * FcIosScreenViewController
  * ========================================================================= */
 
-@interface FcIosScreenViewController () {
+@interface FcIosScreenViewController () <UIGestureRecognizerDelegate> {
 @public
     FcIosScreenLaunchConfig *_cfg;
     FcIosScreenStateCallback _stateCallback;
@@ -752,6 +752,8 @@ static void append_ep_ios(MdEndpoint *paths,
     BOOL _draggingButtonDown;
     NSTimer *_statsTimer;
     NSTimer *_deleteRepeatTimer;
+    UIPanGestureRecognizer *_twoPanGesture;
+    UIPinchGestureRecognizer *_pinchGesture;
 }
 @end
 
@@ -1183,19 +1185,27 @@ static void ios_on_session_state(void *user_ctx,
     onePan.minimumNumberOfTouches = 1;
     onePan.maximumNumberOfTouches = 1;
 
-    UIPanGestureRecognizer *twoPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onTwoFingerPan:)];
-    twoPan.minimumNumberOfTouches = 2;
-    twoPan.maximumNumberOfTouches = 2;
+    _twoPanGesture = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onTwoFingerPan:)];
+    _twoPanGesture.minimumNumberOfTouches = 2;
+    _twoPanGesture.maximumNumberOfTouches = 2;
+    _twoPanGesture.delegate = self;
 
-    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onPinch:)];
+    _pinchGesture = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onPinch:)];
+    _pinchGesture.delegate = self;
 
     [_stageView addGestureRecognizer:tap];
     [_stageView addGestureRecognizer:doubleTap];
     [_stageView addGestureRecognizer:twoFingerTap];
     [_stageView addGestureRecognizer:longPress];
     [_stageView addGestureRecognizer:onePan];
-    [_stageView addGestureRecognizer:twoPan];
-    [_stageView addGestureRecognizer:pinch];
+    [_stageView addGestureRecognizer:_twoPanGesture];
+    [_stageView addGestureRecognizer:_pinchGesture];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
+    return (g1 == _pinchGesture && g2 == _twoPanGesture) ||
+           (g1 == _twoPanGesture && g2 == _pinchGesture);
 }
 
 /* =========================================================================
@@ -1622,10 +1632,30 @@ static void ios_on_session_state(void *user_ctx,
     (void)note;
     if (_stopping.load(std::memory_order_acquire)) return;
     [UIApplication sharedApplication].idleTimerDisabled = YES;
+
+    /* Flush hardware VideoToolbox renderer and reset parameter sets on foreground return
+     * so background decoder invalidation recovers cleanly on the next IDR keyframe. */
+    if (_displayLayer) {
+        if (@available(iOS 17.0, *)) {
+            [_displayLayer.sampleBufferRenderer flush];
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [_displayLayer flush];
+#pragma clang diagnostic pop
+        }
+    }
+    pthread_mutex_lock(&_assemblerMu);
+    if (_assembler) _assembler->reset();
+    pthread_mutex_unlock(&_assemblerMu);
+
     dispatch_async(_sessionQueue, ^{
         pthread_mutex_lock(&self->_lifecycleMu);
         MdTransport *tr = !self->_stopping.load(std::memory_order_acquire) ? self->_transport : NULL;
-        if (tr) md_transport_client_resume(tr, true);
+        if (tr) {
+            md_transport_client_resume(tr, true);
+            md_transport_client_request_idr(tr);
+        }
         pthread_mutex_unlock(&self->_lifecycleMu);
     });
 }
