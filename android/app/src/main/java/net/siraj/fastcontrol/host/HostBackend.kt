@@ -2,6 +2,7 @@ package net.siraj.fastcontrol.host
 
 import net.siraj.fastcontrol.bridge.MdConstants
 import java.nio.ByteBuffer
+import java.util.concurrent.Executor
 
 internal enum class HostCaptureMode(val wireCode: Int, val jsonValue: String) {
     NONE(0, "none"),
@@ -13,7 +14,7 @@ internal data class HostStreamRequest(
     val maxWidth: Int = 0,
     val maxHeight: Int = 0,
     val targetFps: Int = 120,
-    val bitrateBps: Int = 20_000_000,
+    val bitrateBps: Int = 24_000_000,
     val codec: Int = MdConstants.CODEC_HEVC,
     val streamAudio: Boolean = false,
 )
@@ -77,6 +78,8 @@ internal interface HostCaptureBackend {
     val mode: HostCaptureMode
     val isActive: Boolean
     val activeCodec: Int
+    val isScreenOn: Boolean
+        get() = true
     val isScreenOff: Boolean
     val isLocked: Boolean
     val displayWidth: Int
@@ -123,6 +126,8 @@ internal class TurboShellHostBackend(
     @Volatile override var maxRefreshHz: Int = 120
         private set
     @Volatile override var activeCodec: Int = MdConstants.CODEC_H264
+        private set
+    @Volatile override var isScreenOn: Boolean = true
         private set
     @Volatile override var isScreenOff: Boolean = false
         private set
@@ -203,6 +208,7 @@ internal class TurboShellHostBackend(
                 displayHeight = info.dispH
             }
             if (info.maxRefreshHz > 0) maxRefreshHz = info.maxRefreshHz
+            isScreenOn = info.screenIsOn
             isScreenOff = info.physicalScreenOff
             isLocked = info.locked
             callbacks?.onDisplayStateChanged(displayWidth, displayHeight, isScreenOff, isLocked, maxRefreshHz)
@@ -241,17 +247,23 @@ internal class TurboShellHostBackend(
             displayHeight = ack.dispH
         }
         if (ack.maxRefreshHz > 0) maxRefreshHz = ack.maxRefreshHz
+        isScreenOn = ack.screenIsOn
         isScreenOff = ack.physicalScreenOff
         isLocked = ack.locked
         active = true
         leftMouseDown = false
+
+        // Auto-wake asleep displays on cold connect so SurfaceFlinger emits frame 0 immediately.
+        if (!ack.screenIsOn) {
+            client.sendAction(ShellIpcWire.ACTION_WAKE)
+        }
 
         val codec = resolveSupportedCodec(request.codec, ack)
         activeCodec = codec
         val ok = client.startVideo(
             maxWidth = request.maxWidth,
             maxHeight = request.maxHeight,
-            targetFps = request.targetFps.coerceIn(15, maxRefreshHz.coerceIn(60, 120)),
+            targetFps = request.targetFps.coerceIn(15, maxRefreshHz.coerceIn(60, 240)),
             bitrateBps = request.bitrateBps,
             codec = codec,
             screenOffOnStart = false,
@@ -282,7 +294,7 @@ internal class TurboShellHostBackend(
             client.startVideo(
                 maxWidth = request.maxWidth,
                 maxHeight = request.maxHeight,
-                targetFps = request.targetFps.coerceIn(15, maxRefreshHz.coerceIn(60, 120)),
+                targetFps = request.targetFps.coerceIn(15, maxRefreshHz.coerceIn(60, 240)),
                 bitrateBps = request.bitrateBps,
                 codec = codec,
             )
@@ -443,5 +455,147 @@ internal class TurboShellHostBackend(
             if ((shellFlags and 0x02) != 0) mdFlags = mdFlags or MdConstants.VIDEO_FLAG_CONFIG
             return mdFlags
         }
+    }
+}
+
+/**
+ * Strict-FIFO coalescing dispatcher for high-rate host input events (60-120 Hz mouse moves and
+ * trackpad scrolls) so queued deltas collapse cleanly without reordering discrete events
+ * (MOUSE_DOWN, MOUSE_UP, SCROLL_PHASE_BEGAN/ENDED, keys, text, or macros).
+ */
+internal class HostInputCoalescer(
+    private val executor: Executor,
+    private val onMouse: (action: Int, button: Int, x: Int, y: Int) -> Unit,
+    private val onScroll: (dxPx: Int, dyPx: Int, phase: Int) -> Unit,
+) {
+    private sealed interface Op {
+        class Mouse(val action: Int, val button: Int, var x: Int, var y: Int) : Op
+        class Scroll(var dxPx: Int, var dyPx: Int, var phase: Int) : Op
+        class Task(val run: () -> Unit) : Op
+    }
+
+    private val lock = Any()
+    private val queue = ArrayDeque<Op>(32)
+    private var drainScheduled = false
+
+    fun enqueueMouse(action: Int, button: Int, x: Int, y: Int) {
+        val schedule = synchronized(lock) {
+            val last = queue.lastOrNull()
+            if (action == MdConstants.MOUSE_MOVE_ABS &&
+                last is Op.Mouse &&
+                last.action == MdConstants.MOUSE_MOVE_ABS &&
+                last.button == button
+            ) {
+                last.x = x
+                last.y = y
+            } else if (action == MdConstants.MOUSE_MOVE_REL &&
+                last is Op.Mouse &&
+                last.action == MdConstants.MOUSE_MOVE_REL &&
+                last.button == button
+            ) {
+                last.x = safeAddInt(last.x, x)
+                last.y = safeAddInt(last.y, y)
+            } else {
+                trimOverflowLocked()
+                queue.addLast(Op.Mouse(action, button, x, y))
+            }
+            scheduleDrainLocked()
+        }
+        if (schedule) dispatchDrain()
+    }
+
+    fun enqueueScroll(dxPx: Int, dyPx: Int, phase: Int) {
+        val isBoundary = phase == MdConstants.SCROLL_PHASE_BEGAN ||
+            phase == MdConstants.SCROLL_PHASE_ENDED
+        val schedule = synchronized(lock) {
+            val last = queue.lastOrNull()
+            if (!isBoundary &&
+                last is Op.Scroll &&
+                last.phase != MdConstants.SCROLL_PHASE_BEGAN &&
+                last.phase != MdConstants.SCROLL_PHASE_ENDED
+            ) {
+                last.dxPx = safeAddInt(last.dxPx, dxPx)
+                last.dyPx = safeAddInt(last.dyPx, dyPx)
+                last.phase = phase
+            } else {
+                trimOverflowLocked()
+                queue.addLast(Op.Scroll(dxPx, dyPx, phase))
+            }
+            scheduleDrainLocked()
+        }
+        if (schedule) dispatchDrain()
+    }
+
+    fun enqueueTask(priority: Boolean = false, block: () -> Unit) {
+        val schedule = synchronized(lock) {
+            trimOverflowLocked()
+            val op = Op.Task(block)
+            if (priority) queue.addFirst(op) else queue.addLast(op)
+            scheduleDrainLocked()
+        }
+        if (schedule) dispatchDrain()
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            queue.clear()
+        }
+    }
+
+    private fun trimOverflowLocked() {
+        while (queue.size >= MAX_QUEUE_DEPTH) {
+            val idx = queue.indexOfFirst { it is Op.Mouse && it.action == MdConstants.MOUSE_MOVE_ABS }
+                .takeIf { it >= 0 }
+                ?: queue.indexOfFirst { it is Op.Scroll && it.phase != MdConstants.SCROLL_PHASE_ENDED }
+            if (idx >= 0) {
+                queue.removeAt(idx)
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun scheduleDrainLocked(): Boolean {
+        if (drainScheduled) return false
+        drainScheduled = true
+        return true
+    }
+
+    private fun dispatchDrain() {
+        try {
+            executor.execute(::drain)
+        } catch (_: Throwable) {
+            synchronized(lock) {
+                drainScheduled = false
+            }
+        }
+    }
+
+    private fun drain() {
+        while (true) {
+            val op = synchronized(lock) {
+                if (queue.isEmpty()) {
+                    drainScheduled = false
+                    return
+                }
+                queue.removeFirst()
+            }
+            runCatching {
+                when (op) {
+                    is Op.Mouse -> onMouse(op.action, op.button, op.x, op.y)
+                    is Op.Scroll -> onScroll(op.dxPx, op.dyPx, op.phase)
+                    is Op.Task -> op.run()
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_QUEUE_DEPTH = 256
+
+        private fun safeAddInt(a: Int, b: Int): Int =
+            (a.toLong() + b.toLong())
+                .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                .toInt()
     }
 }

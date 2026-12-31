@@ -28,6 +28,7 @@ internal class HostNsdAdvertiser(
         val udpPort: Int,
         val useTls: Boolean,
         val token: String,
+        val tailscaleIp: String = "",
     )
 
     private val restartRunnable = Runnable {
@@ -44,9 +45,12 @@ internal class HostNsdAdvertiser(
         }
     }
 
-    fun refreshOnNetworkChange() {
+    fun refreshOnNetworkChange(tailscaleIp: String? = null) {
         main.post {
-            if (lastConfig == null) return@post
+            val cur = lastConfig ?: return@post
+            if (tailscaleIp != null) {
+                lastConfig = cur.copy(tailscaleIp = tailscaleIp.trim())
+            }
             main.removeCallbacks(restartRunnable)
             main.postDelayed(restartRunnable, 600L)
         }
@@ -122,7 +126,12 @@ internal class HostNsdAdvertiser(
             "voice" to "0",
             "udp_port" to cfg.udpPort.toString(),
             "platform" to "android",
-        )
+        ).apply {
+            val ts = cfg.tailscaleIp.trim()
+            if (ts.isNotEmpty() && HostNetworkAddresses.classifyIpv4(ts) == "tailscale") {
+                put("ts", ts)
+            }
+        }
 
         internal fun sanitizeServiceName(raw: String): String {
             val clean = raw.trim().replace(Regex("[^A-Za-z0-9 _-]"), "").take(48).trim()

@@ -36,6 +36,9 @@
 #endif
 
 #define AGY_POLL_INTERVAL_MS          3000
+#define AGY_COMPLETE_SETTLE_MS        6000u
+#define AGY_COMPLETE_MIN_IDLE_POLLS   2u
+#define AGY_PENDING_OFFLINE_EXPIRE_MS 30000u
 #define AGY_FLUSH_THROTTLE_MS         60u
 #define AGY_MODELS_TTL_MS             60000u
 #define AGY_MODELS_UNKNOWN_REFRESH_MS 15000u
@@ -452,6 +455,7 @@ typedef struct AgyThread {
     bool subagent;
     bool archived;
     bool is_cli;
+    bool not_fully_idle;
     bool has_swarm;
     bool swarm_active;
     int swarm_working;
@@ -462,6 +466,9 @@ typedef struct AgyPrevState {
     char id[128];
     bool running;
     bool attention;
+    bool pending_complete;
+    uint64_t idle_since_ms;
+    uint32_t idle_polls;
 } AgyPrevState;
 
 typedef struct AgyPref {
@@ -2428,6 +2435,139 @@ static bool agy_update_running_count_locked(AntigravityManager *ag) {
     return prev != run_cnt;
 }
 
+/* Pure state-machine transition helper for Antigravity completion confirmation.
+ * Requires continuous idle across >= AGY_COMPLETE_MIN_IDLE_POLLS polls and
+ * >= AGY_COMPLETE_SETTLE_MS ms, and never emits completed while attention is active. */
+bool agy_eval_completion_transition(
+    bool seen,
+    bool prev_running,
+    bool prev_attention,
+    bool prev_pending_complete,
+    uint64_t prev_idle_since_ms,
+    uint32_t prev_idle_polls,
+    bool cur_effective_running,
+    bool cur_attention,
+    bool cur_has_err,
+    uint64_t now_ms,
+    bool *out_next_running,
+    bool *out_next_attention,
+    bool *out_next_pending_complete,
+    uint64_t *out_next_idle_since_ms,
+    uint32_t *out_next_idle_polls,
+    bool *out_emit_started,
+    bool *out_emit_completed,
+    bool *out_emit_failed,
+    bool *out_emit_attention
+) {
+    bool next_running = false;
+    bool next_attention = cur_attention;
+    bool next_pending = false;
+    uint64_t next_idle_since = 0u;
+    uint32_t next_idle_polls = 0u;
+    bool emit_started = false;
+    bool emit_completed = false;
+    bool emit_failed = false;
+    bool emit_attention = false;
+
+    if (cur_attention && (!seen || !prev_attention)) {
+        emit_attention = true;
+    }
+
+    if (cur_effective_running && !cur_attention) {
+        next_running = true;
+        if (!seen || (!prev_running && !prev_pending_complete)) {
+            emit_started = true;
+        }
+    } else if (cur_attention) {
+        /* Waiting for user approval/input: suppress completion completely. */
+        next_running = false;
+    } else {
+        if (seen && prev_running) {
+            if (cur_has_err) {
+                emit_failed = true;
+            } else {
+                next_pending = true;
+                next_idle_since = now_ms;
+                next_idle_polls = 1u;
+            }
+        } else if (seen && prev_pending_complete) {
+            uint32_t polls = prev_idle_polls + 1u;
+            if (cur_has_err) {
+                emit_failed = true;
+            } else if (polls >= AGY_COMPLETE_MIN_IDLE_POLLS &&
+                       now_ms >= prev_idle_since_ms &&
+                       (now_ms - prev_idle_since_ms) >= AGY_COMPLETE_SETTLE_MS) {
+                emit_completed = true;
+            } else {
+                next_pending = true;
+                next_idle_since = prev_idle_since_ms;
+                next_idle_polls = polls;
+            }
+        }
+    }
+
+    if (out_next_running) *out_next_running = next_running;
+    if (out_next_attention) *out_next_attention = next_attention;
+    if (out_next_pending_complete) *out_next_pending_complete = next_pending;
+    if (out_next_idle_since_ms) *out_next_idle_since_ms = next_idle_since;
+    if (out_next_idle_polls) *out_next_idle_polls = next_idle_polls;
+    if (out_emit_started) *out_emit_started = emit_started;
+    if (out_emit_completed) *out_emit_completed = emit_completed;
+    if (out_emit_failed) *out_emit_failed = emit_failed;
+    if (out_emit_attention) *out_emit_attention = emit_attention;
+    return emit_completed;
+}
+
+/* Pure helper for StreamAgentStateUpdates frames: partial deltas omitting status/executableStatus
+ * or carrying CASCADE_RUN_STATUS_UNSPECIFIED preserve the existing running flag. */
+bool agy_stream_update_running_state(
+    bool cur_running,
+    const char *st_str,
+    const char *ex_str,
+    bool *out_changed
+) {
+    bool has_st = (st_str != NULL && st_str[0] != '\0' &&
+                   strcmp(st_str, "CASCADE_RUN_STATUS_UNSPECIFIED") != 0);
+    bool has_ex = (ex_str != NULL && ex_str[0] != '\0' &&
+                   strcmp(ex_str, "CASCADE_RUN_STATUS_UNSPECIFIED") != 0);
+    if (!has_st && !has_ex) {
+        if (out_changed) *out_changed = false;
+        return cur_running;
+    }
+    bool next_running =
+        (has_st && strcmp(st_str, "CASCADE_RUN_STATUS_RUNNING") == 0) ||
+        (has_ex && strcmp(ex_str, "CASCADE_RUN_STATUS_RUNNING") == 0);
+    if (out_changed) *out_changed = (next_running != cur_running);
+    return next_running;
+}
+
+bool agy_should_expire_offline_pending(
+    bool pending_complete,
+    uint64_t idle_since_ms,
+    uint64_t now_ms
+) {
+    return pending_complete &&
+           now_ms >= idle_since_ms &&
+           (now_ms - idle_since_ms) >= AGY_PENDING_OFFLINE_EXPIRE_MS;
+}
+
+/* Caller holds ag->mu. Expires stale pending_complete flags when LS stays unreachable
+ * so hub dormancy always re-engages without emitting false completion toasts. */
+static void agy_expire_offline_pending_locked(AntigravityManager *ag, uint64_t now_ms) {
+    if (!ag || !ag->prev_states) {
+        return;
+    }
+    for (size_t pi = 0u; pi < ag->prev_count; pi++) {
+        if (agy_should_expire_offline_pending(ag->prev_states[pi].pending_complete,
+                                              ag->prev_states[pi].idle_since_ms,
+                                              now_ms)) {
+            ag->prev_states[pi].pending_complete = false;
+            ag->prev_states[pi].idle_since_ms = 0u;
+            ag->prev_states[pi].idle_polls = 0u;
+        }
+    }
+}
+
 /* Caller holds ag->mu. Updates prev_states entry so watch and poller never duplicate events. */
 static void agy_prev_state_sync_locked(
     AntigravityManager *ag,
@@ -2444,9 +2584,17 @@ static void agy_prev_state_sync_locked(
         if (strcmp(ag->prev_states[i].id, id) == 0) {
             if (set_run) {
                 ag->prev_states[i].running = running;
+                ag->prev_states[i].pending_complete = false;
+                ag->prev_states[i].idle_since_ms = 0u;
+                ag->prev_states[i].idle_polls = 0u;
             }
             if (set_attn) {
                 ag->prev_states[i].attention = attention;
+                if (attention) {
+                    ag->prev_states[i].pending_complete = false;
+                    ag->prev_states[i].idle_since_ms = 0u;
+                    ag->prev_states[i].idle_polls = 0u;
+                }
             }
             return;
         }
@@ -6698,18 +6846,21 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
         (void)snprintf(meta.agent_state, sizeof(meta.agent_state), "%s", as);
     }
 
-    /* Check event transitions on settled updates */
+    /* Check event transitions on settled updates.
+     * Normal running->idle completions are deferred to agy_refresh_list_sync so
+     * effective_running (not_fully_idle, swarm_active, running children) and the
+     * continuous-idle settle window always gate "completed" events uniformly. */
+    bool watch_became_idle = false;
     if (had_snapshot) {
-        if (prev_running && !w->running) {
+        if (prev_running && !w->running && !now_attention) {
             if (last_err[0] != '\0') {
                 emit_failed = true;
                 (void)snprintf(ev_text, sizeof(ev_text), "%s", last_err);
+                (void)snprintf(ev_title, sizeof(ev_title), "%s", meta.title);
+                (void)snprintf(ev_cwd, sizeof(ev_cwd), "%s", meta.cwd);
             } else {
-                emit_completed = true;
-                (void)snprintf(ev_text, sizeof(ev_text), "%s", w->last_assistant_msg);
+                watch_became_idle = true;
             }
-            (void)snprintf(ev_title, sizeof(ev_title), "%s", meta.title);
-            (void)snprintf(ev_cwd, sizeof(ev_cwd), "%s", meta.cwd);
         }
         if (!prev_attention && now_attention) {
             emit_attention = true;
@@ -6941,7 +7092,8 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
     }
     for (size_t i = 0u; i < ag->thread_count; i++) {
         if (strcmp(ag->threads[i].id, watch_id) == 0) {
-            ag->threads[i].running = now_running;
+            bool keep_eff_running = now_running || ag->threads[i].swarm_active || ag->threads[i].not_fully_idle;
+            ag->threads[i].running = keep_eff_running && !now_attention;
             ag->threads[i].attention = now_attention;
             if (watch_has_swarm) {
                 ag->threads[i].has_swarm = true;
@@ -6950,17 +7102,7 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
         }
     }
     if (!is_sub) {
-        if (emit_completed || emit_failed) {
-            bool prev_was_running = true;
-            for (size_t pi = 0u; pi < ag->prev_count; pi++) {
-                if (strcmp(ag->prev_states[pi].id, watch_id) == 0) {
-                    prev_was_running = ag->prev_states[pi].running;
-                    break;
-                }
-            }
-            if (!prev_was_running && emit_completed) {
-                emit_completed = false;
-            }
+        if (emit_failed) {
             agy_prev_state_sync_locked(ag, watch_id, true, false, false, false);
         }
         if (emit_attention) {
@@ -6974,7 +7116,7 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
             if (prev_was_attn) {
                 emit_attention = false;
             }
-            agy_prev_state_sync_locked(ag, watch_id, false, false, true, true);
+            agy_prev_state_sync_locked(ag, watch_id, true, false, true, true);
         } else if (had_snapshot && prev_attention && !now_attention) {
             agy_prev_state_sync_locked(ag, watch_id, false, false, true, false);
         }
@@ -6982,6 +7124,7 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
         emit_completed = false;
         emit_failed = false;
         emit_attention = false;
+        watch_became_idle = false;
     }
     run_count_changed = agy_update_running_count_locked(ag);
     pthread_mutex_unlock(&ag->mu);
@@ -6999,6 +7142,9 @@ static void agy_watch_publish(AgyWatch *w, bool force_open, bool is_more) {
     free(out_msgs);
     free(out_lens);
 
+    if (watch_became_idle) {
+        agy_wake_signal(ag->wake_pipe[1]);
+    }
     if (emit_completed) {
         agy_broadcast_event(ag, watch_id, "completed", ev_title, ev_text, ev_cwd);
     } else if (emit_failed) {
@@ -7069,13 +7215,11 @@ static bool agy_on_stream_frame(void *ctx, uint8_t flags, const char *json_paylo
 
     const char *st_str = agy_jstr(upd, "status");
     const char *ex_str = agy_jstr(upd, "executableStatus");
-    bool now_running =
-        (strcmp(st_str, "CASCADE_RUN_STATUS_RUNNING") == 0) ||
-        (strcmp(ex_str, "CASCADE_RUN_STATUS_RUNNING") == 0);
-    if (now_running != w->running) {
+    bool run_changed = false;
+    w->running = agy_stream_update_running_state(w->running, st_str, ex_str, &run_changed);
+    if (run_changed) {
         status_changed = true;
     }
-    w->running = now_running;
 
     yyjson_val *cwu = yyjson_obj_get(upd, "contextWindowUsage");
     if (yyjson_is_obj(cwu)) {
@@ -7705,7 +7849,7 @@ static void agy_load_one_summaries_db(
     sqlite3_busy_timeout(db, 150);
 
     bool has_non_top = false, has_spawner = false, has_pinned = false, has_app_dir = false;
-    bool has_parent = false, has_nesting = false;
+    bool has_parent = false, has_nesting = false, has_status = false, has_not_fully_idle = false;
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, "PRAGMA table_info('conversation_summaries')", -1, &stmt, NULL) == SQLITE_OK) {
         while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -7717,6 +7861,8 @@ static void agy_load_one_summaries_db(
             else if (strcasecmp(cname, "app_data_dir") == 0) has_app_dir = true;
             else if (strcasecmp(cname, "parent_conversation_id") == 0) has_parent = true;
             else if (strcasecmp(cname, "nesting_depth") == 0) has_nesting = true;
+            else if (strcasecmp(cname, "status") == 0) has_status = true;
+            else if (strcasecmp(cname, "not_fully_idle") == 0) has_not_fully_idle = true;
         }
         sqlite3_finalize(stmt);
     }
@@ -7781,17 +7927,19 @@ static void agy_load_one_summaries_db(
     }
 
     /* 2. Top-level conversations */
-    char top_sql[768];
+    char top_sql[896];
     (void)snprintf(
         top_sql, sizeof(top_sql),
         "SELECT conversation_id, title, preview, step_count, last_modified_time, "
-        "workspace_uris, project_id, %s, source, %s "
+        "workspace_uris, project_id, %s, source, %s, %s, %s "
         "FROM conversation_summaries "
         "WHERE %s AND %s AND %s AND %s "
         "AND (title <> '' OR preview <> '') "
         "ORDER BY last_modified_time DESC LIMIT 300",
         has_pinned ? "pinned" : "0",
         has_app_dir ? "app_data_dir" : "''",
+        has_status ? "status" : "''",
+        has_not_fully_idle ? "not_fully_idle" : "0",
         has_non_top ? "non_top_level = 0" : "1",
         has_parent ? "parent_conversation_id = ''" : "1",
         has_spawner ? "spawner_conversation_id = ''" : "1",
@@ -7811,6 +7959,8 @@ static void agy_load_one_summaries_db(
             int pinned = sqlite3_column_int(stmt, 7);
             const char *src_s = (const char *)sqlite3_column_text(stmt, 8);
             const char *adir_s = (const char *)sqlite3_column_text(stmt, 9);
+            const char *db_st = (const char *)sqlite3_column_text(stmt, 10);
+            int nfi = sqlite3_column_int(stmt, 11);
             int64_t rec_ms = (lmt_s && lmt_s[0] != '\0') ? agy_parse_rfc3339_ms(lmt_s) : 0;
 
             /* Deduplicate across desktop and CLI DBs, keeping newer or desktop row */
@@ -7883,6 +8033,10 @@ static void agy_load_one_summaries_db(
                 (void)snprintf(t->project_id, sizeof(t->project_id), "%s", pid);
             }
             if (pinned != 0) t->pinned = true;
+            if (nfi != 0) t->not_fully_idle = true;
+            if (db_st && strcmp(db_st, "CASCADE_RUN_STATUS_RUNNING") == 0) {
+                t->running = true;
+            }
         }
         sqlite3_finalize(stmt);
     }
@@ -8026,6 +8180,7 @@ static void agy_refresh_db_cache(AntigravityManager *ag) {
 
 static void agy_merge_summaries_db(
     AntigravityManager *ag,
+    bool live_status_allowed,
     AgyThread **list,
     size_t *count,
     size_t *cap,
@@ -8082,6 +8237,10 @@ static void agy_merge_summaries_db(
             (void)snprintf(t->project_id, sizeof(t->project_id), "%s", src->project_id);
         }
         if (src->pinned) t->pinned = true;
+        if (live_status_allowed) {
+            if (src->not_fully_idle) t->not_fully_idle = true;
+            if (src->running) t->running = true;
+        }
     }
 
     /* 3. Apply cached subagent counts */
@@ -8122,8 +8281,15 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
         uint64_t traj_hash = agy_fnv1a64(traj_resp.body, traj_resp.body_len);
         pthread_mutex_lock(&ag->mu);
         bool has_cached_list = (ag->last_list_json != NULL);
+        bool has_pending_complete = false;
+        for (size_t pi = 0u; pi < ag->prev_count; pi++) {
+            if (ag->prev_states[pi].pending_complete) {
+                has_pending_complete = true;
+                break;
+            }
+        }
         pthread_mutex_unlock(&ag->mu);
-        if (!force_full && has_cached_list &&
+        if (!force_full && has_cached_list && !has_pending_complete &&
             traj_hash == ag->last_traj_hash &&
             traj_resp.body_len == ag->last_traj_len &&
             (now_ms - ag->last_conv_rpc_ms) < 20000u &&
@@ -8136,8 +8302,9 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
         ag->last_traj_len = traj_resp.body_len;
         ag->last_conv_rpc_ms = now_ms;
     } else if (!hub_online) {
-        /* Desktop Hub LS is closed: fast-path skip if DB stamp unchanged and no active ACP sessions */
+        /* Desktop Hub LS is closed: expire stale offline pending_complete so dormancy always re-engages */
         pthread_mutex_lock(&ag->mu);
+        agy_expire_offline_pending_locked(ag, now_ms);
         bool has_cached_list = (ag->last_list_json != NULL);
         bool has_acp_watches = false;
         for (size_t wi = 0u; wi < ag->watch_count; wi++) {
@@ -8200,6 +8367,10 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
                     } else if (strcmp(st_str, "CASCADE_RUN_STATUS_WAITING_FOR_USER") == 0) {
                         t->attention = true;
                     }
+                    if (agy_jbool(v, "notFullyIdle", false) ||
+                        agy_jbool(v, "not_fully_idle", false)) {
+                        t->not_fully_idle = true;
+                    }
                     int64_t lmt = agy_parse_rfc3339_ms(agy_jstr(v, "lastModifiedTime"));
                     if (lmt == 0) {
                         lmt = agy_parse_rfc3339_ms(agy_jstr(v, "createdTime"));
@@ -8240,6 +8411,7 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
     agy_rpc_response_free(&traj_resp);
 
     /* 2. ListConversations on product.v1.ConversationService (paginated; skip when Desktop is quit) */
+    bool conv_rpc_ok = false;
     char page_token[256] = "";
     for (int page = 0; page < 4 && (hub_online || agy_hub_is_live(ag, false)); page++) {
         if (atomic_load_explicit(&ag->stopping, memory_order_acquire)) {
@@ -8275,6 +8447,7 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
             yyjson_doc *doc = yyjson_read(cresp.body, cresp.body_len, 0);
             if (doc) {
                 got_any = true;
+                conv_rpc_ok = true;
                 yyjson_val *root = yyjson_doc_get_root(doc);
                 yyjson_val *convs = yyjson_obj_get(root, "conversations");
                 if (yyjson_is_arr(convs)) {
@@ -8337,6 +8510,11 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
                         if (strcmp(rs, "RUN_STATE_RUNNING") == 0) {
                             t->running = true;
                         }
+                        if (agy_jbool(st, "notFullyIdle", false) ||
+                            agy_jbool(st, "not_fully_idle", false) ||
+                            agy_jbool(cv, "notFullyIdle", false)) {
+                            t->not_fully_idle = true;
+                        }
                         int64_t ut = agy_parse_rfc3339_ms(agy_jstr(st, "updateTime"));
                         if (ut == 0) {
                             ut = agy_parse_rfc3339_ms(agy_jstr(meta, "createTime"));
@@ -8361,7 +8539,8 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
     }
 
     /* 3. Merge conversation_summaries.db for full workspace coverage + child set + subagent counts */
-    agy_merge_summaries_db(ag, &list, &count, &cap, &sub_ids, &sub_count, &sub_cap, &got_any);
+    bool authoritative_rpc = hub_online || conv_rpc_ok;
+    agy_merge_summaries_db(ag, authoritative_rpc, &list, &count, &cap, &sub_ids, &sub_count, &sub_cap, &got_any);
 
     /* 3b. Ensure any active ACP fallback sessions appear immediately even before SQLite flushes */
     pthread_mutex_lock(&ag->mu);
@@ -8567,9 +8746,9 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
                     }
                 }
                 if (!m_run && mcid[0] != '\0') {
-                    for (size_t li = 0u; li < ag->live_subagent_count; li++) {
-                        if (strcmp(ag->live_subagents[li].id, mcid) == 0 &&
-                            ag->live_subagents[li].running) {
+                    for (size_t li = 0u; li < live_sub_count; li++) {
+                        if (strcmp(live_subs[li].id, mcid) == 0 &&
+                            live_subs[li].running) {
                             m_run = true;
                             break;
                         }
@@ -8584,6 +8763,28 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
         list[i].swarm_total = s_total;
         list[i].swarm_working = s_working;
         list[i].swarm_active = (s_working > 0);
+    }
+
+    /* Fold effective running state: own running OR not_fully_idle OR swarm_active OR running child.
+     * Keep attention-paused sessions (WAITING_FOR_USER) out of running so they surface as Needs You. */
+    for (size_t i = 0u; i < count; i++) {
+        bool has_running_child = false;
+        for (size_t li = 0u; li < live_sub_count; li++) {
+            if (live_subs[li].running &&
+                live_subs[li].parent_id[0] != '\0' &&
+                strcmp(live_subs[li].parent_id, list[i].id) == 0) {
+                has_running_child = true;
+                break;
+            }
+        }
+        bool eff_running = (list[i].running ||
+                            (authoritative_rpc && list[i].not_fully_idle) ||
+                            list[i].swarm_active ||
+                            has_running_child) && !list[i].attention;
+        list[i].running = eff_running;
+        if (eff_running) {
+            list[i].active = true;
+        }
     }
 
     if (count > 1u) {
@@ -8661,8 +8862,12 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
         yyjson_mut_doc_free(doc);
     }
 
-    /* Diff running/attention state for {t: "event"} notifications */
-    if (ag->has_prev_snapshot) {
+    /* Diff running/attention state for {t: "event"} notifications ONLY on authoritative RPC polls.
+     * When !authoritative_rpc (transient LS failure/timeout -> SQLite fallback), preserve prev_states
+     * so we never blast false "completed" events across all active sessions. */
+    if (authoritative_rpc) {
+        uint64_t diff_now_ms = monotonic_ms();
+        AgyPrevState *next_prev = count > 0u ? (AgyPrevState *)calloc(count, sizeof(AgyPrevState)) : NULL;
         for (size_t i = 0u; i < count; i++) {
             const AgyThread *t = &list[i];
             if (t->subagent) {
@@ -8671,20 +8876,46 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
             bool seen = false;
             bool old_run = false;
             bool old_attn = false;
+            bool old_pending = false;
+            uint64_t old_idle_since = 0u;
+            uint32_t old_idle_polls = 0u;
             for (size_t pi = 0u; pi < ag->prev_count; pi++) {
                 if (strcmp(ag->prev_states[pi].id, t->id) == 0) {
                     seen = true;
                     old_run = ag->prev_states[pi].running;
                     old_attn = ag->prev_states[pi].attention;
+                    old_pending = ag->prev_states[pi].pending_complete;
+                    old_idle_since = ag->prev_states[pi].idle_since_ms;
+                    old_idle_polls = ag->prev_states[pi].idle_polls;
                     break;
                 }
             }
-            const char *ev_kind = NULL;
-            if (t->running && (!seen || !old_run)) {
-                ev_kind = "started";
-            } else if (!t->running && seen && old_run) {
-                ev_kind = "completed";
+            bool next_run = t->running;
+            bool next_attn = t->attention;
+            bool next_pending = false;
+            uint64_t next_idle_since = 0u;
+            uint32_t next_idle_polls = 0u;
+            bool ev_started = false;
+            bool ev_completed = false;
+            bool ev_failed = false;
+            bool ev_attention = false;
+            if (ag->has_prev_snapshot) {
+                (void)agy_eval_completion_transition(
+                    seen, old_run, old_attn, old_pending, old_idle_since, old_idle_polls,
+                    t->running, t->attention, false, diff_now_ms,
+                    &next_run, &next_attn, &next_pending, &next_idle_since, &next_idle_polls,
+                    &ev_started, &ev_completed, &ev_failed, &ev_attention
+                );
             }
+            if (next_prev) {
+                (void)snprintf(next_prev[i].id, sizeof(next_prev[i].id), "%s", t->id);
+                next_prev[i].running = next_run;
+                next_prev[i].attention = next_attn;
+                next_prev[i].pending_complete = next_pending;
+                next_prev[i].idle_since_ms = next_idle_since;
+                next_prev[i].idle_polls = next_idle_polls;
+            }
+            const char *ev_kind = ev_started ? "started" : (ev_failed ? "failed" : (ev_completed ? "completed" : NULL));
             if (ev_kind) {
                 if (event_count == event_cap) {
                     size_t ncap = event_cap > 0u ? event_cap * 2u : 8u;
@@ -8704,7 +8935,7 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
                     (void)snprintf(pe->cwd, sizeof(pe->cwd), "%s", t->cwd);
                 }
             }
-            if (t->attention && (!seen || !old_attn)) {
+            if (ev_attention) {
                 if (event_count == event_cap) {
                     size_t ncap = event_cap > 0u ? event_cap * 2u : 8u;
                     PendingEvent *g = (PendingEvent *)realloc(events, ncap * sizeof(PendingEvent));
@@ -8723,19 +8954,16 @@ static void agy_refresh_list_sync(AntigravityManager *ag, bool force_full) {
                 }
             }
         }
-    }
-
-    AgyPrevState *next_prev = count > 0u ? (AgyPrevState *)calloc(count, sizeof(AgyPrevState)) : NULL;
-    if (next_prev) {
-        for (size_t i = 0u; i < count; i++) {
-            (void)snprintf(next_prev[i].id, sizeof(next_prev[i].id), "%s", list[i].id);
-            next_prev[i].running = list[i].running;
-            next_prev[i].attention = list[i].attention;
+        if (next_prev || count == 0u) {
+            free(ag->prev_states);
+            ag->prev_states = next_prev;
+            ag->prev_count = count;
+            ag->has_prev_snapshot = true;
         }
-        free(ag->prev_states);
-        ag->prev_states = next_prev;
-        ag->prev_count = count;
-        ag->has_prev_snapshot = true;
+    } else {
+        /* Preserve prev_states across transient RPC hiccups, but expire stale pending_complete
+         * once LS stays unreachable >= 30 s so hub dormancy can never wedge permanently. */
+        agy_expire_offline_pending_locked(ag, monotonic_ms());
     }
 
     free(ag->threads);
@@ -8799,10 +9027,18 @@ static void *agy_poller_thread_main(void *arg) {
             agy_sweep_idle_watches(ag, true);
             agy_acp_reap_idle_daemon(ag, true);
             pthread_mutex_lock(&ag->mu);
+            agy_expire_offline_pending_locked(ag, monotonic_ms());
             bool has_watches = (ag->watch_count > 0u);
             bool has_acp_work = agy_acp_has_active_work_locked(ag);
+            bool has_pending_complete = false;
+            for (size_t pi = 0u; pi < ag->prev_count; pi++) {
+                if (ag->prev_states[pi].pending_complete) {
+                    has_pending_complete = true;
+                    break;
+                }
+            }
             pthread_mutex_unlock(&ag->mu);
-            if (!has_watches && !has_acp_work &&
+            if (!has_watches && !has_acp_work && !has_pending_complete &&
                 atomic_load_explicit(&ag->running_count, memory_order_acquire) == 0u) {
                 if (!hub_wait_active(ag->hub, -1)) {
                     break;
@@ -8810,6 +9046,13 @@ static void *agy_poller_thread_main(void *arg) {
                 if (atomic_load_explicit(&ag->stopping, memory_order_acquire)) {
                     break;
                 }
+                /* Reset baseline on wake from hub dormancy so dormant gaps never burst stale toasts */
+                pthread_mutex_lock(&ag->mu);
+                free(ag->prev_states);
+                ag->prev_states = NULL;
+                ag->prev_count = 0u;
+                ag->has_prev_snapshot = false;
+                pthread_mutex_unlock(&ag->mu);
                 force_full = true;
                 continue;
             }
@@ -9987,16 +10230,18 @@ static void agy_acp_publish_watch(AgyWatch *w, bool force_open, bool is_more) {
     }
 
     if (had_snapshot && !w->is_subagent) {
-        if (prev_running && !meta.running) {
+        if (prev_running && !meta.running && !now_attention) {
             if (w->last_err_msg[0] != '\0') {
                 emit_failed = true;
                 (void)snprintf(ev_text, sizeof(ev_text), "%s", w->last_err_msg);
-            } else {
+            } else if (!w->acp_cancelled) {
                 emit_completed = true;
                 (void)snprintf(ev_text, sizeof(ev_text), "%s", w->last_assistant_msg);
             }
-            (void)snprintf(ev_title, sizeof(ev_title), "%s", meta.title);
-            (void)snprintf(ev_cwd, sizeof(ev_cwd), "%s", meta.cwd);
+            if (emit_completed || emit_failed) {
+                (void)snprintf(ev_title, sizeof(ev_title), "%s", meta.title);
+                (void)snprintf(ev_cwd, sizeof(ev_cwd), "%s", meta.cwd);
+            }
         }
         if (!prev_attention && now_attention) {
             emit_attention = true;

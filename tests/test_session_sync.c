@@ -1481,6 +1481,211 @@ static void test_claude_native_registry_and_handoff(void) {
     rmdir(dir);
 }
 
+extern bool agy_eval_completion_transition(
+    bool seen,
+    bool prev_running,
+    bool prev_attention,
+    bool prev_pending_complete,
+    uint64_t prev_idle_since_ms,
+    uint32_t prev_idle_polls,
+    bool cur_effective_running,
+    bool cur_attention,
+    bool cur_has_err,
+    uint64_t now_ms,
+    bool *out_next_running,
+    bool *out_next_attention,
+    bool *out_next_pending_complete,
+    uint64_t *out_next_idle_since_ms,
+    uint32_t *out_next_idle_polls,
+    bool *out_emit_started,
+    bool *out_emit_completed,
+    bool *out_emit_failed,
+    bool *out_emit_attention
+);
+extern bool agy_stream_update_running_state(
+    bool cur_running,
+    const char *st_str,
+    const char *ex_str,
+    bool *out_changed
+);
+extern bool agy_should_expire_offline_pending(
+    bool pending_complete,
+    uint64_t idle_since_ms,
+    uint64_t now_ms
+);
+extern bool claude_eval_completion_transition(
+    bool seen,
+    bool prev_running,
+    bool prev_blocked,
+    bool prev_pending_complete,
+    uint64_t prev_idle_since_ms,
+    uint32_t prev_idle_polls,
+    const char *cur_state,
+    uint64_t now_ms,
+    bool *out_next_running,
+    bool *out_next_blocked,
+    bool *out_next_pending_complete,
+    uint64_t *out_next_idle_since_ms,
+    uint32_t *out_next_idle_polls,
+    bool *out_emit_completed,
+    bool *out_emit_attention
+);
+extern bool codex_eval_completion_transition(
+    bool seen,
+    bool prev_running,
+    bool prev_attention,
+    bool prev_pending_complete,
+    uint64_t prev_idle_since_ms,
+    uint32_t prev_idle_polls,
+    bool cur_running,
+    bool cur_attention,
+    bool cur_has_running_subagent,
+    bool cur_has_err,
+    uint64_t now_ms,
+    bool *out_next_running,
+    bool *out_next_attention,
+    bool *out_next_pending_complete,
+    uint64_t *out_next_idle_since_ms,
+    uint32_t *out_next_idle_polls,
+    bool *out_emit_started,
+    bool *out_emit_completed,
+    bool *out_emit_failed,
+    bool *out_emit_attention
+);
+
+static void test_completion_settle_and_busy_normalization(void) {
+    /* 1. Antigravity stream frame: omitting status or UNSPECIFIED preserves running=true */
+    bool changed = true;
+    CHECK(agy_stream_update_running_state(true, "", "", &changed) == true && !changed,
+          "partial frame without status must keep running=true");
+    CHECK(agy_stream_update_running_state(true, "CASCADE_RUN_STATUS_UNSPECIFIED", "", &changed) == true && !changed,
+          "UNSPECIFIED status must keep running=true");
+    CHECK(agy_stream_update_running_state(true, "CASCADE_RUN_STATUS_IDLE", "", &changed) == false && changed,
+          "explicit IDLE status must transition to false");
+    CHECK(agy_stream_update_running_state(false, "", "CASCADE_RUN_STATUS_RUNNING", &changed) == true && changed,
+          "explicit executableStatus RUNNING must transition to true");
+
+    /* Offline pending_complete expiry: preserved across <30s RPC hiccups, expires at >=30s */
+    CHECK(!agy_should_expire_offline_pending(false, 1000u, 50000u),
+          "non-pending entry must never expire");
+    CHECK(!agy_should_expire_offline_pending(true, 10000u, 39999u),
+          "offline pending_complete must survive <30s transient RPC hiccup");
+    CHECK(agy_should_expire_offline_pending(true, 10000u, 40000u),
+          "offline pending_complete must expire at >=30s so hub dormancy re-engages");
+
+    /* 2. Antigravity settle window: single dip + recovery absorbs flap without completed */
+    bool nr = false, na = false, np = false, es = false, ec = false, ef = false, ea = false;
+    uint64_t nis = 0u;
+    uint32_t nip = 0u;
+    CHECK(!agy_eval_completion_transition(true, true, false, false, 0u, 0u,
+                                          false, false, false, 10000u,
+                                          &nr, &na, &np, &nis, &nip, &es, &ec, &ef, &ea),
+          "first idle poll must NOT emit completed");
+    CHECK(!nr && np && nis == 10000u && nip == 1u && !ec && !ef && !ea,
+          "first idle poll must enter pending_complete");
+    /* Poll 2 at +3000ms: still below 6000ms settle threshold */
+    CHECK(!agy_eval_completion_transition(true, nr, na, np, nis, nip,
+                                          false, false, false, 13000u,
+                                          &nr, &na, &np, &nis, &nip, &es, &ec, &ef, &ea),
+          "idle for 3000ms must NOT emit completed yet");
+    CHECK(np && nip == 2u && !ec, "must remain pending_complete at 3000ms");
+    /* Resuming effective_running (e.g. coordinator wakeup or not_fully_idle) cancels pending_complete */
+    CHECK(!agy_eval_completion_transition(true, nr, na, np, nis, nip,
+                                          true, false, false, 15000u,
+                                          &nr, &na, &np, &nis, &nip, &es, &ec, &ef, &ea),
+          "resuming running must cancel pending_complete");
+    CHECK(nr && !np && !es && !ec, "resuming from pending_complete must not spam started or completed");
+
+    /* Sustained idle for >= 6000ms across >= 2 polls emits exactly one completed */
+    (void)agy_eval_completion_transition(true, true, false, false, 0u, 0u,
+                                         false, false, false, 20000u,
+                                         &nr, &na, &np, &nis, &nip, &es, &ec, &ef, &ea);
+    CHECK(!ec && np && nip == 1u, "start settle at 20000ms");
+    CHECK(agy_eval_completion_transition(true, nr, na, np, nis, nip,
+                                         false, false, false, 26000u,
+                                         &nr, &na, &np, &nis, &nip, &es, &ec, &ef, &ea),
+          "continuous idle for 6000ms across 2 polls must emit completed");
+    CHECK(ec && !np && !nr, "confirmed completed must clear pending_complete");
+
+    /* WAITING_FOR_USER (attention=true) suppresses completed completely and emits only attention */
+    CHECK(!agy_eval_completion_transition(true, true, false, false, 0u, 0u,
+                                          false, true, false, 30000u,
+                                          &nr, &na, &np, &nis, &nip, &es, &ec, &ef, &ea),
+          "running->attention must NEVER emit completed");
+    CHECK(!ec && ea && na && !np, "running->attention must emit only attention");
+
+    /* 3. Claude "busy" normalization in claude_registry + settle window */
+    char tmp_dir[256];
+    CHECK(sync_make_tmpdir("fc_claude_busy", tmp_dir) != NULL, "mkdtemp for claude busy test failed");
+    char f_busy[512];
+    snprintf(f_busy, sizeof(f_busy), "%s/99999.json", tmp_dir);
+    FILE *fp = fopen(f_busy, "wb");
+    CHECK(fp != NULL, "create busy json failed");
+    fprintf(fp, "{\"pid\":%d,\"sessionId\":\"sess-busy-1\",\"cwd\":\"/tmp\",\"kind\":\"interactive\",\"status\":\"busy\"}\n",
+            (int)getpid());
+    fclose(fp);
+    ClaudeRegistry reg;
+    memset(&reg, 0, sizeof(reg));
+    CHECK(claude_registry_scan_dir(tmp_dir, false, &reg), "scan busy dir failed");
+    const ClaudeOwner *ow = claude_registry_find(&reg, "sess-busy-1");
+    CHECK(ow != NULL && strcmp(ow->status, "running") == 0,
+          "claude_registry must normalize status='busy' to 'running'");
+    CHECK(claude_decide_handoff(ow, false) == CLAUDE_HANDOFF_OWNER_BUSY,
+          "busy interactive session must report CLAUDE_HANDOFF_OWNER_BUSY");
+    claude_registry_free(&reg);
+    unlink(f_busy);
+    rmdir(tmp_dir);
+
+    /* Claude transition: busy stays running, blocked suppresses completed, idle settles at 6000ms */
+    bool c_nr = false, c_nb = false, c_np = false, c_ec = false, c_ea = false;
+    uint64_t c_nis = 0u;
+    uint32_t c_nip = 0u;
+    CHECK(!claude_eval_completion_transition(true, true, false, false, 0u, 0u, "busy", 1000u,
+                                             &c_nr, &c_nb, &c_np, &c_nis, &c_nip, &c_ec, &c_ea),
+          "claude busy must stay running");
+    CHECK(c_nr && !c_np && !c_ec, "claude busy sets next_running=true");
+    CHECK(!claude_eval_completion_transition(true, true, false, false, 0u, 0u, "blocked", 2000u,
+                                             &c_nr, &c_nb, &c_np, &c_nis, &c_nip, &c_ec, &c_ea),
+          "claude blocked must suppress completed");
+    CHECK(c_nb && c_ea && !c_ec && !c_np, "claude blocked emits attention only");
+    CHECK(!claude_eval_completion_transition(true, true, false, false, 0u, 0u, "idle", 5000u,
+                                             &c_nr, &c_nb, &c_np, &c_nis, &c_nip, &c_ec, &c_ea),
+          "claude first idle poll must wait");
+    CHECK(c_np && c_nip == 1u, "claude pending_complete armed");
+    CHECK(claude_eval_completion_transition(true, c_nr, c_nb, c_np, c_nis, c_nip, "idle", 11000u,
+                                            &c_nr, &c_nb, &c_np, &c_nis, &c_nip, &c_ec, &c_ea),
+          "claude second idle poll at +6000ms must emit completed");
+    CHECK(c_ec && !c_np, "claude completed confirmed");
+
+    /* 4. Codex transition: active subagent keeps parent running; attention suppresses completed; 6s settle */
+    bool x_nr = false, x_na = false, x_np = false, x_es = false, x_ec = false, x_ef = false, x_ea = false;
+    uint64_t x_nis = 0u;
+    uint32_t x_nip = 0u;
+    CHECK(!codex_eval_completion_transition(true, true, false, false, 0u, 0u,
+                                            false, false, true, false, 1000u,
+                                            &x_nr, &x_na, &x_np, &x_nis, &x_nip,
+                                            &x_es, &x_ec, &x_ef, &x_ea),
+          "codex parent with running subagent must NOT emit completed");
+    CHECK(x_nr && !x_np && !x_ec, "codex running subagent keeps effective_running=true");
+    CHECK(!codex_eval_completion_transition(true, true, false, false, 0u, 0u,
+                                            false, true, false, false, 2000u,
+                                            &x_nr, &x_na, &x_np, &x_nis, &x_nip,
+                                            &x_es, &x_ec, &x_ef, &x_ea),
+          "codex attention must suppress completed");
+    CHECK(x_ea && !x_ec && !x_np, "codex attention emits only attention");
+    CHECK(!codex_eval_completion_transition(true, true, false, false, 0u, 0u,
+                                            false, false, false, false, 10000u,
+                                            &x_nr, &x_na, &x_np, &x_nis, &x_nip,
+                                            &x_es, &x_ec, &x_ef, &x_ea),
+          "codex first idle poll must wait");
+    CHECK(codex_eval_completion_transition(true, x_nr, x_na, x_np, x_nis, x_nip,
+                                           false, false, false, false, 16000u,
+                                           &x_nr, &x_na, &x_np, &x_nis, &x_nip,
+                                           &x_es, &x_ec, &x_ef, &x_ea),
+          "codex second idle poll at +6000ms must emit completed");
+    CHECK(x_ec && !x_np, "codex completed confirmed");
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     fc_win32_net_init();
@@ -1537,6 +1742,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_antigravity_connect_rpc_and_discovery);
     RUN_TEST(test_antigravity_restart_rediscovery);
     RUN_TEST(test_claude_native_registry_and_handoff);
+    RUN_TEST(test_completion_settle_and_busy_normalization);
 
     printf("\ntest_session_sync summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

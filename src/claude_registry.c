@@ -320,25 +320,39 @@ static bool reg_ends_with_json(const char *name) {
     return len > 5 && memcmp(name + len - 5, ".json", 5) == 0;
 }
 
+static const char *reg_normalize_status(const char *s) {
+    if (!s || !s[0]) return "idle";
+    if (strcmp(s, "busy") == 0) return "running";
+    return s;
+}
+
+static bool reg_status_is_busy(const char *s) {
+    return s && (strcmp(s, "running") == 0 ||
+                 strcmp(s, "busy") == 0 ||
+                 strcmp(s, "blocked") == 0);
+}
+
 static void reg_upsert_owner(ClaudeRegistry *reg, const ClaudeOwner *owner) {
     if (!reg || !owner || !owner->session_id[0]) return;
     for (size_t i = 0; i < reg->count; i++) {
         if (strcmp(reg->owners[i].session_id, owner->session_id) == 0) {
-            /* Prefer running over idle, or bg with explicit bg_id merged */
+            /* Prefer running/busy/blocked over idle, or bg with explicit bg_id merged */
             if (owner->kind == CLAUDE_OWNER_BG && reg->owners[i].kind == CLAUDE_OWNER_INTERACTIVE) {
                 /* Keep interactive PID if present, also attach bg_id */
                 if (owner->bg_id[0] && !reg->owners[i].bg_id[0]) {
                     snprintf(reg->owners[i].bg_id, sizeof(reg->owners[i].bg_id), "%s", owner->bg_id);
                 }
-                if (strcmp(owner->status, "running") == 0 || strcmp(owner->status, "blocked") == 0) {
-                    snprintf(reg->owners[i].status, sizeof(reg->owners[i].status), "%s", owner->status);
+                if (reg_status_is_busy(owner->status)) {
+                    snprintf(reg->owners[i].status, sizeof(reg->owners[i].status), "%s",
+                             reg_normalize_status(owner->status));
                 }
                 return;
             }
-            if (strcmp(owner->status, "running") == 0 ||
-                strcmp(owner->status, "blocked") == 0 ||
+            if (reg_status_is_busy(owner->status) ||
                 owner->started_at_ms > reg->owners[i].started_at_ms) {
                 reg->owners[i] = *owner;
+                snprintf(reg->owners[i].status, sizeof(reg->owners[i].status), "%s",
+                         reg_normalize_status(owner->status));
             }
             return;
         }
@@ -350,7 +364,10 @@ static void reg_upsert_owner(ClaudeRegistry *reg, const ClaudeOwner *owner) {
         reg->owners = no;
         reg->cap = ncap;
     }
-    reg->owners[reg->count++] = *owner;
+    reg->owners[reg->count] = *owner;
+    snprintf(reg->owners[reg->count].status, sizeof(reg->owners[reg->count].status), "%s",
+             reg_normalize_status(owner->status));
+    reg->count++;
 }
 
 bool claude_registry_scan_dir(const char *sessions_dir, bool verify_pids, ClaudeRegistry *out) {
@@ -414,7 +431,7 @@ bool claude_registry_scan_dir(const char *sessions_dir, bool verify_pids, Claude
                     snprintf(ow.entrypoint, sizeof(ow.entrypoint), "%s", reg_jstr(r, "entrypoint"));
                     const char *status_s = reg_jstr(r, "status");
                     if (!status_s[0]) status_s = reg_jstr(r, "state");
-                    snprintf(ow.status, sizeof(ow.status), "%s", status_s[0] ? status_s : "idle");
+                    snprintf(ow.status, sizeof(ow.status), "%s", reg_normalize_status(status_s));
                     snprintf(ow.host_session_id, sizeof(ow.host_session_id), "%s",
                              reg_jstr(r, "hostSessionId"));
                     ow.pid = pid;
@@ -464,7 +481,7 @@ void claude_registry_merge_agents_json(ClaudeRegistry *reg, const char *json, si
             snprintf(ow.bg_id, sizeof(ow.bg_id), "%s", aid);
             snprintf(ow.cwd, sizeof(ow.cwd), "%s", reg_jstr(el, "cwd"));
             snprintf(ow.entrypoint, sizeof(ow.entrypoint), "%s", reg_jstr(el, "entrypoint"));
-            snprintf(ow.status, sizeof(ow.status), "%s", st[0] ? st : "idle");
+            snprintf(ow.status, sizeof(ow.status), "%s", reg_normalize_status(st));
             if (has_pid && pid64 > 1 && pid64 <= INT_MAX) ow.pid = (pid_t)pid64;
             reg_upsert_owner(reg, &ow);
         }

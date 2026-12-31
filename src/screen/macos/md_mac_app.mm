@@ -65,6 +65,13 @@ static void compute_token_fp12_str(const char *token, char out_fp[13]) {
     out_fp[12] = '\0';
 }
 
+static bool is_tailscale_cgnat_ipv4(const char *ip) {
+    if (!ip || !ip[0]) return false;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, ip, &v4) != 1) return false;
+    return (ntohl(v4.s_addr) & 0xFFC00000u) == 0x64400000u; /* 100.64.0.0/10 */
+}
+
 static NSString *normalize_origin_ns(NSString *urlStr) {
     if (urlStr.length == 0) return @"";
     NSURL *u = [NSURL URLWithString:urlStr];
@@ -698,6 +705,7 @@ struct FcDiscoveredRelay {
     std::string host_target;
     uint16_t port;
     std::string ip_v4;
+    std::string ts_ip;
     std::string fp12;
     std::string txt_host;
     std::string platform;
@@ -806,6 +814,7 @@ struct FcDiscoveredRelay {
     dispatch_queue_t _bonjourQueue;
     DNSServiceRef _browseRef;
     std::map<std::string, FcDiscoveredRelay *> _discovered;
+    id _viewerEndpointObserver;
 }
 - (instancetype)initWithHub:(Hub *)hub screenHost:(ScreenHost *)sh config:(const RelayConfig *)cfg;
 - (void)bonjourServiceChanged:(BOOL)added
@@ -835,6 +844,7 @@ static void parse_txt_record(const unsigned char *txt,
     };
     item->fp12 = readKey("fp");
     item->txt_host = readKey("host");
+    item->ts_ip = readKey("ts");
     std::string plat = readKey("platform");
     if (plat.empty()) plat = readKey("plat");
     item->platform = plat;
@@ -1026,6 +1036,14 @@ static NSString *build_bridge_user_script(NSString *initJson) {
 "      if (typeof window.onNearbyComputersChanged === 'function') window.onNearbyComputersChanged(arr);\n"
 "    } catch {}\n"
 "  };\n"
+"  window.__fcMergeDiscoveredRelay = (b64) => {\n"
+"    try {\n"
+"      const item = JSON.parse(b64ToStr(b64));\n"
+"      if (item && item.serverId && typeof window.onRelayDiscovered === 'function') {\n"
+"        window.onRelayDiscovered(item);\n"
+"      }\n"
+"    } catch {}\n"
+"  };\n"
 "  window.__fcDeliverIntent = (b64) => {\n"
 "    pendingIntentJson = b64ToStr(b64);\n"
 "    if (typeof window.onAndroidIntent === 'function') window.onAndroidIntent();\n"
@@ -1210,11 +1228,31 @@ static void mac_app_viewer_ui_cb(void *ctx, bool covered, const char *phase, con
         ocfg.timeoutIntervalForResource = 3.0;
         ocfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         _onboardingSession = [NSURLSession sessionWithConfiguration:ocfg];
+
+        __weak FcMacAppController *weakSelf = self;
+        _viewerEndpointObserver = [[NSNotificationCenter defaultCenter]
+            addObserverForName:@"FcViewerDiscoveredEndpointNotification"
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        FcMacAppController *strong = weakSelf;
+                        if (!strong) return;
+                        NSDictionary *info = note.userInfo;
+                        NSString *sid = [info[@"serverId"] isKindOfClass:[NSString class]] ? info[@"serverId"] : @"";
+                        NSArray *urls = [info[@"urls"] isKindOfClass:[NSArray class]] ? info[@"urls"] : nil;
+                        if (sid.length > 0 && urls.count > 0) {
+                            [strong mergeDiscoveredUrls:urls forServerId:sid];
+                        }
+                    }];
     }
     return self;
 }
 
 - (void)dealloc {
+    if (_viewerEndpointObserver) {
+        [[NSNotificationCenter defaultCenter] removeObserver:_viewerEndpointObserver];
+        _viewerEndpointObserver = nil;
+    }
     [self stopBonjour];
     [self closeAllWebSockets];
     [_onboardingSession invalidateAndCancel];
@@ -2851,9 +2889,76 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
     (void)fc_mac_viewer_open_window(&vcfg, mac_app_viewer_ui_cb, (__bridge void *)self);
 }
 
+- (void)mergeDiscoveredUrls:(NSArray *)urls forServerId:(NSString *)serverId {
+    if (serverId.length == 0 || urls.count == 0) return;
+    static const NSUInteger kMaxRelayAlts = 8u;
+    NSInteger matchIdx = NSNotFound;
+    for (NSUInteger i = 0; i < _servers.count; ++i) {
+        NSDictionary *entry = _servers[i];
+        if ([entry isKindOfClass:[NSDictionary class]] &&
+            [entry[@"id"] isKindOfClass:[NSString class]] &&
+            [entry[@"id"] isEqualToString:serverId]) {
+            matchIdx = (NSInteger)i;
+            break;
+        }
+    }
+    if (matchIdx == NSNotFound) return;
+
+    NSMutableDictionary *srv = [NSMutableDictionary dictionaryWithDictionary:_servers[(NSUInteger)matchIdx]];
+    NSString *primaryUrl = [srv[@"url"] isKindOfClass:[NSString class]] ? srv[@"url"] : @"";
+    NSString *primaryNorm = normalize_origin_ns(primaryUrl);
+    NSString *pinRaw = [srv[@"pin"] isKindOfClass:[NSString class]] ? srv[@"pin"] : @"";
+    BOOL requireHttps = (pinRaw.length == 64u) ||
+                        [[primaryNorm lowercaseString] hasPrefix:@"https://"] ||
+                        [[primaryUrl lowercaseString] hasPrefix:@"https://"];
+
+    NSMutableArray<NSString *> *alts = [srv[@"alts"] isKindOfClass:[NSArray class]]
+        ? [NSMutableArray arrayWithArray:(NSArray *)srv[@"alts"]]
+        : [NSMutableArray array];
+    NSMutableSet<NSString *> *seenNorm = [NSMutableSet set];
+    if (primaryNorm.length > 0) [seenNorm addObject:primaryNorm];
+    for (id existing in alts) {
+        if ([existing isKindOfClass:[NSString class]]) {
+            NSString *en = normalize_origin_ns((NSString *)existing);
+            if (en.length > 0) [seenNorm addObject:en];
+        }
+    }
+
+    NSMutableArray<NSString *> *added = [NSMutableArray array];
+    for (id item in urls) {
+        if (alts.count >= kMaxRelayAlts) break;
+        if (![item isKindOfClass:[NSString class]]) continue;
+        NSString *norm = normalize_origin_ns((NSString *)item);
+        if (norm.length == 0 || [seenNorm containsObject:norm]) continue;
+        NSURL *parsed = [NSURL URLWithString:norm];
+        NSString *sch = parsed.scheme.lowercaseString ?: @"";
+        NSString *host = parsed.host ?: @"";
+        if (requireHttps) {
+            if (![sch isEqualToString:@"https"]) continue;
+        } else if (![sch isEqualToString:@"http"] && ![sch isEqualToString:@"https"]) {
+            continue;
+        }
+        if (!is_tailscale_cgnat_ipv4(host.UTF8String)) continue;
+        [seenNorm addObject:norm];
+        [alts addObject:norm];
+        [added addObject:norm];
+    }
+    if (added.count == 0) return;
+    srv[@"alts"] = alts;
+    _servers[(NSUInteger)matchIdx] = srv;
+    write_file_string_0600(_serversPath, json_encode_ns(_servers, @"[]"));
+    [self rebuildPinIndex];
+    if (_webLoaded) {
+        [self evalJsWithB64Fn:@"__fcMergeDiscoveredRelay"
+                   jsonObject:@{ @"serverId" : serverId, @"alts" : added }];
+    }
+}
+
 - (void)onViewerUiCovered:(BOOL)covered phase:(NSString *)phase error:(NSString *)error {
+    /* On macOS, _mainWindow is a separate desktop window and must stay live and clickable
+     * alongside viewer windows (never pause animations or Control Panel refresh with covered=true). */
     NSMutableDictionary *st = [NSMutableDictionary dictionaryWithDictionary:@{
-        @"covered" : @(covered),
+        @"covered" : @NO,
         @"phase" : phase ?: @"idle"
     }];
     if (error.length > 0) {
@@ -3070,6 +3175,13 @@ didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
         if (!it.host_target.empty() && it.host_target != primaryHost) {
             [alts addObject:[NSString stringWithFormat:@"%s://%s:%u",
                              scheme, it.host_target.c_str(), (unsigned)it.port]];
+        }
+        if (is_tailscale_cgnat_ipv4(it.ts_ip.c_str())) {
+            NSString *tsUrl = [NSString stringWithFormat:@"%s://%s:%u",
+                               scheme, it.ts_ip.c_str(), (unsigned)it.port];
+            if (tsUrl.length > 0 && ![tsUrl isEqualToString:primaryUrl] && ![alts containsObject:tsUrl]) {
+                [alts addObject:tsUrl];
+            }
         }
         NSString *fpNs = [NSString stringWithUTF8String:it.fp12.c_str()];
         NSString *matchedId = fpToServerId[fpNs] ?: @"";

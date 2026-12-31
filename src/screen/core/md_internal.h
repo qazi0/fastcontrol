@@ -256,6 +256,8 @@ typedef struct MdAbrController {
     MdPathKind path_kind;
     MdQualityPreset preset;
     uint16_t configured_max_kbps;
+    uint32_t host_max_kbps;
+    uint32_t observed_tx_kbps;
     uint32_t min_kbps;
     uint32_t max_kbps;
     uint32_t target_kbps;
@@ -272,7 +274,10 @@ typedef struct MdAbrController {
     uint32_t congestion_ceiling_kbps;
     uint64_t congestion_ceiling_set_us;
     uint8_t congested_streak;
+    uint8_t severe_bloat_streak;
     uint8_t clean_streak;
+    uint8_t rtt_spike_streak;
+    bool has_observed_tx_kbps;
     bool ceiling_clamped;
     bool initialized;
 } MdAbrController;
@@ -285,6 +290,8 @@ void md_abr_init(MdAbrController *abr,
 
 void md_abr_set_path(MdAbrController *abr, MdPathKind path_kind);
 void md_abr_set_stream_config(MdAbrController *abr, const MdStreamConfig *cfg);
+void md_abr_set_host_max_kbps(MdAbrController *abr, uint32_t host_max_kbps);
+void md_abr_set_observed_tx_kbps(MdAbrController *abr, uint32_t tx_kbps);
 
 bool md_abr_on_feedback(MdAbrController *abr,
                         uint32_t rtt_us,

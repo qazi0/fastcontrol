@@ -52,6 +52,9 @@ extern char **environ;
 #define MAX_WATCHED 6u
 #define OWNER_CACHE_TTL_MS 3000u
 #define OWNER_CACHE_CAP 2048u
+#define OWNER_MISS_CONFIRM_COUNT 2u
+#define CODEX_COMPLETE_SETTLE_MS 6000u
+#define CODEX_COMPLETE_MIN_IDLE_POLLS 2u
 #define IMMER_COMPACT_INTERVAL 256u
 #define MAX_DIFF_WIRE (2u * 1024u * 1024u)
 
@@ -239,6 +242,9 @@ typedef struct PrevThreadState {
     char *id;
     bool running;
     bool attention;
+    bool pending_complete;
+    uint64_t idle_since_ms;
+    uint32_t idle_polls;
 } PrevThreadState;
 
 typedef struct ClientSlot {
@@ -356,6 +362,7 @@ typedef struct OwnerCacheEntry {
     uint64_t checked_ms;
     bool alive;
     bool known;
+    uint32_t miss_count;
 } OwnerCacheEntry;
 
 typedef struct OrgCacheStamp {
@@ -1474,12 +1481,23 @@ static void owner_probe_paths(CodexEngine *cx,
             }
         }
         if (slot && slot->path) {
-            bool keep_old = !probe_known && slot->known && same_stat_exact(&slot->st, &need_stats[i]);
+            bool same_st = slot->known && same_stat_exact(&slot->st, &need_stats[i]);
+            bool keep_old = !probe_known && same_st;
             slot->st = need_stats[i];
             slot->checked_ms = checked;
             if (!keep_old) {
                 slot->known = probe_known;
-                slot->alive = alive[i];
+                if (!probe_known) {
+                    slot->alive = true;
+                    slot->miss_count = 0u;
+                } else if (alive[i]) {
+                    slot->alive = true;
+                    slot->miss_count = 0u;
+                } else {
+                    uint32_t misses = same_st ? (slot->miss_count + 1u) : 1u;
+                    slot->miss_count = misses;
+                    slot->alive = (misses < OWNER_MISS_CONFIRM_COUNT);
+                }
             }
         }
     }
@@ -6068,6 +6086,88 @@ static int cmp_running_recency(const void *a, const void *b) {
     return ((*ta)->recency > (*tb)->recency) ? -1 : 1;
 }
 
+/* Pure state-machine helper for Codex completion confirmation (also unit-tested). */
+bool codex_eval_completion_transition(
+    bool seen,
+    bool prev_running,
+    bool prev_attention,
+    bool prev_pending_complete,
+    uint64_t prev_idle_since_ms,
+    uint32_t prev_idle_polls,
+    bool cur_running,
+    bool cur_attention,
+    bool cur_has_running_subagent,
+    bool cur_has_err,
+    uint64_t now_ms,
+    bool *out_next_running,
+    bool *out_next_attention,
+    bool *out_next_pending_complete,
+    uint64_t *out_next_idle_since_ms,
+    uint32_t *out_next_idle_polls,
+    bool *out_emit_started,
+    bool *out_emit_completed,
+    bool *out_emit_failed,
+    bool *out_emit_attention
+) {
+    bool eff_running = (cur_running || cur_has_running_subagent) && !cur_attention;
+    bool next_running = false;
+    bool next_attention = cur_attention;
+    bool next_pending = false;
+    uint64_t next_idle_since = 0u;
+    uint32_t next_idle_polls = 0u;
+    bool emit_started = false;
+    bool emit_completed = false;
+    bool emit_failed = false;
+    bool emit_attention = false;
+
+    if (cur_attention && (!seen || !prev_attention)) {
+        emit_attention = true;
+    }
+
+    if (eff_running) {
+        next_running = true;
+        if (!seen || (!prev_running && !prev_pending_complete)) {
+            emit_started = true;
+        }
+    } else if (cur_attention) {
+        next_running = false;
+    } else {
+        if (seen && prev_running) {
+            if (cur_has_err) {
+                emit_failed = true;
+            } else {
+                next_pending = true;
+                next_idle_since = now_ms;
+                next_idle_polls = 1u;
+            }
+        } else if (seen && prev_pending_complete) {
+            uint32_t polls = prev_idle_polls + 1u;
+            if (cur_has_err) {
+                emit_failed = true;
+            } else if (polls >= CODEX_COMPLETE_MIN_IDLE_POLLS &&
+                       now_ms >= prev_idle_since_ms &&
+                       (now_ms - prev_idle_since_ms) >= CODEX_COMPLETE_SETTLE_MS) {
+                emit_completed = true;
+            } else {
+                next_pending = true;
+                next_idle_since = prev_idle_since_ms;
+                next_idle_polls = polls;
+            }
+        }
+    }
+
+    if (out_next_running) *out_next_running = next_running;
+    if (out_next_attention) *out_next_attention = next_attention;
+    if (out_next_pending_complete) *out_next_pending_complete = next_pending;
+    if (out_next_idle_since_ms) *out_next_idle_since_ms = next_idle_since;
+    if (out_next_idle_polls) *out_next_idle_polls = next_idle_polls;
+    if (out_emit_started) *out_emit_started = emit_started;
+    if (out_emit_completed) *out_emit_completed = emit_completed;
+    if (out_emit_failed) *out_emit_failed = emit_failed;
+    if (out_emit_attention) *out_emit_attention = emit_attention;
+    return emit_completed;
+}
+
 void codex_refresh_list(CodexEngine *cx) {
     if (!cx || cx_is_stopping(cx)) {
         return;
@@ -6186,6 +6286,7 @@ void codex_refresh_list(CodexEngine *cx) {
     PrevThreadState *next_prev = (tcount > 0) ? (PrevThreadState *)calloc(tcount, sizeof(PrevThreadState)) : NULL;
     size_t next_prev_count = 0;
 
+    uint64_t diff_now_ms = monotonic_ms();
     pthread_mutex_lock(&cx->mu);
     bool changed = (!cx->list_json || cx->list_json_len != jlen || memcmp(cx->list_json, jstr_buf, jlen) != 0);
 
@@ -6194,12 +6295,15 @@ void codex_refresh_list(CodexEngine *cx) {
         if (t->subagent) {
             continue;
         }
-        if (next_prev) {
-            next_prev[next_prev_count].id = cx_dup(t->id);
-            next_prev[next_prev_count].running = t->running;
-            next_prev[next_prev_count].attention = t->attention;
-            next_prev_count++;
+        bool has_running_sub = false;
+        for (size_t si = 0; si < tcount; si++) {
+            if (ts[si].subagent && ts[si].running &&
+                ts[si].parent_id && strcmp(ts[si].parent_id, t->id) == 0) {
+                has_running_sub = true;
+                break;
+            }
         }
+        bool eff_running = (t->running || has_running_sub) && !t->attention;
         if (t->running) {
             const ThreadInfo **grown = (const ThreadInfo **)realloc(
                 running_ptrs, (running_count + 1) * sizeof(ThreadInfo *));
@@ -6208,22 +6312,55 @@ void codex_refresh_list(CodexEngine *cx) {
                 running_ptrs[running_count++] = t;
             }
         }
-        if (!cx->has_prev_states) {
-            continue;
-        }
         bool seen = false;
         bool old_run = false;
         bool old_attn = false;
+        bool old_pending = false;
+        uint64_t old_idle_since = 0u;
+        uint32_t old_idle_polls = 0u;
         for (size_t j = 0; j < cx->prev_state_count; j++) {
             if (strcmp(cx->prev_states[j].id, t->id) == 0) {
                 seen = true;
                 old_run = cx->prev_states[j].running;
                 old_attn = cx->prev_states[j].attention;
+                old_pending = cx->prev_states[j].pending_complete;
+                old_idle_since = cx->prev_states[j].idle_since_ms;
+                old_idle_polls = cx->prev_states[j].idle_polls;
                 break;
             }
         }
+        bool next_run = eff_running;
+        bool next_attn = t->attention;
+        bool next_pending = false;
+        uint64_t next_idle_since = 0u;
+        uint32_t next_idle_polls = 0u;
+        bool ev_started = false;
+        bool ev_completed = false;
+        bool ev_failed = false;
+        bool ev_attention = false;
+        bool has_err = (t->last_err && t->last_err[0] != '\0');
+        if (cx->has_prev_states) {
+            (void)codex_eval_completion_transition(
+                seen, old_run, old_attn, old_pending, old_idle_since, old_idle_polls,
+                t->running, t->attention, has_running_sub, has_err, diff_now_ms,
+                &next_run, &next_attn, &next_pending, &next_idle_since, &next_idle_polls,
+                &ev_started, &ev_completed, &ev_failed, &ev_attention
+            );
+        }
+        if (next_prev) {
+            next_prev[next_prev_count].id = cx_dup(t->id);
+            next_prev[next_prev_count].running = next_run;
+            next_prev[next_prev_count].attention = next_attn;
+            next_prev[next_prev_count].pending_complete = next_pending;
+            next_prev[next_prev_count].idle_since_ms = next_idle_since;
+            next_prev[next_prev_count].idle_polls = next_idle_polls;
+            next_prev_count++;
+        }
+        if (!cx->has_prev_states) {
+            continue;
+        }
         const char *title = (t->title && t->title[0] != '\0') ? t->title : (t->preview ? t->preview : "");
-        if (t->running && (!seen || !old_run)) {
+        if (ev_started) {
             CodexEvent *ge = (CodexEvent *)realloc(events, (event_count + 1) * sizeof(CodexEvent));
             if (ge) {
                 events = ge;
@@ -6234,13 +6371,13 @@ void codex_refresh_list(CodexEngine *cx) {
                 ev->title = cx_dup(title);
                 ev->cwd = cx_dup_nonempty(t->cwd);
             }
-        } else if (!t->running && seen && old_run) {
+        } else if (ev_failed || ev_completed) {
             CodexEvent *ge = (CodexEvent *)realloc(events, (event_count + 1) * sizeof(CodexEvent));
             if (ge) {
                 events = ge;
                 CodexEvent *ev = &events[event_count++];
                 memset(ev, 0, sizeof(*ev));
-                if (t->last_err && t->last_err[0] != '\0') {
+                if (ev_failed && has_err) {
                     snprintf(ev->kind, sizeof(ev->kind), "failed");
                     ev->text = cx_dup(t->last_err);
                 } else {
@@ -6252,7 +6389,7 @@ void codex_refresh_list(CodexEngine *cx) {
                 ev->cwd = cx_dup_nonempty(t->cwd);
             }
         }
-        if (t->attention && (!seen || !old_attn)) {
+        if (ev_attention) {
             CodexEvent *ge = (CodexEvent *)realloc(events, (event_count + 1) * sizeof(CodexEvent));
             if (ge) {
                 events = ge;
@@ -6457,8 +6594,15 @@ static bool cx_has_active_work(CodexEngine *cx) {
     }
     pthread_mutex_lock(&cx->mu);
     bool has_exec = (cx->execs != NULL);
+    bool has_pending_complete = false;
+    for (size_t i = 0; i < cx->prev_state_count; i++) {
+        if (cx->prev_states[i].pending_complete) {
+            has_pending_complete = true;
+            break;
+        }
+    }
     pthread_mutex_unlock(&cx->mu);
-    if (has_exec) {
+    if (has_exec || has_pending_complete) {
         return true;
     }
     bool active_sess = false;
@@ -6497,7 +6641,16 @@ static void *list_thread_main(void *arg) {
             if (cx_is_stopping(cx)) {
                 break;
             }
-            /* Woke from dormancy: force immediate refresh */
+            /* Woke from dormancy: reset event baseline and force immediate refresh */
+            pthread_mutex_lock(&cx->mu);
+            for (size_t pi = 0; pi < cx->prev_state_count; pi++) {
+                free(cx->prev_states[pi].id);
+            }
+            free(cx->prev_states);
+            cx->prev_states = NULL;
+            cx->prev_state_count = 0;
+            cx->has_prev_states = false;
+            pthread_mutex_unlock(&cx->mu);
             has_stamp = false;
             last_full_ms = 0;
         }
@@ -6513,18 +6666,29 @@ static void *list_thread_main(void *arg) {
             }
         }
 
+        pthread_mutex_lock(&cx->mu);
+        bool has_pending_complete = false;
+        for (size_t pi = 0; pi < cx->prev_state_count; pi++) {
+            if (cx->prev_states[pi].pending_complete) {
+                has_pending_complete = true;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&cx->mu);
+
         DbStamp cur_stamp = cx_read_db_stamp(cx);
         bool requested = atomic_exchange(&cx->list_refresh_requested, false);
         bool stamp_changed = !has_stamp || !cx_same_db_stamp(&cur_stamp, &last_stamp);
+        uint64_t refresh_interval = has_pending_complete ? 2000u : LIST_FULL_MS;
         if (requested || stamp_changed || last_full_ms == 0 ||
-            (now - last_full_ms) >= LIST_FULL_MS || running_rollouts_changed(cx)) {
+            (now - last_full_ms) >= refresh_interval || running_rollouts_changed(cx)) {
             last_stamp = cur_stamp;
             has_stamp = true;
             last_full_ms = now;
             codex_refresh_list(cx);
         }
 
-        int64_t tick_ms = (atomic_load(&cx->running_count) > 0u)
+        int64_t tick_ms = (atomic_load(&cx->running_count) > 0u || has_pending_complete)
                               ? (int64_t)LIST_TICK_ACTIVE_MS
                               : (int64_t)LIST_TICK_IDLE_MS;
         pthread_mutex_lock(&cx->list_wake_mu);

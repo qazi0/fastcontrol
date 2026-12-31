@@ -19,14 +19,29 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.system.Os
+import android.util.Log
 import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object ShellLog {
-    fun i(msg: String) = System.err.println("[fastcontrol-shell] I: $msg")
-    fun w(msg: String) = System.err.println("[fastcontrol-shell] W: $msg")
+    private const val TAG = "FastControlShell"
+
+    fun i(msg: String) {
+        System.err.println("[fastcontrol-shell] I: $msg")
+        runCatching { Log.i(TAG, msg) }
+    }
+
+    fun w(msg: String) {
+        System.err.println("[fastcontrol-shell] W: $msg")
+        runCatching { Log.w(TAG, msg) }
+    }
+
     fun e(msg: String, t: Throwable? = null) {
-        System.err.println("[fastcontrol-shell] E: $msg" + if (t != null) " (${t.javaClass.simpleName}: ${t.message})" else "")
+        val full = msg + if (t != null) " (${t.javaClass.simpleName}: ${t.message})" else ""
+        System.err.println("[fastcontrol-shell] E: $full")
+        runCatching {
+            if (t != null) Log.e(TAG, msg, t) else Log.e(TAG, msg)
+        }
     }
 }
 
@@ -339,15 +354,19 @@ internal object ShellServices {
         }
     }
 
-    fun userActivity(displayId: Int = 0) {
+    private const val USER_ACTIVITY_EVENT_OTHER = 0
+    private const val USER_ACTIVITY_FLAG_NO_CHANGE_LIGHTS = 1
+
+    fun userActivity(displayId: Int = 0, noChangeLights: Boolean = false) {
         val pm = powerManager ?: return
         val m = userActivityMethod ?: return
         try {
             val now = SystemClock.uptimeMillis()
+            val flags = if (noChangeLights) USER_ACTIVITY_FLAG_NO_CHANGE_LIGHTS else 0
             if (m.parameterCount == 4) {
-                m.invoke(pm, displayId, now, 0, 0)
+                m.invoke(pm, displayId, now, USER_ACTIVITY_EVENT_OTHER, flags)
             } else {
-                m.invoke(pm, now, 0, 0)
+                m.invoke(pm, now, USER_ACTIVITY_EVENT_OTHER, flags)
             }
         } catch (_: Throwable) {
             // Best-effort keep-active pulse.

@@ -31,6 +31,7 @@ class HostHttpServerAndPairingTest {
         var sessionDeleted = false
         var lastBootstrapDevice = ""
         var revokedKey = ""
+        var incomingConnections = 0
 
         override fun getHostName(): String = "Galaxy A73"
         override fun getBearerToken(): String = token
@@ -49,6 +50,7 @@ class HostHttpServerAndPairingTest {
             .put("rev", rev)
             .put("host", getHostName())
             .put("platform", "android")
+            .put("urls", org.json.JSONArray(getReachableUrls()))
             .put("capabilities", HostHttpServer.androidCapabilitiesJson(includeSpeech = true))
             .put("settings", JSONObject().put("autoSyncClipboard", autoSyncClipboard))
 
@@ -98,6 +100,10 @@ class HostHttpServerAndPairingTest {
             lastAction = actionName
             lastActionEnabled = enabled
             return HostHttpActionResult(200, JSONObject().put("ok", true).put("action", actionName))
+        }
+
+        override fun onIncomingConnection() {
+            incomingConnections++
         }
     }
 
@@ -192,6 +198,11 @@ class HostHttpServerAndPairingTest {
             // 5. Control panel + settings patch
             val cp1 = JSONObject(http(port, "GET", "/api/control-panel", token = token).body)
             assertEquals("android", cp1.getString("platform"))
+            val cpUrls = cp1.getJSONArray("urls")
+            assertEquals(2, cpUrls.length())
+            assertEquals("https://192.168.1.50:8787", cpUrls.getString(0))
+            assertEquals("https://100.80.1.2:8787", cpUrls.getString(1))
+            assertTrue("onIncomingConnection fired for cold wake protection", delegate.incomingConnections > 0)
             val patchResp = http(
                 port,
                 "POST",
@@ -394,6 +405,31 @@ class HostHttpServerAndPairingTest {
         assertEquals("3", txt["v"])
         assertEquals("1", txt["tls"])
         assertEquals(12, txt["fp"]?.length)
+        assertFalse(txt.containsKey("ts"))
+
+        val txtWithTs = HostNsdAdvertiser.buildTxtAttributes(
+            HostNsdAdvertiser.AdvertiseConfig(
+                hostName = "Galaxy A73",
+                httpPort = 8787,
+                udpPort = 47910,
+                useTls = true,
+                token = "sample-token",
+                tailscaleIp = "100.92.137.5",
+            ),
+        )
+        assertEquals("100.92.137.5", txtWithTs["ts"])
+
+        val txtWithLanRejected = HostNsdAdvertiser.buildTxtAttributes(
+            HostNsdAdvertiser.AdvertiseConfig(
+                hostName = "Galaxy A73",
+                httpPort = 8787,
+                udpPort = 47910,
+                useTls = true,
+                token = "sample-token",
+                tailscaleIp = "192.168.1.16",
+            ),
+        )
+        assertFalse(txtWithLanRejected.containsKey("ts"))
 
         // Native (0, 0) preserves full physical display pixels without arbitrary 2560 cap
         assertEquals(1080 to 2400, Tier2MediaProjectionBackend.fitAspectBoundingBox(1080, 2400, 0, 0))

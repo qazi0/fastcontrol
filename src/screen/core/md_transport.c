@@ -76,8 +76,9 @@ struct MdTransport {
     bool is_host;
     MdTransportCallbacks cb;
 
-    /* Strict lock hierarchy: mu -> tx_mu -> sess_mu -> meta_mu. */
+    /* Strict lock hierarchy: video_send_mu -> mu -> tx_mu -> sess_mu -> meta_mu. */
     bool locks_init;
+    pthread_mutex_t video_send_mu;
     pthread_mutex_t mu;
     pthread_cond_t cond;
     pthread_cond_t state_cb_cv;
@@ -147,10 +148,11 @@ struct MdTransport {
     uint32_t fast_mouse_rx_seq;
     bool fast_mouse_rx_seen;
     uint64_t rtt_epoch_us;
-    /* Host video shard micro-pacing state (protected by tx_mu). */
+    /* Host video shard micro-pacing state (protected by video_send_mu). */
     uint32_t shard_pace_counter;
     uint32_t shard_pace_frame_id;
     uint32_t shard_pace_accum_us;
+    uint64_t shard_pace_session_gen;
     bool shard_pace_has_frame;
 
     /* Client multi-path racing state (protected by mu). */
@@ -195,13 +197,17 @@ struct MdTransport {
     uint64_t last_keepalive_tx_us;
     uint64_t last_telemetry_tx_us;
     uint64_t last_rx_us;
+    uint64_t last_tx_bytes_sample;
+    uint64_t last_tx_sample_us;
     uint32_t last_sent_focus_wid;
     uint32_t last_sent_crop_wid;
     uint32_t last_sent_codec;
     bool last_sent_video_active;
 
-    /* Host authoritative effective codec (0 = unset, else MD_CODEC_HEVC/H264). */
+    /* Host authoritative effective codec and dynamic link-PHY max bitrate ceiling. */
     _Atomic uint32_t host_active_codec;
+    _Atomic uint32_t host_max_kbps;
+    _Atomic bool host_max_kbps_dirty;
 
     /* Lock-free atomic telemetry counters. */
     _Atomic uint32_t t_fps_x10;
@@ -210,6 +216,7 @@ struct MdTransport {
     _Atomic uint32_t t_rtt_us;
     _Atomic uint32_t t_reconnect_last_us;
     _Atomic uint32_t t_bitrate_kbps;
+    _Atomic uint32_t t_measured_bitrate_kbps;
     _Atomic uint32_t t_packet_loss_permille;
     _Atomic uint64_t t_fec_recovered;
     _Atomic uint64_t t_frames_sent;
@@ -643,10 +650,29 @@ static MdStatus md_tr_rel_collect_cb(void *ctx,
     return MD_OK;
 }
 
+static MdStatus md_host_emit_nack_shard_cb(void *ctx,
+                                           const MdVideoShardHeader *hdr,
+                                           const uint8_t *payload) {
+    MdTransport *tr = (MdTransport *)ctx;
+    uint8_t pt[MD_MAX_PLAINTEXT_LEN];
+    pt[0] = (uint8_t)MD_MSG_VIDEO_SHARD;
+    size_t body_len = 0u;
+    MdStatus st = md_wire_encode_video_shard(hdr, payload, pt + 1u, sizeof(pt) - 1u, &body_len);
+    if (st != MD_OK) {
+        return st;
+    }
+    st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
+    return (st == MD_ERR_BUSY) ? MD_OK : st;
+}
+
 static MdStatus md_host_emit_shard_cb(void *ctx,
                                       const MdVideoShardHeader *hdr,
                                       const uint8_t *payload) {
     MdTransport *tr = (MdTransport *)ctx;
+    if (!atomic_load_explicit(&tr->running, memory_order_acquire) ||
+        atomic_load_explicit(&tr->session_gen, memory_order_acquire) != tr->shard_pace_session_gen) {
+        return MD_ERR_IO;
+    }
     uint8_t pt[MD_MAX_PLAINTEXT_LEN];
     pt[0] = (uint8_t)MD_MSG_VIDEO_SHARD;
     size_t body_len = 0u;
@@ -661,7 +687,11 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
         tr->shard_pace_accum_us = 0u;
     }
     bool is_key = (hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
-    bool large_key = (is_key && hdr->data_shards > 128u);
+    bool large_key = (is_key && hdr->data_shards > 160u);
+#if defined(__ANDROID__)
+    /* Mobile Wi-Fi TX ring pacing budgets: <= 4.5 ms per P-frame, <= 12 ms per IDR. */
+    uint32_t frame_pace_budget_us = is_key ? 12000u : 4500u;
+#else
     uint32_t frame_pace_budget_us = 1200u;
     if (large_key) {
         uint32_t scaled = (uint32_t)hdr->data_shards * 20u;
@@ -675,20 +705,26 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
     } else if (is_key) {
         frame_pace_budget_us = 4000u;
     }
+#endif
 
     st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
     if (st == MD_ERR_BUSY) {
-        /* Briefly retry transient ENOBUFS/EAGAIN within the bounded per-frame budget so
-         * multi-MB 3.5K/5K/6K keyframes drain cleanly through the 512 KiB SO_SNDBUF without
-         * dropping tail shards. If a shard still hits ENOBUFS, treat it like a single air drop
-         * so remaining data + FEC parity shards stay in the ring and transmit. */
-        int retries = large_key ? 8 : (is_key ? 6 : 1);
+        /* Briefly retry transient ENOBUFS/EAGAIN within the bounded per-frame budget
+         * (3 short 200 us retries on P-frames, 6-8 on keyframes) while releasing tx_mu across
+         * sleeps so NACK retransmits on io_thread are never blocked behind pacing/backpressure. */
+        int retries = large_key ? 8 : (is_key ? 6 : 3);
         for (int r = 0; r < retries && st == MD_ERR_BUSY && tr->shard_pace_accum_us < frame_pace_budget_us; ++r) {
             struct timespec ts;
             ts.tv_sec = 0;
-            ts.tv_nsec = 250000L;
+            ts.tv_nsec = 200000L;
+            pthread_mutex_unlock(&tr->tx_mu);
             (void)nanosleep(&ts, NULL);
-            tr->shard_pace_accum_us += 250u;
+            pthread_mutex_lock(&tr->tx_mu);
+            if (!atomic_load_explicit(&tr->running, memory_order_acquire) ||
+                atomic_load_explicit(&tr->session_gen, memory_order_acquire) != tr->shard_pace_session_gen) {
+                return MD_ERR_IO;
+            }
+            tr->shard_pace_accum_us += 200u;
             st = md_send_encrypted_pkt(tr, MD_PKT_DATA, 0u, pt, 1u + body_len, NULL);
         }
         if (st == MD_ERR_BUSY) {
@@ -696,23 +732,95 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
         }
     }
 
+#if defined(__ANDROID__)
+    /* Android mobile Wi-Fi TX micro-pacing: scale wire burst rate dynamically from
+     * min(effective_target * 1.4, host_max * 1.4) so 2.4 GHz 11n (~12 Mbps) paces gently
+     * around 16-18 Mbps wire (<= 4.5 ms P-frame, <= 12 ms IDR) without overflowing the TX
+     * ring during SEC 0-1, while 5/6 GHz scales smoothly up to 36 Mbps. Releases tx_mu
+     * across every nanosleep so urgent NACK retransmits on io_thread never block. */
+    if (st == MD_OK && (large_key || hdr->data_shards > 16u)) {
+        tr->shard_pace_counter += 1u;
+        uint32_t cur_kbps = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
+        uint32_t hmax_kbps = atomic_load_explicit(&tr->host_max_kbps, memory_order_relaxed);
+        uint32_t eff_kbps = (cur_kbps >= 4000u) ? cur_kbps : 12000u;
+        if (hmax_kbps > 0u && eff_kbps > hmax_kbps) {
+            eff_kbps = hmax_kbps;
+        }
+        uint32_t wire_cap_kbps = (eff_kbps * 14u) / 10u;
+        if (wire_cap_kbps < 8000u) {
+            wire_cap_kbps = 8000u;
+        }
+        uint32_t burst_shards = (wire_cap_kbps <= 22000u) ? 6u : 8u;
+        uint32_t total_shards = (uint32_t)hdr->data_shards + (uint32_t)hdr->parity_shards;
+        uint32_t est_gaps = (total_shards > burst_shards)
+                              ? ((total_shards - 1u) / burst_shards)
+                              : 1u;
+        uint32_t wire_us = (uint32_t)(((uint64_t)burst_shards * 1300ULL * 8000ULL) /
+                                      (uint64_t)wire_cap_kbps);
+        uint32_t budget_per_gap = frame_pace_budget_us / est_gaps;
+        uint32_t pace_us = (wire_us < budget_per_gap) ? wire_us : budget_per_gap;
+        uint32_t max_gap_us = (wire_cap_kbps <= 22000u) ? 1200u : 900u;
+        if (pace_us < 150u) {
+            pace_us = 150u;
+        }
+        if (pace_us > max_gap_us) {
+            pace_us = max_gap_us;
+        }
+        if (tr->shard_pace_counter < total_shards &&
+            (tr->shard_pace_counter % burst_shards) == 0u &&
+            tr->shard_pace_accum_us < frame_pace_budget_us) {
+            uint32_t remain_us = frame_pace_budget_us - tr->shard_pace_accum_us;
+            uint32_t wait_us = (pace_us <= remain_us) ? pace_us : remain_us;
+            uint64_t start_us = md_now_us();
+            pthread_mutex_unlock(&tr->tx_mu);
+            if (wait_us >= 150u) {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = (long)wait_us * 1000L;
+                (void)nanosleep(&ts, NULL);
+            } else {
+                uint64_t deadline = start_us + (uint64_t)wait_us;
+                while (md_now_us() < deadline) {
+                    sched_yield();
+                }
+            }
+            pthread_mutex_lock(&tr->tx_mu);
+            if (!atomic_load_explicit(&tr->running, memory_order_acquire) ||
+                atomic_load_explicit(&tr->session_gen, memory_order_acquire) != tr->shard_pace_session_gen) {
+                return MD_ERR_IO;
+            }
+            uint64_t end_us = md_now_us();
+            uint64_t actual = (end_us >= start_us) ? (end_us - start_us) : (uint64_t)wait_us;
+            if (actual < (uint64_t)wait_us) {
+                actual = (uint64_t)wait_us;
+            }
+            if (actual >= (uint64_t)remain_us) {
+                tr->shard_pace_accum_us = frame_pace_budget_us;
+            } else {
+                tr->shard_pace_accum_us += (uint32_t)actual;
+            }
+        }
+    }
+#else
     /* Bitrate-aware micro-pacing:
-     * - Normal frames (> 24 shards) pace lightly up to 1200 us on non-wired LAN.
-     * - Large keyframes (> 128 shards) pace smoothly across the entire keyframe after the
-     *   initial 64-shard burst so 500 KB - 2 MB IDRs drain through 512 KiB SO_SNDBUF cleanly. */
+     * - Clean LAN (wired or Wi-Fi < 12 ms RTT, < 0.5% loss): zero per-P-frame spin so encoder
+     *   and reader threads never stall during 60-120 fps motion.
+     * - Large keyframes (> 160 shards) or noisy/WAN links: pace smoothly while releasing tx_mu
+     *   across sleeps so urgent NACK retransmits never queue behind keyframe pacing. */
     uint32_t cur_rtt = atomic_load_explicit(&tr->t_rtt_us, memory_order_relaxed);
     uint32_t cur_loss = atomic_load_explicit(&tr->t_packet_loss_permille, memory_order_relaxed);
     uint32_t cur_path = atomic_load_explicit(&tr->t_active_path, memory_order_relaxed);
-    bool fast_clean_lan = (cur_path == (uint32_t)MD_PATH_LAN &&
-                           cur_rtt > 0u && cur_rtt < 2500u && cur_loss < 5u);
-    if (st == MD_OK && (large_key || (hdr->data_shards > 24u && !fast_clean_lan))) {
+    bool clean_lan = (cur_path == (uint32_t)MD_PATH_LAN &&
+                      cur_rtt < 12000u && cur_loss < 5u);
+    bool wired_lan = (clean_lan && cur_rtt > 0u && cur_rtt < 2500u);
+    if (st == MD_OK && (large_key || (hdr->data_shards > 24u && !clean_lan))) {
         tr->shard_pace_counter += 1u;
         uint32_t cur_kbps = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
         uint32_t burst_shards = large_key ? 16u : ((cur_kbps == 0u || cur_kbps >= 10000u) ? 8u : 6u);
         uint32_t pace_us = 0u;
         if (large_key) {
             if (tr->shard_pace_counter > 64u) {
-                if (fast_clean_lan) {
+                if (wired_lan) {
                     pace_us = 80u;
                 } else {
                     uint32_t eff_kbps = (cur_kbps >= 8000u) ? cur_kbps : 24000u;
@@ -736,6 +844,7 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
             uint32_t remain_us = frame_pace_budget_us - tr->shard_pace_accum_us;
             uint32_t wait_us = (pace_us <= remain_us) ? pace_us : remain_us;
             uint64_t start_us = md_now_us();
+            pthread_mutex_unlock(&tr->tx_mu);
             if (wait_us >= 150u) {
                 struct timespec ts;
                 ts.tv_sec = 0;
@@ -746,6 +855,11 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
                 while (md_now_us() < deadline) {
                     sched_yield();
                 }
+            }
+            pthread_mutex_lock(&tr->tx_mu);
+            if (!atomic_load_explicit(&tr->running, memory_order_acquire) ||
+                atomic_load_explicit(&tr->session_gen, memory_order_acquire) != tr->shard_pace_session_gen) {
+                return MD_ERR_IO;
             }
             uint64_t end_us = md_now_us();
             uint64_t actual = (end_us >= start_us) ? (end_us - start_us) : (uint64_t)wait_us;
@@ -759,6 +873,7 @@ static MdStatus md_host_emit_shard_cb(void *ctx,
             }
         }
     }
+#endif
     return st;
 }
 
@@ -1380,10 +1495,6 @@ static void md_host_handle_hs_init(MdTransport *tr,
 
     pthread_mutex_lock(&tr->tx_mu);
     md_fec_sender_reset(&tr->fec_sender);
-    tr->shard_pace_counter = 0u;
-    tr->shard_pace_frame_id = 0u;
-    tr->shard_pace_accum_us = 0u;
-    tr->shard_pace_has_frame = false;
     pthread_mutex_lock(&tr->sess_mu);
     replacing_active = tr->sess.valid;
     md_crypto_session_wipe(&tr->sess);
@@ -1419,6 +1530,17 @@ static void md_host_handle_hs_init(MdTransport *tr,
     tr->last_rx_us = now_us;
     md_abr_init(&tr->abr, init_path_kind, (MdQualityPreset)init_p.preset,
                 init_p.max_bitrate_kbps, init_p.target_fps);
+    {
+        uint32_t hmax = atomic_load_explicit(&tr->host_max_kbps, memory_order_acquire);
+        if (hmax > 0u) {
+            md_abr_set_host_max_kbps(&tr->abr, hmax);
+            tr->abr.ceiling_clamped = false;
+            tr->abr.last_notified_kbps = tr->abr.target_kbps;
+        }
+    }
+    tr->abr.last_notify_us = now_us;
+    tr->last_tx_bytes_sample = atomic_load_explicit(&tr->t_bytes_sent, memory_order_relaxed);
+    tr->last_tx_sample_us = now_us;
     atomic_store_explicit(&tr->t_codec, (uint32_t)resp_codec, memory_order_relaxed);
     atomic_store_explicit(&tr->t_active_path, (uint32_t)init_path_kind, memory_order_relaxed);
     atomic_store_explicit(&tr->t_bitrate_kbps, tr->abr.target_kbps, memory_order_relaxed);
@@ -1990,6 +2112,9 @@ static void md_transport_deliver_ctrl_batch(MdTransport *tr,
                     MdStreamConfig scfg;
                     if (md_wire_decode_stream_config(item->data, item->len, &scfg) == MD_OK) {
                         md_abr_set_stream_config(&tr->abr, &scfg);
+                        if (tr->abr.last_notify_us == 0u) {
+                            tr->abr.last_notify_us = now_us;
+                        }
                         atomic_store_explicit(&tr->t_bitrate_kbps, tr->abr.target_kbps,
                                               memory_order_relaxed);
                         md_host_notify_abr_if_clamped(tr, now_us);
@@ -2098,7 +2223,7 @@ static void md_handle_data_pkt(MdTransport *tr,
                     if (nack.missing_mask != 0u) {
                         pthread_mutex_lock(&tr->tx_mu);
                         (void)md_fec_sender_handle_nack(&tr->fec_sender, &nack,
-                                                        md_host_emit_shard_cb, tr);
+                                                        md_host_emit_nack_shard_cb, tr);
                         pthread_mutex_unlock(&tr->tx_mu);
                     }
                     if ((nack.flags & MD_NACK_FLAG_FORCE_IDR) != 0u) {
@@ -2243,6 +2368,26 @@ static void md_handle_data_pkt(MdTransport *tr,
                 pthread_mutex_lock(&tr->tx_mu);
                 md_fec_sender_set_network(&tr->fec_sender, loss_pm, eff_rtt_us);
                 pthread_mutex_unlock(&tr->tx_mu);
+
+                /* Measure observed host TX throughput over >= 300 ms windows so ABR detects
+                 * app-limited idle screens and ignores Wi-Fi DTIM power-save RTT blips. */
+                uint64_t cur_tx_bytes = atomic_load_explicit(&tr->t_bytes_sent, memory_order_relaxed);
+                if (tr->last_tx_sample_us > 0u && now_us >= tr->last_tx_sample_us + 300000ULL) {
+                    uint64_t dt_us = now_us - tr->last_tx_sample_us;
+                    uint64_t dbytes = (cur_tx_bytes >= tr->last_tx_bytes_sample)
+                                        ? (cur_tx_bytes - tr->last_tx_bytes_sample)
+                                        : 0u;
+                    uint64_t obs_kbps = (dbytes * 8000ULL) / dt_us;
+                    if (obs_kbps > 1000000u) {
+                        obs_kbps = 1000000u;
+                    }
+                    md_abr_set_observed_tx_kbps(&tr->abr, (uint32_t)obs_kbps);
+                    tr->last_tx_bytes_sample = cur_tx_bytes;
+                    tr->last_tx_sample_us = now_us;
+                } else if (tr->last_tx_sample_us == 0u) {
+                    tr->last_tx_bytes_sample = cur_tx_bytes;
+                    tr->last_tx_sample_us = now_us;
+                }
 
                 uint32_t new_kbps = 0u;
                 uint32_t new_fps = 0u;
@@ -2590,6 +2735,19 @@ static void *md_io_thread_main(void *arg) {
         uint64_t now_us = md_now_us();
 
         if (tr->is_host) {
+            if (atomic_exchange_explicit(&tr->host_max_kbps_dirty, false, memory_order_acq_rel)) {
+                uint32_t hmax = atomic_load_explicit(&tr->host_max_kbps, memory_order_acquire);
+                md_abr_set_host_max_kbps(&tr->abr, hmax);
+                atomic_store_explicit(&tr->t_bitrate_kbps, tr->abr.target_kbps,
+                                      memory_order_relaxed);
+                if (atomic_load_explicit(&tr->t_session_state, memory_order_acquire) ==
+                    (uint32_t)MD_STATE_CONNECTED) {
+                    md_host_notify_abr_if_clamped(tr, now_us);
+                } else {
+                    tr->abr.ceiling_clamped = false;
+                    tr->abr.last_notified_kbps = tr->abr.target_kbps;
+                }
+            }
             if (atomic_load_explicit(&tr->t_session_state, memory_order_acquire) ==
                 (uint32_t)MD_STATE_CONNECTED) {
                 if (tr->last_rx_us > 0u && now_us >= tr->last_rx_us + MD_HOST_INACTIVE_US) {
@@ -2733,22 +2891,29 @@ static MdStatus md_transport_init_common(MdTransport *tr,
         tr->cb = *cb;
     }
 
+    if (pthread_mutex_init(&tr->video_send_mu, NULL) != 0) {
+        return MD_ERR_IO;
+    }
     if (pthread_mutex_init(&tr->mu, NULL) != 0) {
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     if (pthread_cond_init(&tr->cond, NULL) != 0) {
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     if (pthread_cond_init(&tr->state_cb_cv, NULL) != 0) {
         pthread_cond_destroy(&tr->cond);
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     if (pthread_mutex_init(&tr->tx_mu, NULL) != 0) {
         pthread_cond_destroy(&tr->state_cb_cv);
         pthread_cond_destroy(&tr->cond);
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     if (pthread_mutex_init(&tr->sess_mu, NULL) != 0) {
@@ -2756,6 +2921,7 @@ static MdStatus md_transport_init_common(MdTransport *tr,
         pthread_cond_destroy(&tr->state_cb_cv);
         pthread_cond_destroy(&tr->cond);
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     if (pthread_mutex_init(&tr->meta_mu, NULL) != 0) {
@@ -2764,6 +2930,7 @@ static MdStatus md_transport_init_common(MdTransport *tr,
         pthread_cond_destroy(&tr->state_cb_cv);
         pthread_cond_destroy(&tr->cond);
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     if (pthread_rwlock_init(&tr->sock_rwlock, NULL) != 0) {
@@ -2773,6 +2940,7 @@ static MdStatus md_transport_init_common(MdTransport *tr,
         pthread_cond_destroy(&tr->state_cb_cv);
         pthread_cond_destroy(&tr->cond);
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         return MD_ERR_IO;
     }
     tr->locks_init = true;
@@ -2870,6 +3038,7 @@ MdStatus md_transport_host_create(const MdHostTransportConfig *cfg, MdTransport 
         return st;
     }
     md_abr_init(&tr->abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 0u, 60u);
+    atomic_store_explicit(&tr->t_bitrate_kbps, tr->abr.target_kbps, memory_order_relaxed);
     *out_tr = tr;
     return MD_OK;
 }
@@ -2923,11 +3092,21 @@ MdStatus md_transport_host_send_video(MdTransport *tr,
         return MD_ERR_IO;
     }
 
+    pthread_mutex_lock(&tr->video_send_mu);
+    uint64_t send_gen = atomic_load_explicit(&tr->session_gen, memory_order_acquire);
+    if (tr->shard_pace_session_gen != send_gen) {
+        tr->shard_pace_session_gen = send_gen;
+        tr->shard_pace_has_frame = false;
+        tr->shard_pace_counter = 0u;
+        tr->shard_pace_frame_id = 0u;
+        tr->shard_pace_accum_us = 0u;
+    }
     pthread_mutex_lock(&tr->tx_mu);
     MdStatus st = md_fec_sender_send_frame(&tr->fec_sender, bitstream, len,
                                            frame_id, pts_us, codec, width, height, flags,
                                            md_host_emit_shard_cb, tr);
     pthread_mutex_unlock(&tr->tx_mu);
+    pthread_mutex_unlock(&tr->video_send_mu);
 
     if (st == MD_OK) {
         atomic_fetch_add_explicit(&tr->t_frames_sent, 1u, memory_order_relaxed);
@@ -3043,10 +3222,6 @@ void md_transport_host_disconnect_peer(MdTransport *tr) {
     atomic_fetch_add_explicit(&tr->session_gen, 1u, memory_order_acq_rel);
     pthread_mutex_unlock(&tr->sess_mu);
     md_fec_sender_reset(&tr->fec_sender);
-    tr->shard_pace_counter = 0u;
-    tr->shard_pace_frame_id = 0u;
-    tr->shard_pace_accum_us = 0u;
-    tr->shard_pace_has_frame = false;
     pthread_mutex_unlock(&tr->tx_mu);
     md_reliable_reset(&tr->reliable);
     atomic_store_explicit(&tr->t_video_active, false, memory_order_relaxed);
@@ -3158,10 +3333,6 @@ MdStatus md_transport_host_revoke_device(MdTransport *tr, const uint8_t x25519_p
     pthread_mutex_unlock(&tr->sess_mu);
     if (disconnect_active) {
         md_fec_sender_reset(&tr->fec_sender);
-        tr->shard_pace_counter = 0u;
-        tr->shard_pace_frame_id = 0u;
-        tr->shard_pace_accum_us = 0u;
-        tr->shard_pace_has_frame = false;
     }
     pthread_mutex_unlock(&tr->tx_mu);
 
@@ -3219,6 +3390,36 @@ void md_transport_host_set_active_codec(MdTransport *tr, MdVideoCodec codec) {
     atomic_store_explicit(&tr->host_active_codec, (uint32_t)codec, memory_order_release);
     atomic_store_explicit(&tr->t_codec, (uint32_t)codec, memory_order_relaxed);
     md_wake_io(tr);
+}
+
+void md_transport_set_host_max_kbps(MdTransport *tr, uint32_t max_kbps) {
+    if (!tr || !tr->is_host) {
+        return;
+    }
+    atomic_store_explicit(&tr->host_max_kbps, max_kbps, memory_order_release);
+    if (max_kbps > 0u) {
+        uint32_t cur = atomic_load_explicit(&tr->t_bitrate_kbps, memory_order_relaxed);
+        while (cur > max_kbps &&
+               !atomic_compare_exchange_weak_explicit(&tr->t_bitrate_kbps, &cur, max_kbps,
+                                                      memory_order_relaxed,
+                                                      memory_order_relaxed)) {
+        }
+    }
+    if (tr->locks_init) {
+        pthread_mutex_lock(&tr->mu);
+        bool io_active = tr->io_thread_active;
+        if (!io_active) {
+            md_abr_set_host_max_kbps(&tr->abr, max_kbps);
+            tr->abr.ceiling_clamped = false;
+            tr->abr.last_notified_kbps = tr->abr.target_kbps;
+            atomic_store_explicit(&tr->t_bitrate_kbps, tr->abr.target_kbps, memory_order_relaxed);
+        }
+        pthread_mutex_unlock(&tr->mu);
+        if (io_active) {
+            atomic_store_explicit(&tr->host_max_kbps_dirty, true, memory_order_release);
+            md_wake_io(tr);
+        }
+    }
 }
 
 /* ---- Public Client API ---- */
@@ -3690,7 +3891,9 @@ void md_transport_update_host_perf(MdTransport *tr,
     }
     atomic_store_explicit(&tr->t_capture_encode_us, capture_encode_us, memory_order_relaxed);
     atomic_store_explicit(&tr->t_fps_x10, fps_x10, memory_order_relaxed);
-    atomic_store_explicit(&tr->t_bitrate_kbps, bitrate_kbps, memory_order_relaxed);
+    /* Keep t_bitrate_kbps strictly as the authoritative ABR target for telemetry and pacing;
+     * store host measured-window TX kbps separately so quiet frames never clobber ABR state. */
+    atomic_store_explicit(&tr->t_measured_bitrate_kbps, bitrate_kbps, memory_order_relaxed);
     atomic_store_explicit(&tr->t_video_width, width, memory_order_relaxed);
     atomic_store_explicit(&tr->t_video_height, height, memory_order_relaxed);
     atomic_store_explicit(&tr->t_focused_window_id, focused_window_id, memory_order_relaxed);
@@ -3847,6 +4050,7 @@ void md_transport_destroy(MdTransport *tr) {
         pthread_cond_destroy(&tr->state_cb_cv);
         pthread_cond_destroy(&tr->cond);
         pthread_mutex_destroy(&tr->mu);
+        pthread_mutex_destroy(&tr->video_send_mu);
         tr->locks_init = false;
     }
     free(tr);

@@ -61,6 +61,7 @@ import net.siraj.fastcontrol.host.AndroidHostUiState
 fun HostSettingsSheet(
     state: AndroidHostUiState,
     onToggleEnabled: (Boolean) -> Unit,
+    onStopTurboDaemon: () -> Unit = {},
     onCopyPairingLink: (String) -> Unit,
     onGenerateCode: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
@@ -85,7 +86,7 @@ fun HostSettingsSheet(
 
     val modeLabel = when {
         !state.running -> "Off"
-        state.turboAvailable -> "Turbo 120 FPS"
+        state.turboAvailable -> "Turbo"
         state.hasMediaProjectionGrant -> "App Fallback"
         else -> "Permission Needed"
     }
@@ -171,6 +172,9 @@ fun HostSettingsSheet(
                 if (state.primaryUrl.isNotEmpty()) {
                     HostKeyValueRow(label = "Address", value = state.primaryUrl, mono = true)
                 }
+                if (state.tailscaleUrl.isNotEmpty() && state.tailscaleUrl != state.primaryUrl) {
+                    HostKeyValueRow(label = "Tailscale", value = state.tailscaleUrl, mono = true)
+                }
                 if (state.streaming) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -199,6 +203,24 @@ fun HostSettingsSheet(
                             )
                         }
                     }
+                }
+            }
+
+            if (state.turboAvailable) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(FcTouchTarget)
+                        .clip(FcRadius.Md)
+                        .background(c.raised)
+                        .clickable(role = Role.Button, onClick = onStopTurboDaemon),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = "Stop Turbo Daemon",
+                        style = t.bodyMedium.copy(color = c.error),
+                        maxLines = 1,
+                    )
                 }
             }
 

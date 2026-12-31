@@ -322,12 +322,25 @@ typedef struct ClaudeEntry {
     int64_t sub_mtime_nsec;
 } ClaudeEntry;
 
+#define CL_COMPLETE_SETTLE_MS 6000u
+#define CL_COMPLETE_MIN_IDLE_POLLS 2u
+
 typedef struct ClaudeActive {
     char *id;
     char *session_id;
     char *cwd;
     char *state;
 } ClaudeActive;
+
+typedef struct ClaudePrevActive {
+    char *session_id;
+    char *cwd;
+    bool running;
+    bool blocked;
+    bool pending_complete;
+    uint64_t idle_since_ms;
+    uint32_t idle_polls;
+} ClaudePrevActive;
 
 typedef struct ClaudeModel {
     char *resolved;
@@ -513,6 +526,10 @@ struct ClaudeManager {
 
     ClaudeActive *active;
     size_t active_count;
+
+    ClaudePrevActive *prev_active;
+    size_t prev_active_count;
+    bool has_active_baseline;
 
     ClaudeRegistry registry;
     ClaudeOrgSnapshot org_state;
@@ -838,6 +855,92 @@ static void cl_broadcast_event(ClaudeManager *cm, const char *id, const char *ki
     }
 }
 
+static const char *cl_normalize_state(const char *s) {
+    if (!s || !s[0]) return "idle";
+    if (strcmp(s, "busy") == 0) return "running";
+    return s;
+}
+
+static bool cl_state_is_running(const char *s) {
+    return s && (strcmp(s, "running") == 0 || strcmp(s, "busy") == 0);
+}
+
+static bool cl_state_is_blocked(const char *s) {
+    return s && strcmp(s, "blocked") == 0;
+}
+
+static void cl_prev_active_free(ClaudePrevActive *p) {
+    if (!p) return;
+    free(p->session_id);
+    free(p->cwd);
+    memset(p, 0, sizeof(*p));
+}
+
+/* Pure state-machine helper for Claude external session completion confirmation.
+ * Normalizes "busy" == "running", suppresses "completed" on "blocked" (attention),
+ * and requires >= CL_COMPLETE_MIN_IDLE_POLLS consecutive idle polls over >= CL_COMPLETE_SETTLE_MS. */
+bool claude_eval_completion_transition(
+    bool seen,
+    bool prev_running,
+    bool prev_blocked,
+    bool prev_pending_complete,
+    uint64_t prev_idle_since_ms,
+    uint32_t prev_idle_polls,
+    const char *cur_state,
+    uint64_t now_ms,
+    bool *out_next_running,
+    bool *out_next_blocked,
+    bool *out_next_pending_complete,
+    uint64_t *out_next_idle_since_ms,
+    uint32_t *out_next_idle_polls,
+    bool *out_emit_completed,
+    bool *out_emit_attention
+) {
+    bool cur_run = cl_state_is_running(cur_state);
+    bool cur_blk = cl_state_is_blocked(cur_state);
+    bool next_run = false;
+    bool next_blk = cur_blk;
+    bool next_pending = false;
+    uint64_t next_idle_since = 0u;
+    uint32_t next_idle_polls = 0u;
+    bool emit_completed = false;
+    bool emit_attention = false;
+
+    if (cur_blk) {
+        if (!seen || !prev_blocked) {
+            emit_attention = true;
+        }
+    } else if (cur_run) {
+        next_run = true;
+    } else {
+        if (seen && (prev_running || prev_blocked)) {
+            next_pending = true;
+            next_idle_since = now_ms;
+            next_idle_polls = 1u;
+        } else if (seen && prev_pending_complete) {
+            uint32_t polls = prev_idle_polls + 1u;
+            if (polls >= CL_COMPLETE_MIN_IDLE_POLLS &&
+                now_ms >= prev_idle_since_ms &&
+                (now_ms - prev_idle_since_ms) >= CL_COMPLETE_SETTLE_MS) {
+                emit_completed = true;
+            } else {
+                next_pending = true;
+                next_idle_since = prev_idle_since_ms;
+                next_idle_polls = polls;
+            }
+        }
+    }
+
+    if (out_next_running) *out_next_running = next_run;
+    if (out_next_blocked) *out_next_blocked = next_blk;
+    if (out_next_pending_complete) *out_next_pending_complete = next_pending;
+    if (out_next_idle_since_ms) *out_next_idle_since_ms = next_idle_since;
+    if (out_next_idle_polls) *out_next_idle_polls = next_idle_polls;
+    if (out_emit_completed) *out_emit_completed = emit_completed;
+    if (out_emit_attention) *out_emit_attention = emit_attention;
+    return emit_completed;
+}
+
 static void cl_update_running_activity(ClaudeManager *cm) {
     if (!cm) return;
     size_t count = 0;
@@ -852,12 +955,12 @@ static void cl_update_running_activity(ClaudeManager *cm) {
     for (size_t a = 0; a < cm->active_count; a++) {
         const char *sid = cm->active[a].session_id;
         if (!sid || !sid[0]) continue;
-        if (!cm->active[a].state || strcmp(cm->active[a].state, "running") != 0) continue;
+        if (!cl_state_is_running(cm->active[a].state)) continue;
         /* Skip duplicates in cm->active or sessions already counted in cm->runs */
         bool dup = false;
         for (size_t prev = 0; prev < a; prev++) {
             if (cm->active[prev].session_id && strcmp(cm->active[prev].session_id, sid) == 0 &&
-                cm->active[prev].state && strcmp(cm->active[prev].state, "running") == 0) {
+                cl_state_is_running(cm->active[prev].state)) {
                 dup = true;
                 break;
             }
@@ -2875,9 +2978,15 @@ static void cl_run_consume_line(ClaudeRun *r, const char *line, size_t len) {
             }
         }
         bool bad = cl_jbool(m, "is_error");
-        ev_kind = cl_strdup((bad && !r->interrupted) ? "failed" : "completed");
-        ev_title = cl_strdup(r->view->meta.title ? r->view->meta.title : "");
-        ev_text = ct_clip_plain(res_txt, 160);
+        if (bad && !r->interrupted) {
+            ev_kind = cl_strdup("failed");
+        } else if (!r->interrupted && r->queue_len == 0u) {
+            ev_kind = cl_strdup("completed");
+        }
+        if (ev_kind) {
+            ev_title = cl_strdup(r->view->meta.title ? r->view->meta.title : "");
+            ev_text = ct_clip_plain(res_txt, 160);
+        }
     }
     pthread_mutex_unlock(&r->mu);
 
@@ -5494,8 +5603,8 @@ static void cl_refresh_list_impl(ClaudeManager *cm, bool from_bg_tick) {
         /* Active external state (from native registry + agents --json) */
         for (size_t a = 0; a < cm->active_count; a++) {
             if (cm->active[a].session_id && strcmp(cm->active[a].session_id, e->id) == 0) {
-                ti->running = (cm->active[a].state && strcmp(cm->active[a].state, "running") == 0);
-                ti->attention = (cm->active[a].state && strcmp(cm->active[a].state, "blocked") == 0);
+                ti->running = cl_state_is_running(cm->active[a].state);
+                ti->attention = cl_state_is_blocked(cm->active[a].state);
                 ti->active = true;
                 break;
             }
@@ -5759,27 +5868,41 @@ static void cl_refresh_active_impl(ClaudeManager *cm, bool routine) {
             next[n].id = cl_strdup(ow->bg_id);
             next[n].session_id = cl_strdup(ow->session_id);
             next[n].cwd = cl_strdup(ow->cwd);
-            next[n].state = cl_strdup(ow->status[0] ? ow->status : "idle");
+            next[n].state = cl_strdup(cl_normalize_state(ow->status));
             n++;
         }
         if (!agents_ok) {
-            for (size_t j = 0; j < cm->active_count && n < next_cap; j++) {
+            for (size_t j = 0; j < cm->active_count; j++) {
                 const ClaudeActive *old_a = &cm->active[j];
-                if (!old_a->session_id || !old_a->session_id[0] || !old_a->id || !old_a->id[0]) {
+                if (!old_a->session_id || !old_a->session_id[0]) {
                     continue;
                 }
-                bool seen_s = false;
+                const char *old_st = cl_normalize_state(old_a->state);
+                bool old_busy = cl_state_is_running(old_st) || cl_state_is_blocked(old_st);
+                bool is_bg = (old_a->id != NULL && old_a->id[0] != '\0');
+                size_t match_idx = n;
                 for (size_t k = 0; k < n; k++) {
                     if (next[k].session_id && strcmp(next[k].session_id, old_a->session_id) == 0) {
-                        seen_s = true;
+                        match_idx = k;
                         break;
                     }
                 }
-                if (!seen_s) {
-                    next[n].id = cl_strdup(old_a->id);
+                if (match_idx < n) {
+                    /* Preserve prior running/blocked state when agents --json failed/timed out
+                     * or for background agents skipped during the 45s throttle window. */
+                    const char *cur_st = cl_normalize_state(next[match_idx].state);
+                    if (old_busy && (run_cli || is_bg) &&
+                        !cl_state_is_running(cur_st) && !cl_state_is_blocked(cur_st)) {
+                        cl_set_str(&next[match_idx].state, old_st);
+                        if (is_bg && (!next[match_idx].id || !next[match_idx].id[0])) {
+                            cl_set_str(&next[match_idx].id, old_a->id);
+                        }
+                    }
+                } else if (n < next_cap && (is_bg || (run_cli && old_busy))) {
+                    next[n].id = cl_strdup(old_a->id ? old_a->id : "");
                     next[n].session_id = cl_strdup(old_a->session_id);
-                    next[n].cwd = cl_strdup(old_a->cwd);
-                    next[n].state = cl_strdup(old_a->state ? old_a->state : "idle");
+                    next[n].cwd = cl_strdup(old_a->cwd ? old_a->cwd : "");
+                    next[n].state = cl_strdup(old_st);
                     n++;
                 }
             }
@@ -5815,57 +5938,135 @@ static void cl_refresh_active_impl(ClaudeManager *cm, bool routine) {
     cm->active = next;
     cm->active_count = n;
 
-    evs = (EvItem *)calloc(n + prev_cnt + 1, sizeof(EvItem));
-    if (evs) {
+    uint64_t now_ms = monotonic_ms();
+    size_t max_tracked = n + cm->prev_active_count + 1u;
+    ClaudePrevActive *next_prev = (ClaudePrevActive *)calloc(max_tracked, sizeof(ClaudePrevActive));
+    size_t next_prev_cnt = 0u;
+    evs = (EvItem *)calloc(max_tracked * 2u, sizeof(EvItem));
+    if (next_prev && evs) {
+        /* 1. Evaluate all currently listed external sessions */
         for (size_t i = 0; i < n; i++) {
             const char *sid = next[i].session_id;
             if (!sid || !sid[0] || cl_find_run_locked(cm, sid) != NULL) continue;
-            const char *nst = next[i].state ? next[i].state : "";
-            for (size_t j = 0; j < prev_cnt; j++) {
-                if (prev[j].session_id && strcmp(prev[j].session_id, sid) == 0) {
-                    const char *pst = prev[j].state ? prev[j].state : "";
-                    if (strcmp(pst, nst) != 0 &&
-                        strcmp(nst, "blocked") == 0) {
-                        const char *title = "";
-                        const char *ecwd = next[i].cwd ? next[i].cwd : "";
-                        for (size_t e = 0; e < cm->entry_count; e++) {
-                            if (strcmp(cm->entries[e].id, sid) == 0) {
-                                title = cm->entries[e].info.title ? cm->entries[e].info.title : "";
-                                if (cm->entries[e].info.cwd && cm->entries[e].info.cwd[0]) {
-                                    ecwd = cm->entries[e].info.cwd;
-                                }
-                                break;
-                            }
-                        }
-                        evs[ev_cnt].id = cl_strdup(sid);
-                        evs[ev_cnt].kind = cl_strdup("attention");
-                        evs[ev_cnt].title = cl_strdup(title);
-                        evs[ev_cnt].text = cl_strdup("Needs Your Attention");
-                        evs[ev_cnt].cwd = cl_strdup(ecwd);
-                        ev_cnt++;
-                    }
+            /* Deduplicate multiple active rows for the same session_id */
+            bool dup_sid = false;
+            for (size_t d = 0; d < next_prev_cnt; d++) {
+                if (next_prev[d].session_id && strcmp(next_prev[d].session_id, sid) == 0) {
+                    dup_sid = true;
                     break;
+                }
+            }
+            if (dup_sid) continue;
+
+            const char *cur_st = cl_normalize_state(next[i].state);
+            bool seen = false, old_run = false, old_blk = false, old_pend = false;
+            uint64_t old_idle_since = 0u;
+            uint32_t old_idle_polls = 0u;
+            for (size_t p = 0; p < cm->prev_active_count; p++) {
+                if (cm->prev_active[p].session_id && strcmp(cm->prev_active[p].session_id, sid) == 0) {
+                    seen = true;
+                    old_run = cm->prev_active[p].running;
+                    old_blk = cm->prev_active[p].blocked;
+                    old_pend = cm->prev_active[p].pending_complete;
+                    old_idle_since = cm->prev_active[p].idle_since_ms;
+                    old_idle_polls = cm->prev_active[p].idle_polls;
+                    break;
+                }
+            }
+            bool next_run = cl_state_is_running(cur_st);
+            bool next_blk = cl_state_is_blocked(cur_st);
+            bool next_pend = false;
+            uint64_t next_idle_since = 0u;
+            uint32_t next_idle_polls = 0u;
+            bool emit_completed = false;
+            bool emit_attention = false;
+            if (cm->has_active_baseline) {
+                (void)claude_eval_completion_transition(
+                    seen, old_run, old_blk, old_pend, old_idle_since, old_idle_polls,
+                    cur_st, now_ms,
+                    &next_run, &next_blk, &next_pend, &next_idle_since, &next_idle_polls,
+                    &emit_completed, &emit_attention
+                );
+            }
+            if (next_run || next_blk || next_pend) {
+                next_prev[next_prev_cnt].session_id = cl_strdup(sid);
+                next_prev[next_prev_cnt].cwd = cl_strdup(next[i].cwd ? next[i].cwd : "");
+                next_prev[next_prev_cnt].running = next_run;
+                next_prev[next_prev_cnt].blocked = next_blk;
+                next_prev[next_prev_cnt].pending_complete = next_pend;
+                next_prev[next_prev_cnt].idle_since_ms = next_idle_since;
+                next_prev[next_prev_cnt].idle_polls = next_idle_polls;
+                next_prev_cnt++;
+            }
+            if (emit_attention || emit_completed) {
+                const char *title = "", *last_m = "";
+                const char *ecwd = next[i].cwd ? next[i].cwd : "";
+                for (size_t e = 0; e < cm->entry_count; e++) {
+                    if (strcmp(cm->entries[e].id, sid) == 0) {
+                        title = cm->entries[e].info.title ? cm->entries[e].info.title : "";
+                        last_m = cm->entries[e].info.last_msg ? cm->entries[e].info.last_msg : "";
+                        if (cm->entries[e].info.cwd && cm->entries[e].info.cwd[0]) {
+                            ecwd = cm->entries[e].info.cwd;
+                        }
+                        break;
+                    }
+                }
+                if (emit_attention) {
+                    evs[ev_cnt].id = cl_strdup(sid);
+                    evs[ev_cnt].kind = cl_strdup("attention");
+                    evs[ev_cnt].title = cl_strdup(title);
+                    evs[ev_cnt].text = cl_strdup("Needs Your Attention");
+                    evs[ev_cnt].cwd = cl_strdup(ecwd);
+                    ev_cnt++;
+                }
+                if (emit_completed) {
+                    evs[ev_cnt].id = cl_strdup(sid);
+                    evs[ev_cnt].kind = cl_strdup("completed");
+                    evs[ev_cnt].title = cl_strdup(title);
+                    evs[ev_cnt].text = cl_strdup(last_m);
+                    evs[ev_cnt].cwd = cl_strdup(ecwd);
+                    ev_cnt++;
                 }
             }
         }
-        for (size_t j = 0; j < prev_cnt; j++) {
-            const char *sid = prev[j].session_id;
+        /* 2. Evaluate previously busy/pending sessions that disappeared from next[] */
+        for (size_t p = 0; p < cm->prev_active_count; p++) {
+            const char *sid = cm->prev_active[p].session_id;
             if (!sid || !sid[0] || cl_find_run_locked(cm, sid) != NULL) continue;
-            const char *pst = prev[j].state ? prev[j].state : "";
-            bool was_busy = (strcmp(pst, "running") == 0 || strcmp(pst, "blocked") == 0);
-            if (!was_busy) continue;
-            bool still_busy = false;
+            bool in_next = false;
             for (size_t i = 0; i < n; i++) {
-                const char *nst = next[i].state ? next[i].state : "";
-                if (next[i].session_id && strcmp(next[i].session_id, sid) == 0 &&
-                    strcmp(nst, "idle") != 0) {
-                    still_busy = true;
+                if (next[i].session_id && strcmp(next[i].session_id, sid) == 0) {
+                    in_next = true;
                     break;
                 }
             }
-            if (!still_busy) {
+            if (in_next) continue;
+            bool next_run = false, next_blk = false, next_pend = false;
+            uint64_t next_idle_since = 0u;
+            uint32_t next_idle_polls = 0u;
+            bool emit_completed = false, emit_attention = false;
+            if (cm->has_active_baseline) {
+                (void)claude_eval_completion_transition(
+                    true, cm->prev_active[p].running, cm->prev_active[p].blocked,
+                    cm->prev_active[p].pending_complete, cm->prev_active[p].idle_since_ms,
+                    cm->prev_active[p].idle_polls, "idle", now_ms,
+                    &next_run, &next_blk, &next_pend, &next_idle_since, &next_idle_polls,
+                    &emit_completed, &emit_attention
+                );
+            }
+            if (next_pend && next_prev_cnt < max_tracked) {
+                next_prev[next_prev_cnt].session_id = cl_strdup(sid);
+                next_prev[next_prev_cnt].cwd = cl_strdup(cm->prev_active[p].cwd ? cm->prev_active[p].cwd : "");
+                next_prev[next_prev_cnt].running = false;
+                next_prev[next_prev_cnt].blocked = false;
+                next_prev[next_prev_cnt].pending_complete = true;
+                next_prev[next_prev_cnt].idle_since_ms = next_idle_since;
+                next_prev[next_prev_cnt].idle_polls = next_idle_polls;
+                next_prev_cnt++;
+            }
+            if (emit_completed) {
                 const char *title = "", *last_m = "";
-                const char *ecwd = prev[j].cwd ? prev[j].cwd : "";
+                const char *ecwd = cm->prev_active[p].cwd ? cm->prev_active[p].cwd : "";
                 for (size_t e = 0; e < cm->entry_count; e++) {
                     if (strcmp(cm->entries[e].id, sid) == 0) {
                         title = cm->entries[e].info.title ? cm->entries[e].info.title : "";
@@ -5884,6 +6085,13 @@ static void cl_refresh_active_impl(ClaudeManager *cm, bool routine) {
                 ev_cnt++;
             }
         }
+        for (size_t p = 0; p < cm->prev_active_count; p++) cl_prev_active_free(&cm->prev_active[p]);
+        free(cm->prev_active);
+        cm->prev_active = next_prev;
+        cm->prev_active_count = next_prev_cnt;
+        cm->has_active_baseline = true;
+    } else {
+        free(next_prev);
     }
     pthread_mutex_unlock(&cm->mu);
 
@@ -6263,8 +6471,8 @@ static bool cl_open_session(ClaudeManager *cm, Client *client, const char *id, b
     for (size_t a = 0; a < cm->active_count; a++) {
         if (cm->active[a].session_id && strcmp(cm->active[a].session_id, id) == 0) {
             ext_active = true;
-            ext_running = (strcmp(cm->active[a].state, "running") == 0 ||
-                           strcmp(cm->active[a].state, "blocked") == 0);
+            ext_running = (cl_state_is_running(cm->active[a].state) ||
+                           cl_state_is_blocked(cm->active[a].state));
             break;
         }
     }
@@ -6842,18 +7050,33 @@ static void *cl_bg_thread_main(void *arg) {
         bool stop = cm->stopping;
         bool has_watches = (cm->watch_count > 0u);
         bool has_runs = (cm->run_count > 0u);
+        bool has_pending_complete = false;
+        for (size_t p = 0; p < cm->prev_active_count; p++) {
+            if (cm->prev_active[p].pending_complete) {
+                has_pending_complete = true;
+                break;
+            }
+        }
         pthread_mutex_unlock(&cm->mu);
         if (stop) break;
 
         /* True ActivityGate dormancy: zero CLI spawns, zero dir scans, 0.0% CPU */
         if (cm->hub && !hub_is_active(cm->hub) &&
-            !has_watches && !has_runs &&
+            !has_watches && !has_runs && !has_pending_complete &&
             atomic_load(&cm->running_count) == 0u) {
             if (!hub_wait_active(cm->hub, -1)) {
                 break;
             }
             pthread_mutex_lock(&cm->mu);
             stop = cm->stopping;
+            /* Reset event baseline on dormancy wake so dormant gaps never burst stale toasts */
+            for (size_t p = 0; p < cm->prev_active_count; p++) {
+                cl_prev_active_free(&cm->prev_active[p]);
+            }
+            free(cm->prev_active);
+            cm->prev_active = NULL;
+            cm->prev_active_count = 0u;
+            cm->has_active_baseline = false;
             pthread_mutex_unlock(&cm->mu);
             if (stop) break;
             /* Immediately refresh active registry and thread list upon waking */
@@ -6915,7 +7138,16 @@ static void *cl_bg_thread_main(void *arg) {
 
         uint64_t now_ms = monotonic_ms();
         if (!hub_dormant) {
-            uint64_t active_interval = busy_mode ? 5000u : 15000u;
+            pthread_mutex_lock(&cm->mu);
+            bool has_pending_now = false;
+            for (size_t p = 0; p < cm->prev_active_count; p++) {
+                if (cm->prev_active[p].pending_complete) {
+                    has_pending_now = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&cm->mu);
+            uint64_t active_interval = has_pending_now ? 3000u : (busy_mode ? 5000u : 15000u);
             if (now_ms - last_active_ms >= active_interval) {
                 cl_refresh_active_impl(cm, true);
                 last_active_ms = now_ms;
@@ -7894,8 +8126,8 @@ static void cl_handle_search_async(ClaudeManager *cm,
                 }
                 for (size_t a = 0; a < cm->active_count; a++) {
                     if (cm->active[a].session_id && strcmp(cm->active[a].session_id, e->id) == 0) {
-                        c->info.running = (cm->active[a].state && strcmp(cm->active[a].state, "running") == 0);
-                        c->info.attention = (cm->active[a].state && strcmp(cm->active[a].state, "blocked") == 0);
+                        c->info.running = cl_state_is_running(cm->active[a].state);
+                        c->info.attention = cl_state_is_blocked(cm->active[a].state);
                         c->info.active = true;
                         break;
                     }
@@ -8831,6 +9063,8 @@ void claude_destroy(ClaudeManager *cm) {
     free(cm->prefs);
     for (size_t i = 0; i < cm->active_count; i++) cl_active_free(&cm->active[i]);
     free(cm->active);
+    for (size_t i = 0; i < cm->prev_active_count; i++) cl_prev_active_free(&cm->prev_active[i]);
+    free(cm->prev_active);
     claude_registry_free(&cm->registry);
     cl_org_snapshot_free(&cm->org_state);
     for (size_t i = 0; i < cm->model_count; i++) cl_model_free(&cm->models[i]);

@@ -71,6 +71,7 @@ internal interface HostControlDelegate {
     fun handleSetClipboardText(text: String, paste: Boolean): Boolean
     fun handleSetClipboardImage(bytes: ByteArray, mimeType: String, paste: Boolean): Boolean
     fun handleAndroidAction(actionName: String, enabled: Boolean?): HostHttpActionResult
+    fun onIncomingConnection() = Unit
 }
 
 internal object HostNetworkAddresses {
@@ -413,6 +414,7 @@ internal class HostHttpServer(
     )
 
     private fun handleSocket(sock: Socket) {
+        delegate.onIncomingConnection()
         sock.soTimeout = HTTP_READ_TIMEOUT_MS
         sock.tcpNoDelay = true
         val inp = BufferedInputStream(sock.getInputStream(), 8192)

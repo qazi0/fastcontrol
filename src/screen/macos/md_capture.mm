@@ -729,8 +729,8 @@ static MdStatus build_filter_and_config(const CaptureConfigSnapshot &snap,
         cfg.sampleRate = 48000;
         cfg.channelCount = 2;
     }
-    uint16_t safe_fps = (snap.fps >= 10u && snap.fps <= 120u) ? snap.fps : 120u;
-    cfg.queueDepth = 3;
+    uint16_t safe_fps = (snap.fps >= 10u && snap.fps <= 240u) ? snap.fps : 120u;
+    cfg.queueDepth = (safe_fps > 60u) ? 4 : 3;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)safe_fps);
 
     *out_filter = filter;
@@ -1432,7 +1432,7 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->codec = codec;
         pipe->target_width = (width == 0u || width >= 320u) ? width : 320u;
         pipe->target_height = (height == 0u || height >= 240u) ? height : 240u;
-        pipe->fps = (fps >= 10u && fps <= 120u) ? fps : 60u;
+        pipe->fps = (fps >= 10u && fps <= 240u) ? fps : 120u;
         pipe->desired_fps = pipe->fps;
         pipe->bitrate_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : 65000u;
         pipe->focus_window_id = 0u;
@@ -1454,7 +1454,9 @@ MdStatus md_capture_create(MdVideoCodec codec,
         pipe->eff_crop_to_window.store(false, std::memory_order_relaxed);
         pipe->eff_codec.store((int)codec, std::memory_order_relaxed);
         pipe->op_queue = dispatch_queue_create("com.fastcontrol.capture.ops", DISPATCH_QUEUE_SERIAL);
-        pipe->sample_queue = dispatch_queue_create("com.fastcontrol.capture.samples", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t sample_q_attr =
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        pipe->sample_queue = dispatch_queue_create("com.fastcontrol.capture.samples", sample_q_attr);
         dispatch_queue_attr_t audio_q_attr =
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         pipe->audio_queue = dispatch_queue_create("com.fastcontrol.capture.audio", audio_q_attr);
@@ -1731,7 +1733,7 @@ MdStatus md_capture_reconfigure(MdCapturePipeline *pipe,
                 pthread_mutex_lock(&pipe->lock);
                 new_w = (width == 0u || width >= 320u) ? width : pipe->target_width;
                 new_h = (height == 0u || height >= 240u) ? height : pipe->target_height;
-                new_fps = (fps >= 10u && fps <= 120u) ? fps : pipe->fps;
+                new_fps = (fps >= 10u && fps <= 240u) ? fps : pipe->fps;
                 new_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : pipe->bitrate_kbps;
 
                 bool req_444 = (pipe->chroma_444 && codec == MD_CODEC_HEVC);
@@ -1998,7 +2000,7 @@ MdStatus md_capture_set_bitrate(MdCapturePipeline *pipe, uint32_t bitrate_kbps, 
             pipe->bitrate_kbps = bitrate_kbps;
         }
         bool running = pipe->running.load(std::memory_order_acquire);
-        if (fps >= 10u && fps <= 120u) {
+        if (fps >= 10u && fps <= 240u) {
             uint16_t req_fps = (uint16_t)fps;
             pipe->desired_fps = req_fps;
             if (!running) {
@@ -2190,7 +2192,7 @@ void md_capture_destroy(MdCapturePipeline *pipe) {
 void *md_macos_begin_latency_critical_activity(void) {
     @autoreleasepool {
         NSActivityOptions opts =
-            NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+            NSActivityUserInitiated | NSActivityIdleDisplaySleepDisabled | NSActivityLatencyCritical;
         id<NSObject> activity =
             [[NSProcessInfo processInfo] beginActivityWithOptions:opts
                                                            reason:@"FastControl Live Screen Streaming"];

@@ -1,18 +1,25 @@
 package net.siraj.fastcontrol.host.shell
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.hardware.display.VirtualDisplayConfig
+import android.media.projection.MediaProjection
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.system.Os
 import android.view.Display
 import android.view.Surface
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Pattern
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 internal data class ShellDisplayInfo(
@@ -29,10 +36,11 @@ internal data class ShellDisplayInfo(
 internal class MirrorDisplayHandle(
     private val virtualDisplay: VirtualDisplay?,
     private val surfaceControlToken: IBinder?,
+    val usedRefreshConfig: Boolean = false,
 ) {
     val usingDisplayManager: Boolean get() = virtualDisplay != null
-    val refreshRateHz: Int
-        get() = runCatching { virtualDisplay?.display?.refreshRate?.roundToInt() ?: 0 }.getOrDefault(0)
+    val refreshRateHz: Float
+        get() = runCatching { virtualDisplay?.display?.refreshRate ?: 0f }.getOrDefault(0f)
 
     fun release() {
         try {
@@ -288,14 +296,29 @@ internal object ShellDisplayControl {
         targetHeight: Int,
         displayInfo: ShellDisplayInfo,
         surface: Surface,
+        requestedRefreshHz: Float = 0f,
     ): MirrorDisplayHandle {
         var dmError: Throwable? = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && requestedRefreshHz > 0f) {
+            val vdWithRefresh = createVirtualDisplayWithRefreshConfig(
+                name = name,
+                targetWidth = targetWidth,
+                targetHeight = targetHeight,
+                displayInfo = displayInfo,
+                surface = surface,
+                requestedRefreshHz = requestedRefreshHz,
+            )
+            if (vdWithRefresh != null) {
+                return MirrorDisplayHandle(vdWithRefresh, null, usedRefreshConfig = true)
+            }
+        }
+
         val dmMethod = dmCreateVirtualDisplayMethod
         if (dmMethod != null) {
             try {
                 val vd = dmMethod.invoke(null, name, targetWidth, targetHeight, displayInfo.displayId, surface) as? VirtualDisplay
                 if (vd != null) {
-                    return MirrorDisplayHandle(vd, null)
+                    return MirrorDisplayHandle(vd, null, usedRefreshConfig = false)
                 }
             } catch (t: Throwable) {
                 dmError = t
@@ -335,6 +358,88 @@ internal object ShellDisplayControl {
         } catch (t: Throwable) {
             ShellLog.w("destroyDisplay failed: ${t.message}")
         }
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun createVirtualDisplayWithRefreshConfig(
+        name: String,
+        targetWidth: Int,
+        targetHeight: Int,
+        displayInfo: ShellDisplayInfo,
+        surface: Surface,
+        requestedRefreshHz: Float,
+    ): VirtualDisplay? {
+        val dmg = displayManagerGlobal ?: return null
+        val setDisplayIdToMirror = runCatching {
+            VirtualDisplayConfig.Builder::class.java.getMethod(
+                "setDisplayIdToMirror",
+                Int::class.javaPrimitiveType,
+            )
+        }.getOrNull() ?: return null
+
+        val dmgCreate5 = runCatching {
+            dmg.javaClass.getMethod(
+                "createVirtualDisplay",
+                Context::class.java,
+                MediaProjection::class.java,
+                VirtualDisplayConfig::class.java,
+                VirtualDisplay.Callback::class.java,
+                Executor::class.java,
+            )
+        }.getOrNull()
+        val dmgCreate6 = if (dmgCreate5 == null) {
+            runCatching {
+                dmg.javaClass.getMethod(
+                    "createVirtualDisplay",
+                    Context::class.java,
+                    MediaProjection::class.java,
+                    VirtualDisplayConfig::class.java,
+                    VirtualDisplay.Callback::class.java,
+                    Executor::class.java,
+                    Context::class.java,
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        if (dmgCreate5 == null && dmgCreate6 == null) return null
+
+        val ctx = runCatching { ShellEnvironment.getFakeContext() }.getOrNull() ?: return null
+        val density = max(1, displayInfo.densityDpi)
+        val flagAttempts = intArrayOf(
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+        )
+        for (flags in flagAttempts) {
+            try {
+                val builder = VirtualDisplayConfig.Builder(name, targetWidth, targetHeight, density)
+                    .setFlags(flags)
+                    .setSurface(surface)
+                    .setRequestedRefreshRate(requestedRefreshHz)
+                setDisplayIdToMirror.invoke(builder, displayInfo.displayId)
+                val config = builder.build()
+                val vd = if (dmgCreate5 != null) {
+                    dmgCreate5.invoke(dmg, ctx, null, config, null, null) as? VirtualDisplay
+                } else {
+                    dmgCreate6!!.invoke(dmg, ctx, null, config, null, null, null) as? VirtualDisplay
+                }
+                if (vd != null) {
+                    val actualHz = runCatching { vd.display?.refreshRate ?: 0f }.getOrDefault(0f)
+                    ShellLog.i(
+                        "VirtualDisplayConfig mirror created: reqHz=$requestedRefreshHz " +
+                            "actualHz=$actualHz flags=0x${flags.toString(16)}",
+                    )
+                    return vd
+                }
+            } catch (t: Throwable) {
+                val cause = (t as? InvocationTargetException)?.cause ?: t
+                ShellLog.w(
+                    "VirtualDisplayConfig refresh attempt failed (flags=0x${flags.toString(16)}): " +
+                        "${cause.javaClass.simpleName}: ${cause.message}",
+                )
+            }
+        }
+        return null
     }
 
     fun registerDisplayListener(handler: Handler, onDisplayChanged: (Int) -> Unit): DisplayListenerHandle? {

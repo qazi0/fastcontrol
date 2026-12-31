@@ -2851,6 +2851,25 @@ Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSetActiveCodec(JNIE
 }
 
 JNIEXPORT void JNICALL
+Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostSetMaxBitrateKbps(JNIEnv *env,
+                                                                               jclass clazz,
+                                                                               jlong handle,
+                                                                               jint max_bitrate_kbps) {
+    (void)env;
+    (void)clazz;
+    if (max_bitrate_kbps < 0) {
+        return;
+    }
+    uint32_t slot_idx = 0u;
+    MdJniHostCtx *ctx = md_jni_acquire_host_ctx(handle, &slot_idx);
+    if (ctx == NULL) {
+        return;
+    }
+    md_transport_set_host_max_kbps(ctx->transport, (uint32_t)max_bitrate_kbps);
+    md_jni_release_host_ctx(slot_idx);
+}
+
+JNIEXPORT void JNICALL
 Java_net_siraj_fastcontrol_bridge_ScreenHostNative_nativeHostUpdatePerf(JNIEnv *env,
                                                                         jclass clazz,
                                                                         jlong handle,

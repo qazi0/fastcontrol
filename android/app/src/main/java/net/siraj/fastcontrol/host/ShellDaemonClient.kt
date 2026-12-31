@@ -15,6 +15,7 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 internal data class ShellHelloAck(
     val daemonVer: Int,
@@ -195,15 +196,21 @@ internal object ShellIpcWire {
 
     fun writeFrame(out: OutputStream, msgType: Int, payload: ByteArray) {
         require(payload.size <= MAX_PAYLOAD_BYTES) { "Shell IPC payload too large: ${payload.size}" }
-        val hdr = ByteBuffer.allocate(HEADER_BYTES).order(ByteOrder.LITTLE_ENDIAN)
-        hdr.putShort(MAGIC.toShort())
-        hdr.put(VERSION.toByte())
-        hdr.put(msgType.toByte())
-        hdr.putInt(payload.size)
-        out.write(hdr.array())
-        if (payload.isNotEmpty()) {
-            out.write(payload)
+        val len = payload.size
+        val total = HEADER_BYTES + len
+        val frame = ByteArray(total)
+        frame[0] = (MAGIC and 0xFF).toByte()
+        frame[1] = ((MAGIC ushr 8) and 0xFF).toByte()
+        frame[2] = (VERSION and 0xFF).toByte()
+        frame[3] = (msgType and 0xFF).toByte()
+        frame[4] = (len and 0xFF).toByte()
+        frame[5] = ((len ushr 8) and 0xFF).toByte()
+        frame[6] = ((len ushr 16) and 0xFF).toByte()
+        frame[7] = ((len ushr 24) and 0xFF).toByte()
+        if (len > 0) {
+            System.arraycopy(payload, 0, frame, HEADER_BYTES, len)
         }
+        out.write(frame, 0, total)
         out.flush()
     }
 
@@ -249,7 +256,7 @@ internal object ShellIpcWire {
         val wireH = if (maxHeight <= 0) 0 else maxHeight.coerceIn(256, 8192)
         buf.putShort(wireW.toShort())
         buf.putShort(wireH.toShort())
-        buf.putShort(targetFps.coerceIn(15, 120).toShort())
+        buf.putShort(targetFps.coerceIn(15, 240).toShort())
         buf.putInt(bitrateBps.coerceIn(500_000, 65_000_000))
         buf.put(codec.toByte())
         var flags = 0
@@ -392,6 +399,7 @@ internal class ShellDaemonClient(
 ) {
     private val writeLock = Any()
     private val running = AtomicBoolean(false)
+    private val staleDeltaDrops = AtomicLong(0L)
     @Volatile private var socket: Socket? = null
     @Volatile private var output: OutputStream? = null
     @Volatile private var readerThread: Thread? = null
@@ -400,6 +408,9 @@ internal class ShellDaemonClient(
 
     val isConnected: Boolean
         get() = running.get() && socket != null
+
+    val staleDeltaDropCount: Long
+        get() = staleDeltaDrops.get()
 
     private fun openLoopbackSocket(timeoutMs: Int): Socket {
         val sock = Socket()
@@ -472,6 +483,7 @@ internal class ShellDaemonClient(
             socket = sock
             output = out
             lastAck = ack
+            staleDeltaDrops.set(0L)
             running.set(true)
 
             val t = Thread({ readLoop(inp, listener) }, "FastControl-ShellIpcRx").apply {
@@ -624,6 +636,27 @@ internal class ShellDaemonClient(
         }
     }
 
+    /** Cleanly shuts down the UID-2000 ShellHostMain daemon via C2S_SHUTDOWN. */
+    fun shutdownDaemon(secret32: ByteArray, timeoutMs: Int = 1_500): Boolean {
+        if (secret32.size != 32) return false
+        var sock: Socket? = null
+        return try {
+            sock = openLoopbackSocket(timeoutMs)
+            val out = sock.getOutputStream()
+            val inp = BufferedInputStream(sock.getInputStream())
+            ShellIpcWire.writeFrame(out, ShellIpcWire.C2S_HELLO, ShellIpcWire.encodeHello(secret32, probeOnly = false))
+            val (t1, _) = ShellIpcWire.readFrame(inp)
+            if (t1 != ShellIpcWire.S2C_HELLO_ACK) return false
+            ShellIpcWire.writeFrame(out, ShellIpcWire.C2S_SHUTDOWN, ByteArray(0))
+            true
+        } catch (ex: Throwable) {
+            Log.w(TAG, "Shell daemon shutdown failed: ${ex.javaClass.simpleName}: ${ex.message}")
+            false
+        } finally {
+            runCatching { sock?.close() }
+        }
+    }
+
     private fun send(msgType: Int, payload: ByteArray): Boolean {
         if (!running.get()) return false
         synchronized(writeLock) {
@@ -689,9 +722,19 @@ internal class ShellDaemonClient(
                     val isKey = (flags and 0x01) != 0
                     val nowUs = SystemClock.elapsedRealtimeNanos() / 1_000L
                     if (isKey) {
+                        if (awaitingFreshIdr) {
+                            Log.i(TAG, "Recovered on IDR frameId=$frameId after staleDeltaDrops=${staleDeltaDrops.get()}")
+                        }
                         awaitingFreshIdr = false
                     } else if (awaitingFreshIdr || isStaleDeltaFrame(nowUs, ptsUs)) {
+                        val wasAwaiting = awaitingFreshIdr
+                        val ageUs = if (nowUs > 0L && ptsUs > 0L && nowUs > ptsUs) nowUs - ptsUs else -1L
+                        val totalDrops = staleDeltaDrops.incrementAndGet()
                         awaitingFreshIdr = true
+                        Log.w(
+                            TAG,
+                            "Dropped stale delta frameId=$frameId ageUs=$ageUs awaitingIdr=$wasAwaiting totalDrops=$totalDrops",
+                        )
                         if (nowUs > 0L && nowUs - lastStaleIdrReqUs >= STALE_IDR_COALESCE_US) {
                             lastStaleIdrReqUs = nowUs
                             requestKeyframe()
@@ -788,7 +831,7 @@ internal class ShellDaemonClient(
         private const val TAG = "FastControlShellIpc"
         private const val LOOPBACK_SOCKET_BUFFER_BYTES = 128 * 1024
         private const val INITIAL_DIRECT_VIDEO_BUF_BYTES = 512 * 1024
-        internal const val STALE_DELTA_THRESHOLD_US = 80_000L
+        internal const val STALE_DELTA_THRESHOLD_US = 150_000L
         private const val STALE_IDR_COALESCE_US = 150_000L
 
         internal fun isStaleDeltaFrame(

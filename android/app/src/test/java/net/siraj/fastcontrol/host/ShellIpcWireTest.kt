@@ -1,5 +1,6 @@
 package net.siraj.fastcontrol.host
 
+import net.siraj.fastcontrol.bridge.MdConstants
 import net.siraj.fastcontrol.host.shell.ShellProtocol
 import net.siraj.fastcontrol.session.ScreenCryptoProvider
 import org.junit.Assert.assertArrayEquals
@@ -11,12 +12,16 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -264,12 +269,22 @@ class ShellIpcWireTest {
 
     @Test
     fun directBufferZeroCopyVideoDeliveryAndStaleDeltaDetection() {
-        // Stale delta detection thresholds (including JVM 0-clock safety).
+        // Stale delta detection thresholds (150 ms default + JVM 0-clock safety).
         assertFalse(ShellDaemonClient.isStaleDeltaFrame(0L, 1_000_000L))
-        assertFalse(ShellDaemonClient.isStaleDeltaFrame(1_050_000L, 1_000_000L))
         assertFalse(ShellDaemonClient.isStaleDeltaFrame(1_080_000L, 1_000_000L))
-        assertTrue(ShellDaemonClient.isStaleDeltaFrame(1_080_001L, 1_000_000L))
-        assertTrue(ShellDaemonClient.isStaleDeltaFrame(1_250_000L, 1_000_000L))
+        assertFalse(ShellDaemonClient.isStaleDeltaFrame(1_150_000L, 1_000_000L))
+        assertTrue(ShellDaemonClient.isStaleDeltaFrame(1_150_001L, 1_000_000L))
+        assertTrue(ShellDaemonClient.isStaleDeltaFrame(1_300_000L, 1_000_000L))
+
+        // Verify high refresh targets (90 / 240 fps) encode cleanly through ShellIpcWire.
+        val vs90 = ShellProtocol.decodeVideoStart(
+            ShellIpcWire.encodeVideoStart(0, 0, 90, 24_000_000, ShellProtocol.CODEC_HEVC, true, false),
+        )
+        assertEquals(90, vs90.targetFps)
+        val vs240 = ShellProtocol.decodeVideoStart(
+            ShellIpcWire.encodeVideoStart(0, 0, 240, 36_000_000, ShellProtocol.CODEC_HEVC, true, false),
+        )
+        assertEquals(240, vs240.targetFps)
 
         val secret = ByteArray(32) { (it * 19 + 1).toByte() }
         val expectedSps = byteArrayOf(0, 0, 0, 1, 0x40, 0x01, 0x0C)
@@ -401,6 +416,174 @@ class ShellIpcWireTest {
         } finally {
             dir.listFiles()?.forEach { it.delete() }
             dir.delete()
+        }
+    }
+
+    @Test
+    fun writeFrameCombinesHeaderAndPayloadIntoSingleWriteCall() {
+        val raw = ByteArrayOutputStream()
+        val writeCalls = AtomicInteger(0)
+        val countingOut = object : OutputStream() {
+            override fun write(b: Int) {
+                writeCalls.incrementAndGet()
+                raw.write(b)
+            }
+
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                writeCalls.incrementAndGet()
+                raw.write(b, off, len)
+            }
+        }
+        val payload = ShellIpcWire.encodeScroll(32768, 16384, -8, 24, 2)
+        ShellIpcWire.writeFrame(countingOut, ShellIpcWire.C2S_INPUT_SCROLL, payload)
+        assertEquals("Header + payload must emit in a single write() call", 1, writeCalls.get())
+
+        val frame = ShellProtocol.readFrame(ByteArrayInputStream(raw.toByteArray()))
+        assertEquals(ShellProtocol.C2S_INPUT_SCROLL, frame?.msgType)
+        val decoded = ShellProtocol.decodeScroll(frame!!.payload)
+        assertEquals(32768, decoded.normX)
+        assertEquals(16384, decoded.normY)
+        assertEquals(-8, decoded.dxPx)
+        assertEquals(24, decoded.dyPx)
+        assertEquals(2, decoded.phase)
+    }
+
+    @Test
+    fun hostInputCoalescerCoalescesMovesAndScrollsWhilePreservingDiscreteOrder() {
+        val pendingRuns = ArrayList<Runnable>()
+        val manualExecutor = Executor { r -> pendingRuns.add(r) }
+        val events = ArrayList<String>()
+
+        val coalescer = HostInputCoalescer(
+            executor = manualExecutor,
+            onMouse = { action, button, x, y -> events.add("M:$action:$button:$x,$y") },
+            onScroll = { dx, dy, phase -> events.add("S:$dx,$dy:$phase") },
+        )
+
+        coalescer.enqueueMouse(MdConstants.MOUSE_DOWN, MdConstants.BTN_LEFT, 100, 200)
+        coalescer.enqueueMouse(MdConstants.MOUSE_MOVE_ABS, MdConstants.BTN_LEFT, 110, 210)
+        coalescer.enqueueMouse(MdConstants.MOUSE_MOVE_ABS, MdConstants.BTN_LEFT, 120, 220)
+        coalescer.enqueueMouse(MdConstants.MOUSE_MOVE_ABS, MdConstants.BTN_LEFT, 150, 260)
+        coalescer.enqueueMouse(MdConstants.MOUSE_UP, MdConstants.BTN_LEFT, 150, 260)
+        coalescer.enqueueScroll(0, 10, MdConstants.SCROLL_PHASE_BEGAN)
+        coalescer.enqueueScroll(1, 12, MdConstants.SCROLL_PHASE_CHANGED)
+        coalescer.enqueueScroll(-2, 18, MdConstants.SCROLL_PHASE_CHANGED)
+        coalescer.enqueueScroll(3, 5, MdConstants.SCROLL_PHASE_CHANGED)
+        coalescer.enqueueScroll(0, 0, MdConstants.SCROLL_PHASE_ENDED)
+        coalescer.enqueueMouse(MdConstants.MOUSE_MOVE_REL, MdConstants.BTN_NONE, 4, -3)
+        coalescer.enqueueMouse(MdConstants.MOUSE_MOVE_REL, MdConstants.BTN_NONE, 6, -7)
+        coalescer.enqueueTask(priority = true) { events.add("IDR") }
+
+        assertEquals("Single drain task scheduled for entire burst", 1, pendingRuns.size)
+        pendingRuns.removeAt(0).run()
+
+        assertEquals(
+            listOf(
+                "IDR",
+                "M:${MdConstants.MOUSE_DOWN}:${MdConstants.BTN_LEFT}:100,200",
+                "M:${MdConstants.MOUSE_MOVE_ABS}:${MdConstants.BTN_LEFT}:150,260",
+                "M:${MdConstants.MOUSE_UP}:${MdConstants.BTN_LEFT}:150,260",
+                "S:0,10:${MdConstants.SCROLL_PHASE_BEGAN}",
+                "S:2,35:${MdConstants.SCROLL_PHASE_CHANGED}",
+                "S:0,0:${MdConstants.SCROLL_PHASE_ENDED}",
+                "M:${MdConstants.MOUSE_MOVE_REL}:${MdConstants.BTN_NONE}:10,-10",
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun abrBitrateClampPreservesLanQualityFloorAndAllowsSevereLossDrop() {
+        assertEquals(24_000, AndroidHostService.clampAbrBitrateKbps(24_000))
+        assertEquals(36_000, AndroidHostService.clampAbrBitrateKbps(48_000))
+        assertEquals(10_000, AndroidHostService.clampAbrBitrateKbps(7_500))
+        assertEquals(10_000, AndroidHostService.clampAbrBitrateKbps(4_001))
+        assertEquals(4_000, AndroidHostService.clampAbrBitrateKbps(4_000))
+        assertEquals(2_500, AndroidHostService.clampAbrBitrateKbps(2_500))
+        assertEquals(500, AndroidHostService.clampAbrBitrateKbps(100))
+
+        // Proportional LAN floor on 2.4 GHz (max=14_000 -> floor=8_400; max=10_000 -> floor=6_000)
+        assertEquals(8_400, AndroidHostService.clampAbrBitrateKbps(7_000, lanFloorKbps = 8_400, maxKbps = 14_000))
+        assertEquals(14_000, AndroidHostService.clampAbrBitrateKbps(24_000, lanFloorKbps = 8_400, maxKbps = 14_000))
+        assertEquals(3_500, AndroidHostService.clampAbrBitrateKbps(3_500, lanFloorKbps = 8_400, maxKbps = 14_000))
+        assertEquals(6_000, AndroidHostService.clampAbrBitrateKbps(5_000, lanFloorKbps = 6_000, maxKbps = 10_000))
+    }
+
+    @Test
+    fun wifiLinkBudgetAdaptsToBandAndPhySpeed() {
+        // 2.4 GHz 58 Mbps (Galaxy A73 active 2.4G link) -> 12 Mbps start, 14 Mbps cap, 8.4 Mbps floor
+        val b24Good = AndroidHostService.computeWifiLinkBudget(frequencyMhz = 2437, linkSpeedMbps = 58, isWifi = true)
+        assertEquals(12_000, b24Good.defaultBitrateKbps)
+        assertEquals(14_000, b24Good.maxBitrateKbps)
+        assertEquals(8_400, b24Good.lanFloorKbps)
+        assertEquals(12_000, AndroidHostService.resolveInitialBitrateKbps(24_000, b24Good))
+        assertEquals(9_000, AndroidHostService.resolveInitialBitrateKbps(9_000, b24Good))
+
+        // 2.4 GHz 39 Mbps (weak PHY <= 45 Mbps) -> 8 Mbps start, 10 Mbps cap, 6 Mbps floor
+        val b24Weak = AndroidHostService.computeWifiLinkBudget(frequencyMhz = 2437, linkSpeedMbps = 39, isWifi = true)
+        assertEquals(8_000, b24Weak.defaultBitrateKbps)
+        assertEquals(10_000, b24Weak.maxBitrateKbps)
+        assertEquals(6_000, b24Weak.lanFloorKbps)
+        assertEquals(8_000, AndroidHostService.resolveInitialBitrateKbps(24_000, b24Weak))
+
+        // 5 GHz 150 Mbps (moderate PHY 91..250 Mbps) -> 18 Mbps start, 24 Mbps cap, 10 Mbps floor
+        val b5Mod = AndroidHostService.computeWifiLinkBudget(frequencyMhz = 5180, linkSpeedMbps = 150, isWifi = true)
+        assertEquals(18_000, b5Mod.defaultBitrateKbps)
+        assertEquals(24_000, b5Mod.maxBitrateKbps)
+        assertEquals(10_000, b5Mod.lanFloorKbps)
+        assertEquals(18_000, AndroidHostService.resolveInitialBitrateKbps(24_000, b5Mod))
+
+        // 5 GHz 866 Mbps (strong PHY > 250 Mbps) -> full 24 Mbps start, 36 Mbps cap, 10 Mbps floor
+        val b5Strong = AndroidHostService.computeWifiLinkBudget(frequencyMhz = 5180, linkSpeedMbps = 866, isWifi = true)
+        assertEquals(24_000, b5Strong.defaultBitrateKbps)
+        assertEquals(36_000, b5Strong.maxBitrateKbps)
+        assertEquals(10_000, b5Strong.lanFloorKbps)
+        assertEquals(24_000, AndroidHostService.resolveInitialBitrateKbps(24_000, b5Strong))
+        assertEquals(32_000, AndroidHostService.resolveInitialBitrateKbps(32_000, b5Strong))
+
+        // Null / unknown / Ethernet -> full 24 Mbps start, 36 Mbps cap, 10 Mbps floor
+        val bUnknown = AndroidHostService.computeWifiLinkBudget(frequencyMhz = 0, linkSpeedMbps = 0, isWifi = false)
+        assertEquals(24_000, bUnknown.defaultBitrateKbps)
+        assertEquals(36_000, bUnknown.maxBitrateKbps)
+        assertEquals(10_000, bUnknown.lanFloorKbps)
+        val bWifiUnknown = AndroidHostService.computeWifiLinkBudget(frequencyMhz = 0, linkSpeedMbps = 0, isWifi = true)
+        assertEquals(24_000, bWifiUnknown.defaultBitrateKbps)
+        assertEquals(36_000, bWifiUnknown.maxBitrateKbps)
+    }
+
+    @Test
+    fun shutdownDaemonSendsHelloAndC2sShutdown() {
+        val secret = ByteArray(32) { (it * 3 + 9).toByte() }
+        val ss = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val sawShutdown = AtomicBoolean(false)
+        val sawProbeFlag = AtomicBoolean(true)
+        val serverThread = Thread {
+            try {
+                ss.accept().use { sock ->
+                    val inp = sock.getInputStream()
+                    val out = sock.getOutputStream()
+                    val hello = ShellProtocol.decodeHello(ShellProtocol.readFrame(inp)!!.payload)
+                    assertArrayEquals(secret, hello.secret)
+                    sawProbeFlag.set((hello.flags and ShellProtocol.HELLO_FLAG_PROBE_ONLY) != 0)
+                    val ack = ShellProtocol.HelloAckMsg(1, 36, 0, 1080, 2400, 0, true, false, false, 120, "SM-A736B")
+                    ShellProtocol.writeFrame(out, ShellProtocol.S2C_HELLO_ACK, ShellProtocol.encodeHelloAck(ack))
+                    val cmd = ShellProtocol.readFrame(inp)
+                    if (cmd?.msgType == ShellProtocol.C2S_SHUTDOWN) {
+                        sawShutdown.set(true)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val client = ShellDaemonClient(ipcHost = "127.0.0.1", ipcPort = ss.localPort)
+            assertTrue(client.shutdownDaemon(secret))
+            serverThread.join(1_000L)
+            assertFalse("C2S_SHUTDOWN must use full session hello (not probeOnly)", sawProbeFlag.get())
+            assertTrue("Server received C2S_SHUTDOWN", sawShutdown.get())
+        } finally {
+            runCatching { ss.close() }
         }
     }
 }

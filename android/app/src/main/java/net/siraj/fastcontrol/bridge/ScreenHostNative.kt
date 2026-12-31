@@ -121,6 +121,9 @@ object ScreenHostNative {
     external fun nativeHostSetActiveCodec(handle: Long, codec: Int)
 
     @JvmStatic
+    external fun nativeHostSetMaxBitrateKbps(handle: Long, maxBitrateKbps: Int)
+
+    @JvmStatic
     external fun nativeHostUpdatePerf(
         handle: Long,
         captureEncodeUs: Int,

@@ -135,6 +135,7 @@ size_t md_transport_host_list_devices(const MdTransport *tr,
                                       size_t max_devices);
 void md_transport_host_set_video_active(MdTransport *tr, bool active);
 void md_transport_host_set_active_codec(MdTransport *tr, MdVideoCodec codec);
+void md_transport_set_host_max_kbps(MdTransport *tr, uint32_t max_kbps);
 
 /* Client transport lifecycle. */
 MdStatus md_transport_client_create(const MdClientTransportConfig *cfg, MdTransport **out_tr);

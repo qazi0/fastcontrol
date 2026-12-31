@@ -547,8 +547,8 @@ class Conn {
       this.send({ op: "projects", provider: p });
     }
   }
-  pause() {this.paused=true;this.attempt=(this.attempt || 0)+1;this.rememberSeen();this.dropSockets();}
-  close() {this.dead=true;this.attempt=(this.attempt || 0)+1;this.dropSockets();}
+  pause() {this.paused=true;this.attempt=(this.attempt || 0)+1;if(typeof cancelPendingEventToastsForServer==="function")cancelPendingEventToastsForServer(this.s?.id);this.rememberSeen();this.dropSockets();}
+  close() {this.dead=true;this.attempt=(this.attempt || 0)+1;if(typeof cancelPendingEventToastsForServer==="function")cancelPendingEventToastsForServer(this.s?.id);this.dropSockets();}
   setState(st) {this.state=st; scheduleRender();refreshComputerStatus(this);}
   send(m) { if (this.ws && this.ws.readyState === 1) { this.ws.send(JSON.stringify({ provider: S.provider === "all" ? "codex" : S.provider, ...m })); return true; } return false; }
   call(m, timeout = 30000) {
@@ -567,6 +567,13 @@ class Conn {
         cached.groups = m.groups || [];
         store.set("groups:" + this.s.id + ":" + provider, cached.groups);
         cached.threads = m.threads || [];
+        if (pendingEventToasts.size > 0) {
+          for (const th of cached.threads) {
+            if (th && th.id && (th.running || th.attention || th.swarmActive)) {
+              cancelPendingEventToast(provider, th.id);
+            }
+          }
+        }
         const persist = [...cached.threads.filter((t) => !t.subagent && t.origin !== "cli"), ...cached.threads.filter((t) => !t.subagent && t.origin === "cli")].slice(0, 200);
         store.set("threads:" + this.s.id + ":" + provider, persist);
         if (this.pendingHomeSync?.size) {
@@ -662,9 +669,18 @@ class Conn {
         mark("thread:" + m.meta.mode);
         if(S.firstSnapshot && !m.more)S.stick=!S.sheet;
         S.firstSnapshot=false;S.meta = m.meta; S.turns = m.turns; renderThread(m.more);
+        if (m.meta && (m.meta.running || (Array.isArray(m.meta.requests) && m.meta.requests.length > 0))) {
+          cancelPendingEventToast(provider, m.id);
+        }
         syncNativeWatchServers();
       } break;
-      case "meta": if (here) { S.meta = m.meta; renderMeta(); syncNativeWatchServers(); } break;
+      case "meta": if (here) {
+        S.meta = m.meta; renderMeta();
+        if (m.meta && (m.meta.running || (Array.isArray(m.meta.requests) && m.meta.requests.length > 0))) {
+          cancelPendingEventToast(provider, m.id);
+        }
+        syncNativeWatchServers();
+      } break;
       case "turn":
         if (!here) break;
         { const i = S.turns.findIndex((t) => t.key === m.turn.key); if (i >= 0) S.turns[i] = m.turn; else S.turns.push(m.turn); }
@@ -863,13 +879,111 @@ window.onNearbyComputersChanged = () => {
 window.addEventListener("online", () => handleNetworkChange({ reason: "available", online: true }));
 
 function onEvent(c, e) {
-  if (e.kind === "started") return;
+  if (!e || !c || c.dead || c.paused) return;
+  const provider = e.provider || "codex";
+  const id = e.id || "";
+  if (e.kind === "started") {
+    cancelPendingEventToast(provider, id);
+    return;
+  }
+  if (e.kind === "attention") {
+    cancelPendingEventToast(provider, id);
+  }
   if (!shouldNotifyEvent(e.kind)) return;
-  if (S.provider === (e.provider || "codex") && S.view === "thread" && S.id === e.id && document.visibilityState === "visible") return;
+  if (isViewingEventSession(provider, id)) return;
+  const registeredConn = !!(c.s?.id && conns.get(c.s.id) === c);
+  if (e.kind === "completed") {
+    if (isEventSessionStillActive(c?.s?.id, provider, id)) return;
+    const key = eventSessionKey(provider, id);
+    cancelPendingEventToast(provider, id);
+    if (typeof setTimeout !== "function") {
+      deliverEventToast(c, e, provider, id, registeredConn);
+      return;
+    }
+    const timer = setTimeout(() => {
+      pendingEventToasts.delete(key);
+      deliverEventToast(c, e, provider, id, registeredConn);
+    }, EVENT_COMPLETE_HOLD_MS);
+    pendingEventToasts.set(key, { timer, kind: e.kind, serverId: c?.s?.id || "" });
+    return;
+  }
+  deliverEventToast(c, e, provider, id, registeredConn);
+}
+
+const EVENT_COMPLETE_HOLD_MS = 2000;
+const EVENT_TOAST_COOLDOWN_MS = 20000;
+const pendingEventToasts = new Map();
+const recentEventToasts = new Map();
+
+function eventSessionKey(provider, id) {
+  return `${String(provider || "codex")}:${String(id || "")}`;
+}
+
+function cancelPendingEventToast(provider, id) {
+  const key = eventSessionKey(provider, id);
+  const pending = pendingEventToasts.get(key);
+  if (!pending) return;
+  if (typeof clearTimeout === "function") clearTimeout(pending.timer);
+  pendingEventToasts.delete(key);
+}
+
+function cancelPendingEventToastsForServer(serverId) {
+  if (!serverId) return;
+  for (const [key, pending] of [...pendingEventToasts.entries()]) {
+    if (pending.serverId === serverId) {
+      if (typeof clearTimeout === "function") clearTimeout(pending.timer);
+      pendingEventToasts.delete(key);
+    }
+  }
+}
+
+function isViewingEventSession(provider, id) {
+  if (!id || document.visibilityState !== "visible") return false;
+  if (S.view !== "thread" && S.view !== "swarm") return false;
+  if (S.id !== id) return false;
+  return S.provider === "all" || S.provider === provider;
+}
+
+function isEventSessionStillActive(serverId, provider, id) {
+  if (!id) return false;
+  if (S.sid === serverId && S.id === id && S.meta && (S.provider === provider || S.provider === "all")) {
+    if (S.meta.running || (Array.isArray(S.meta.requests) && S.meta.requests.length > 0)) return true;
+  }
+  const c = conns.get(serverId);
+  if (!c) return false;
+  const provList = c.byProvider?.[provider]?.threads;
+  if (Array.isArray(provList)) {
+    const match = provList.find((t) => t && t.id === id);
+    if (match) return !!(match.running || match.attention || match.swarmActive);
+  }
+  if (Array.isArray(c.threads)) {
+    const match = c.threads.find((t) => t && t.id === id && (t.provider || S.provider || "codex") === provider);
+    if (match) return !!(match.running || match.attention || match.swarmActive);
+  }
+  return false;
+}
+
+function deliverEventToast(c, e, provider, id, requireRegisteredConn = false) {
+  if (!c || c.dead || c.paused) return;
+  if (c.s?.id && (requireRegisteredConn || conns.size > 0) && conns.get(c.s.id) !== c) return;
+  if (!shouldNotifyEvent(e.kind)) return;
+  if (isViewingEventSession(provider, id)) return;
+  if (e.kind === "completed" && isEventSessionStillActive(c?.s?.id, provider, id)) return;
+  const dedupKey = `${provider}:${id}:${e.kind}`;
+  const now = Date.now();
+  if (recentEventToasts.size > 200) {
+    for (const [k, ts] of recentEventToasts) {
+      if (now - ts >= EVENT_TOAST_COOLDOWN_MS) recentEventToasts.delete(k);
+    }
+  }
+  const prevAt = recentEventToasts.get(dedupKey) || 0;
+  if (now - prevAt < EVENT_TOAST_COOLDOWN_MS) return;
+  recentEventToasts.set(dedupKey, now);
+
   const label = { completed: "Finished", failed: "Failed", attention: "Needs You" }[e.kind] || "";
   const rawTitle = typeof cleanThreadText === "function" ? (cleanThreadText(e.title) || e.title || "") : (e.title || "");
   const titleText = typeof stripInlineMarkdown === "function" ? stripInlineMarkdown(rawTitle) : rawTitle;
-  toast(`${label}: ${titleText}`, () => { selectProvider(e.provider || "codex",false);openThread(c.s.id, e.id, true); });
+  toast(`${label}: ${titleText}`, () => { selectProvider(provider, false); openThread(c.s.id, id, true); });
   if (!Native && typeof Notification === "function" && Notification.permission === "granted" && document.visibilityState !== "visible") {
     try { new Notification(label || "fastcontrol", { body: titleText }); } catch {}
   }
@@ -5252,7 +5366,7 @@ const SHEETS = {
           })()
         : "";
 
-      const rawVer = String((typeof Native?.appVersion === "function" ? Native.appVersion() : "") || "0.8.2").trim() || "0.8.2";
+      const rawVer = String((typeof Native?.appVersion === "function" ? Native.appVersion() : "") || "0.8.3").trim() || "0.8.3";
       const appVer = /^v/i.test(rawVer) ? "v" + rawVer.slice(1) : "v" + rawVer;
       const githubSVG = '<svg class="agent-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>';
       const aboutHTML = `<h3>About</h3>` +

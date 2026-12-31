@@ -1081,12 +1081,65 @@ MdStatus fc_mac_viewer_session_connect(FcMacViewerSession *sess) {
     size_t path_count = 0u;
     bool base_is_loopback = false;
     std::string base_host_str;
+    std::string base_scheme_str = "https";
+    uint16_t base_http_port = 8787u;
     @autoreleasepool {
         NSURL *bu = [NSURL URLWithString:[NSString stringWithUTF8String:base_clean.c_str()]];
         NSString *bhost = bu.host;
         if (bhost.length > 0) {
             base_host_str = bhost.UTF8String;
             base_is_loopback = is_loopback_host_str(base_host_str.c_str());
+        }
+        if (bu.scheme.length > 0) {
+            base_scheme_str = bu.scheme.lowercaseString.UTF8String;
+        }
+        if (bu.port != nil && bu.port.intValue > 0 && bu.port.intValue <= 65535) {
+            base_http_port = (uint16_t)bu.port.intValue;
+        } else {
+            base_http_port = (base_scheme_str == "http") ? 80u : 443u;
+        }
+    }
+
+    /* Record any Tailscale IPv4 endpoints advertised by the host so paired Macs auto-persist
+     * off-LAN Tailscale failover URLs into server.alts and SPKI pin index. Strictly require
+     * literal CGNAT 100.64.0.0/10 IPv4 and HTTPS scheme parity when TLS pinning is active. */
+    std::vector<std::string> discovered_ts_urls;
+    bool pin_requires_https = (sess->cfg.tls_pin[0] != '\0');
+    if (v_eps && yyjson_is_arr(v_eps) && sess->cfg.server_id[0] != '\0' &&
+        (!pin_requires_https || base_scheme_str == "https")) {
+        size_t idx = 0u, max_i = 0u;
+        yyjson_val *item = NULL;
+        yyjson_arr_foreach(v_eps, idx, max_i, item) {
+            if (!yyjson_is_obj(item)) continue;
+            yyjson_val *vh = yyjson_obj_get(item, "host");
+            if (!vh || !yyjson_is_str(vh)) continue;
+            const char *hstr = yyjson_get_str(vh);
+            struct in_addr ts_v4;
+            if (inet_pton(AF_INET, hstr, &ts_v4) == 1 && is_tailscale_ip_str(hstr)) {
+                char ubuf[128];
+                std::snprintf(ubuf, sizeof(ubuf), "%s://%s:%u",
+                              base_scheme_str.c_str(), hstr, (unsigned)base_http_port);
+                std::string ustr(ubuf);
+                if (std::find(discovered_ts_urls.begin(), discovered_ts_urls.end(), ustr) ==
+                    discovered_ts_urls.end()) {
+                    discovered_ts_urls.push_back(ustr);
+                }
+            }
+        }
+    }
+    if (!discovered_ts_urls.empty()) {
+        @autoreleasepool {
+            NSString *sid = [NSString stringWithUTF8String:sess->cfg.server_id];
+            NSMutableArray<NSString *> *urlArr = [NSMutableArray arrayWithCapacity:discovered_ts_urls.size()];
+            for (const std::string &u : discovered_ts_urls) {
+                [urlArr addObject:[NSString stringWithUTF8String:u.c_str()]];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:@"FcViewerDiscoveredEndpointNotification"
+                                  object:nil
+                                userInfo:@{ @"serverId" : sid, @"urls" : urlArr }];
+            });
         }
     }
 
@@ -2141,6 +2194,20 @@ enum FcViewerResMode : NSInteger {
 
 @class FcScreenViewerController;
 
+static const CGFloat kFcAndroidHeaderH = 48.0;
+static const CGFloat kFcAndroidDockH   = 52.0;
+static const CGFloat kFcAndroidChromeH = 100.0;
+
+@interface FcDraggableHeaderView : NSView
+@end
+
+@implementation FcDraggableHeaderView
+- (BOOL)mouseDownCanMoveWindow { return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    [self.window performWindowDragWithEvent:event];
+}
+@end
+
 @interface FcRemoteCanvasView : NSView
 @property(nonatomic, weak) FcScreenViewerController *controller;
 @property(nonatomic, strong, readonly) AVSampleBufferDisplayLayer *displayLayer;
@@ -2165,6 +2232,7 @@ enum FcViewerResMode : NSInteger {
     std::atomic<bool> _hasShownFirstFrame;
     std::atomic<uint16_t> _videoW;
     std::atomic<uint16_t> _videoH;
+    std::atomic<uint16_t> _hostMaxFps;
     std::atomic<bool> _closing;
     std::atomic<bool> _isWindowsHost;
     std::atomic<bool> _isAndroidHost;
@@ -2179,6 +2247,10 @@ enum FcViewerResMode : NSInteger {
     NSWindow *_window;
     FcRemoteCanvasView *_canvasView;
     NSView *_toolbarPill;
+    FcDraggableHeaderView *_androidHeaderBar;
+    NSView *_androidHeaderLine;
+    NSView *_androidDockBar;
+    NSView *_androidDockLine;
     NSView *_statusDot;
     NSTextField *_hostLabel;
     NSTextField *_statsLabel;
@@ -2199,6 +2271,7 @@ enum FcViewerResMode : NSInteger {
     NSTimer *_hideBarTimer;
     NSTimer *_resizeTimer;
     BOOL _toolbarVisible;
+    BOOL _keepOnTop;
     BOOL _cursorHidden;
     BOOL _hasClientCursor;
     BOOL _remoteCursorVisible;
@@ -2217,6 +2290,14 @@ enum FcViewerResMode : NSInteger {
     std::set<uint16_t> _heldKeys;
     uint8_t _heldMouseButtons;
 
+    /* 8 ms scroll coalescing state (main-thread only). */
+    int32_t _scrollPendingDx;
+    int32_t _scrollPendingDy;
+    uint8_t _scrollPendingMods;
+    uint8_t _scrollPendingPhase;
+    BOOL _scrollHasPending;
+    dispatch_source_t _scrollFlushTimer;
+
     CFMachPortRef _eventTap;
     CFRunLoopSourceRef _eventTapSource;
     id _wakeObserver;
@@ -2228,9 +2309,12 @@ enum FcViewerResMode : NSInteger {
 - (instancetype)initWithConfig:(const FcMacViewerConfig *)cfg
                     uiCallback:(FcViewerUiEventFn)cb
                          uiCtx:(void *)ctx;
+- (BOOL)isAndroidHost;
 - (void)openAndConnect;
 - (void)focusWindow;
 - (void)closeViewer;
+- (void)toggleFullScreenSafe;
+- (void)flushPendingScroll;
 - (void)setCursorHighlightEnabled:(BOOL)enabled;
 - (void)setSyncClipboardEnabled:(BOOL)enabled;
 - (void)setStreamAudioEnabled:(BOOL)enabled;
@@ -2428,7 +2512,13 @@ static NSColor *fc_rgb(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     if (event.keyCode == kVK_ANSI_F &&
         (mods & NSEventModifierFlagCommand) &&
         (mods & NSEventModifierFlagControl)) {
-        [self.window toggleFullScreen:nil];
+        [self.controller toggleFullScreenSafe];
+        return YES;
+    }
+    if (event.keyCode == kVK_ANSI_W &&
+        (mods & NSEventModifierFlagCommand) != 0u &&
+        [self.controller isAndroidHost]) {
+        [self.controller closeViewer];
         return YES;
     }
     /* Forward Command shortcuts (Cmd+C, Cmd+V, Cmd+W, Cmd+T, Cmd+Z, etc.) directly to the remote host. */
@@ -2550,17 +2640,11 @@ static void ui_viewer_on_android_state(void *ctx,
                                        uint8_t capture_mode,
                                        bool locked);
 
-static NSButton *make_toolbar_btn(NSString *title, id target, SEL action, BOOL danger) {
-    NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
+static void style_toolbar_btn(NSButton *b, NSString *title, BOOL danger, CGFloat height) {
     b.title = title;
-    b.target = target;
-    b.action = action;
-    b.bordered = NO;
-    b.wantsLayer = YES;
-    b.layer.cornerRadius = 8.0;
     b.layer.backgroundColor = danger ? fc_rgb(184, 50, 61, 0.22).CGColor : fc_rgb(27, 27, 27, 1.0).CGColor;
-    b.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
     NSColor *fg = danger ? fc_rgb(255, 107, 120, 1.0) : fc_rgb(237, 237, 237, 1.0);
+    b.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     b.attributedTitle = [[NSAttributedString alloc] initWithString:title
                                                         attributes:@{
                                                             NSFontAttributeName : b.font,
@@ -2568,25 +2652,37 @@ static NSButton *make_toolbar_btn(NSString *title, id target, SEL action, BOOL d
                                                         }];
     [b sizeToFit];
     NSRect f = b.frame;
-    f.size.width += 20.0;
-    f.size.height = 32.0;
+    f.size.width += 24.0;
+    f.size.height = height;
     b.frame = f;
+}
+
+static NSButton *make_toolbar_btn(NSString *title, id target, SEL action, BOOL danger) {
+    NSButton *b = [[NSButton alloc] initWithFrame:NSZeroRect];
+    b.target = target;
+    b.action = action;
+    b.bordered = NO;
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 8.0;
+    style_toolbar_btn(b, title, danger, 32.0);
     return b;
 }
 
 static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
+    CGFloat curH = (b.frame.size.height >= 32.0) ? b.frame.size.height : 32.0;
     b.title = title;
     b.layer.backgroundColor = active ? fc_rgb(237, 237, 237, 1.0).CGColor : fc_rgb(27, 27, 27, 1.0).CGColor;
     NSColor *fg = active ? fc_rgb(15, 15, 15, 1.0) : fc_rgb(237, 237, 237, 1.0);
+    b.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     b.attributedTitle = [[NSAttributedString alloc] initWithString:title
                                                         attributes:@{
-                                                            NSFontAttributeName : [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium],
+                                                            NSFontAttributeName : b.font,
                                                             NSForegroundColorAttributeName : fg
                                                         }];
     [b sizeToFit];
     NSRect f = b.frame;
-    f.size.width += 20.0;
-    f.size.height = 32.0;
+    f.size.width += 24.0;
+    f.size.height = curH;
     b.frame = f;
 }
 
@@ -2621,6 +2717,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
                       std::memory_order_relaxed);
         _videoH.store(initAndroid ? 2400u : (cfg->target_height ? cfg->target_height : 1080u),
                       std::memory_order_relaxed);
+        _hostMaxFps.store(120u, std::memory_order_relaxed);
         _closing.store(false, std::memory_order_relaxed);
         _isWindowsHost.store(false, std::memory_order_relaxed);
         _isAndroidHost.store(initAndroid, std::memory_order_relaxed);
@@ -2631,6 +2728,13 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         _syncClipboard.store(cfg->sync_clipboard, std::memory_order_relaxed);
         _streamAudio.store(cfg->stream_audio, std::memory_order_relaxed);
         _toolbarVisible = YES;
+        _keepOnTop = initAndroid ? YES : NO;
+        _scrollPendingDx = 0;
+        _scrollPendingDy = 0;
+        _scrollPendingMods = 0u;
+        _scrollPendingPhase = 0u;
+        _scrollHasPending = NO;
+        _scrollFlushTimer = nil;
         _cursorHidden = NO;
         _hasClientCursor = NO;
         _remoteCursorVisible = YES;
@@ -2670,22 +2774,124 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     pthread_mutex_destroy(&_decodeMu);
 }
 
+- (BOOL)isAndroidHost {
+    return _isAndroidHost.load(std::memory_order_relaxed) ? YES : NO;
+}
+
+- (void)applyWindowFloatingPolicy {
+    if (!_window) return;
+    bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
+    BOOL isFS = ((_window.styleMask & NSWindowStyleMaskFullScreen) != 0);
+    if (isAndroid && _keepOnTop && !isFS) {
+        _window.collectionBehavior =
+            NSWindowCollectionBehaviorMoveToActiveSpace | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        _window.level = NSFloatingWindowLevel;
+    } else {
+        _window.level = NSNormalWindowLevel;
+        _window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    }
+    NSButton *cBtn = [_window standardWindowButton:NSWindowCloseButton];
+    NSButton *mBtn = [_window standardWindowButton:NSWindowMiniaturizeButton];
+    NSButton *zBtn = [_window standardWindowButton:NSWindowZoomButton];
+    BOOL hideTraffic = isAndroid ? YES : NO;
+    if (cBtn) cBtn.hidden = hideTraffic;
+    if (mBtn) mBtn.hidden = hideTraffic;
+    if (zBtn) zBtn.hidden = hideTraffic;
+}
+
+- (void)applyChromeContainerMode {
+    if (!_window || !_canvasView) return;
+    bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
+    [self applyWindowFloatingPolicy];
+    if (isAndroid) {
+        [_hideBarTimer invalidate];
+        _hideBarTimer = nil;
+        _toolbarPill.hidden = YES;
+        _androidHeaderBar.hidden = NO;
+        _androidDockBar.hidden = NO;
+
+        if (_statusDot.superview != _androidHeaderBar) [_androidHeaderBar addSubview:_statusDot];
+        if (_hostLabel.superview != _androidHeaderBar) [_androidHeaderBar addSubview:_hostLabel];
+        if (_statsLabel.superview != _androidHeaderBar) [_androidHeaderBar addSubview:_statsLabel];
+        if (_streamMenuBtn.superview != _androidHeaderBar) [_androidHeaderBar addSubview:_streamMenuBtn];
+        if (_disconnectBtn.superview != _androidHeaderBar) [_androidHeaderBar addSubview:_disconnectBtn];
+
+        if (_backBtn.superview != _androidDockBar) [_androidDockBar addSubview:_backBtn];
+        if (_homeBtn.superview != _androidDockBar) [_androidDockBar addSubview:_homeBtn];
+        if (_recentsBtn.superview != _androidDockBar) [_androidDockBar addSubview:_recentsBtn];
+        if (_screenOffBtn.superview != _androidDockBar) [_androidDockBar addSubview:_screenOffBtn];
+        if (_phoneMenuBtn.superview != _androidDockBar) [_androidDockBar addSubview:_phoneMenuBtn];
+
+        style_toolbar_btn(_disconnectBtn, @"Close", YES, 32.0);
+        style_toolbar_btn(_streamMenuBtn, @"Stream", NO, 32.0);
+        style_toolbar_btn(_backBtn, @"Back", NO, 36.0);
+        style_toolbar_btn(_homeBtn, @"Home", NO, 36.0);
+        style_toolbar_btn(_recentsBtn, @"Recents", NO, 36.0);
+        style_toolbar_btn(_phoneMenuBtn, @"Phone", NO, 36.0);
+        NSRect sf = _screenOffBtn.frame;
+        sf.size.height = 36.0;
+        _screenOffBtn.frame = sf;
+        style_toggle_btn(_screenOffBtn, @"Screen Off",
+                         _androidScreenOff.load(std::memory_order_relaxed) ? YES : NO);
+    } else {
+        _androidHeaderBar.hidden = YES;
+        _androidDockBar.hidden = YES;
+        _toolbarPill.hidden = NO;
+
+        if (_statusDot.superview != _toolbarPill) [_toolbarPill addSubview:_statusDot];
+        if (_hostLabel.superview != _toolbarPill) [_toolbarPill addSubview:_hostLabel];
+        if (_statsLabel.superview != _toolbarPill) [_toolbarPill addSubview:_statsLabel];
+        if (_streamMenuBtn.superview != _toolbarPill) [_toolbarPill addSubview:_streamMenuBtn];
+        if (_disconnectBtn.superview != _toolbarPill) [_toolbarPill addSubview:_disconnectBtn];
+        style_toolbar_btn(_disconnectBtn, @"Disconnect", YES, 32.0);
+    }
+}
+
 - (void)buildWindow {
     NSScreen *scr = [NSScreen mainScreen];
     NSRect vis = scr ? scr.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
     CGFloat w = 0.0;
     CGFloat h = 0.0;
+    NSRect frame = NSZeroRect;
     if (isAndroid) {
-        h = std::min((CGFloat)860.0, vis.size.height * 0.88);
-        w = std::max((CGFloat)440.0, std::min((CGFloat)480.0, std::round(h * (1080.0 / 2400.0)) + 24.0));
+        double aspect = 1080.0 / 2400.0;
+        CGFloat maxVidH = std::min((CGFloat)760.0, vis.size.height * 0.88 - kFcAndroidChromeH);
+        CGFloat vidW = std::round(maxVidH * aspect);
+        w = std::max((CGFloat)392.0, vidW);
+        CGFloat vidH = std::min(maxVidH, std::round(w / aspect));
+        h = std::min(vis.size.height * 0.90, vidH + kFcAndroidChromeH);
+
+        /* Position phone sidekick cleanly beside the main FastControl window when space allows
+         * instead of burying it dead-center behind _mainWindow. */
+        CGFloat ox = vis.origin.x + vis.size.width - w - 16.0;
+        CGFloat oy = vis.origin.y + std::round((vis.size.height - h) * 0.5);
+        for (NSWindow *aw in [NSApp windows]) {
+            if (!aw.isVisible || aw.delegate == (id<NSWindowDelegate>)self) continue;
+            if ([aw.title isEqualToString:@"FastControl"]) {
+                CGFloat rightX = NSMaxX(aw.frame) + 16.0;
+                CGFloat leftX = aw.frame.origin.x - w - 16.0;
+                if (rightX + w <= NSMaxX(vis)) {
+                    ox = rightX;
+                } else if (leftX >= vis.origin.x) {
+                    ox = leftX;
+                }
+                oy = std::max(vis.origin.y + 8.0,
+                              std::min(NSMaxY(vis) - h - 8.0,
+                                       NSMidY(aw.frame) - h * 0.5));
+                break;
+            }
+        }
+        frame = NSMakeRect(std::max(vis.origin.x, std::min(NSMaxX(vis) - w, ox)),
+                           std::max(vis.origin.y, std::min(NSMaxY(vis) - h, oy)),
+                           w, h);
     } else {
         w = std::min((CGFloat)1440.0, vis.size.width * 0.90);
         h = std::min((CGFloat)900.0, vis.size.height * 0.90);
+        frame = NSMakeRect(vis.origin.x + (vis.size.width - w) * 0.5,
+                           vis.origin.y + (vis.size.height - h) * 0.5,
+                           w, h);
     }
-    NSRect frame = NSMakeRect(vis.origin.x + (vis.size.width - w) * 0.5,
-                              vis.origin.y + (vis.size.height - h) * 0.5,
-                              w, h);
 
     NSWindowStyleMask mask = NSWindowStyleMaskTitled |
                              NSWindowStyleMaskClosable |
@@ -2699,18 +2905,17 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _window.releasedWhenClosed = NO;
     _window.delegate = self;
     _window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    _window.backgroundColor = NSColor.blackColor;
+    _window.backgroundColor = isAndroid ? fc_rgb(10, 10, 10, 1.0) : NSColor.blackColor;
     _window.titleVisibility = NSWindowTitleHidden;
     _window.titlebarAppearsTransparent = YES;
-    _window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
-    _window.minSize = isAndroid ? NSMakeSize(360, 480) : NSMakeSize(640, 400);
+    _window.minSize = isAndroid ? NSMakeSize(360, 560) : NSMakeSize(640, 400);
     _window.acceptsMouseMovedEvents = YES;
     _window.title = [NSString stringWithFormat:@"%s - Live Screen",
                      _cfg.host_name[0] ? _cfg.host_name : "FastControl"];
 
     NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
     root.wantsLayer = YES;
-    root.layer.backgroundColor = NSColor.blackColor.CGColor;
+    root.layer.backgroundColor = (isAndroid ? fc_rgb(10, 10, 10, 1.0) : NSColor.blackColor).CGColor;
     _window.contentView = root;
 
     _canvasView = [[FcRemoteCanvasView alloc] initWithFrame:root.bounds];
@@ -2723,15 +2928,40 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _centerStatusLabel.textColor = fc_rgb(237, 237, 237, 0.9);
     _centerStatusLabel.alignment = NSTextAlignmentCenter;
     _centerStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [root addSubview:_centerStatusLabel];
+    [_canvasView addSubview:_centerStatusLabel];
 
-    /* DESIGN.md floating top pill toolbar: #131313 fill, 1px #1f1f1f hairline, 12px radius, 44px height. */
+    /* External Android top header bar (48 px, #131313 surface, 1 px #1f1f1f bottom hairline, draggable). */
+    _androidHeaderBar = [[FcDraggableHeaderView alloc] initWithFrame:NSMakeRect(0, h - kFcAndroidHeaderH, w, kFcAndroidHeaderH)];
+    _androidHeaderBar.wantsLayer = YES;
+    _androidHeaderBar.layer.backgroundColor = fc_rgb(19, 19, 19, 1.0).CGColor;
+    _androidHeaderBar.hidden = !isAndroid;
+    [root addSubview:_androidHeaderBar];
+
+    _androidHeaderLine = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, 1.0)];
+    _androidHeaderLine.wantsLayer = YES;
+    _androidHeaderLine.layer.backgroundColor = fc_rgb(31, 31, 31, 1.0).CGColor;
+    [_androidHeaderBar addSubview:_androidHeaderLine];
+
+    /* External Android bottom control dock (52 px, #131313 surface, 1 px #1f1f1f top hairline). */
+    _androidDockBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, kFcAndroidDockH)];
+    _androidDockBar.wantsLayer = YES;
+    _androidDockBar.layer.backgroundColor = fc_rgb(19, 19, 19, 1.0).CGColor;
+    _androidDockBar.hidden = !isAndroid;
+    [root addSubview:_androidDockBar];
+
+    _androidDockLine = [[NSView alloc] initWithFrame:NSMakeRect(0, kFcAndroidDockH - 1.0, w, 1.0)];
+    _androidDockLine.wantsLayer = YES;
+    _androidDockLine.layer.backgroundColor = fc_rgb(31, 31, 31, 1.0).CGColor;
+    [_androidDockBar addSubview:_androidDockLine];
+
+    /* Desktop floating top pill toolbar: #131313 fill, 1px #1f1f1f hairline, 12px radius, 44px height. */
     _toolbarPill = [[NSView alloc] initWithFrame:NSMakeRect(0, h - 56, 720, 44)];
     _toolbarPill.wantsLayer = YES;
     _toolbarPill.layer.backgroundColor = fc_rgb(19, 19, 19, 0.96).CGColor;
     _toolbarPill.layer.borderColor = fc_rgb(31, 31, 31, 1.0).CGColor;
     _toolbarPill.layer.borderWidth = 1.0;
     _toolbarPill.layer.cornerRadius = 12.0;
+    _toolbarPill.hidden = isAndroid;
     [root addSubview:_toolbarPill];
 
     _statusDot = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 8, 8)];
@@ -2743,37 +2973,34 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _hostLabel = [NSTextField labelWithString:[NSString stringWithUTF8String:_cfg.host_name[0] ? _cfg.host_name : "Computer"]];
     _hostLabel.font = [NSFont systemFontOfSize:14.0 weight:NSFontWeightBold];
     _hostLabel.textColor = fc_rgb(237, 237, 237, 1.0);
+    _hostLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [_toolbarPill addSubview:_hostLabel];
 
     _statsLabel = [NSTextField labelWithString:@"Connecting"];
     _statsLabel.font = [NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightRegular];
     _statsLabel.textColor = fc_rgb(161, 161, 161, 1.0);
+    _statsLabel.lineBreakMode = NSLineBreakByClipping;
     [_toolbarPill addSubview:_statsLabel];
 
     _backBtn = make_toolbar_btn(@"Back", self, @selector(onAndroidBack:), NO);
     _backBtn.toolTip = @"Android Back";
-    _backBtn.hidden = !isAndroid;
     [_toolbarPill addSubview:_backBtn];
 
     _homeBtn = make_toolbar_btn(@"Home", self, @selector(onAndroidHome:), NO);
     _homeBtn.toolTip = @"Android Home";
-    _homeBtn.hidden = !isAndroid;
     [_toolbarPill addSubview:_homeBtn];
 
     _recentsBtn = make_toolbar_btn(@"Recents", self, @selector(onAndroidRecents:), NO);
     _recentsBtn.toolTip = @"Android Recents";
-    _recentsBtn.hidden = !isAndroid;
     [_toolbarPill addSubview:_recentsBtn];
 
     _screenOffBtn = make_toolbar_btn(@"Screen Off", self, @selector(onAndroidToggleScreenOff:), NO);
     style_toggle_btn(_screenOffBtn, @"Screen Off", NO);
     _screenOffBtn.toolTip = @"Turn Off Phone Display While Streaming";
-    _screenOffBtn.hidden = !isAndroid;
     [_toolbarPill addSubview:_screenOffBtn];
 
     _phoneMenuBtn = make_toolbar_btn(@"Phone", self, @selector(onAndroidPhoneMenu:), NO);
     _phoneMenuBtn.toolTip = @"Phone Power, Volume, And Notifications";
-    _phoneMenuBtn.hidden = !isAndroid;
     [_toolbarPill addSubview:_phoneMenuBtn];
 
     _streamMenuBtn = make_toolbar_btn(@"Stream", self, @selector(onStreamMenu:), NO);
@@ -2796,48 +3023,140 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     _fullScreenBtn = make_toolbar_btn(@"Full Screen", self, @selector(onToggleFullScreen:), NO);
     [_toolbarPill addSubview:_fullScreenBtn];
 
-    _disconnectBtn = make_toolbar_btn(@"Disconnect", self, @selector(onDisconnect:), YES);
+    _disconnectBtn = make_toolbar_btn(isAndroid ? @"Close" : @"Disconnect", self, @selector(onDisconnect:), YES);
     [_toolbarPill addSubview:_disconnectBtn];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_centerStatusLabel.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
-        [_centerStatusLabel.centerYAnchor constraintEqualToAnchor:root.centerYAnchor]
+        [_centerStatusLabel.centerXAnchor constraintEqualToAnchor:_canvasView.centerXAnchor],
+        [_centerStatusLabel.centerYAnchor constraintEqualToAnchor:_canvasView.centerYAnchor]
     ]];
 
+    [self applyChromeContainerMode];
     [self layoutToolbar];
 }
 
 - (void)layoutToolbar {
-    if (!_window || !_toolbarPill) return;
+    if (!_window) return;
     NSRect bounds = _window.contentView.bounds;
     bool isAndroid = _isAndroidHost.load(std::memory_order_relaxed);
-    CGFloat availW = std::max((CGFloat)200.0, bounds.size.width - 16.0);
 
     if (isAndroid) {
-        _shortcutBtn.hidden = YES;
-        _swapBtn.hidden = YES;
+        CGFloat w = bounds.size.width;
+        CGFloat h = bounds.size.height;
+        CGFloat canvasH = std::max((CGFloat)1.0, h - kFcAndroidChromeH);
+
+        _androidHeaderBar.frame = NSMakeRect(0.0, h - kFcAndroidHeaderH, w, kFcAndroidHeaderH);
+        _androidHeaderLine.frame = NSMakeRect(0.0, 0.0, w, 1.0);
+        _canvasView.frame = NSMakeRect(0.0, kFcAndroidDockH, w, canvasH);
+        _androidDockBar.frame = NSMakeRect(0.0, 0.0, w, kFcAndroidDockH);
+        _androidDockLine.frame = NSMakeRect(0.0, kFcAndroidDockH - 1.0, w, 1.0);
+
+        /* Band 1: Top Header Bar (48 px, 12 px outer padding, 8 px gaps, Stream + Close on right). */
+        const CGFloat padX = 12.0;
+        const CGFloat gap = 8.0;
+        const CGFloat hdrMidY = kFcAndroidHeaderH * 0.5;
+        [_streamMenuBtn sizeToFit];
+        [_disconnectBtn sizeToFit];
+        CGFloat closeW = std::max((CGFloat)56.0, _disconnectBtn.frame.size.width + 24.0);
+        CGFloat streamW = std::max((CGFloat)64.0, _streamMenuBtn.frame.size.width + 24.0);
+        CGFloat closeX = w - padX - closeW;
+        CGFloat streamX = closeX - gap - streamW;
+        _disconnectBtn.hidden = NO;
+        _streamMenuBtn.hidden = NO;
+        _disconnectBtn.frame = NSMakeRect(closeX, 8.0, closeW, 32.0);
+        _streamMenuBtn.frame = NSMakeRect(streamX, 8.0, streamW, 32.0);
+
+        CGFloat lx = padX;
+        if (!_statusDot.hidden) {
+            _statusDot.frame = NSMakeRect(lx, hdrMidY - 4.0, 8.0, 8.0);
+            lx += 8.0 + gap;
+        }
+        CGFloat leftMaxX = std::max(lx, streamX - padX);
+        [_hostLabel sizeToFit];
+        [_statsLabel sizeToFit];
+        CGFloat rawHostW = _hostLabel.frame.size.width + 2.0;
+        CGFloat rawStatsW = _statsLabel.frame.size.width + 2.0;
+        BOOL showStats = (w >= 420.0) && ((leftMaxX - lx) >= (std::min(rawHostW, (CGFloat)120.0) + gap + rawStatsW));
+        _hostLabel.hidden = NO;
+        _statsLabel.hidden = !showStats;
+        if (showStats) {
+            CGFloat availHostW = std::max((CGFloat)48.0, leftMaxX - lx - gap - rawStatsW);
+            CGFloat hostW = std::min(rawHostW, availHostW);
+            _hostLabel.frame = NSMakeRect(lx, hdrMidY - _hostLabel.frame.size.height * 0.5,
+                                          hostW, _hostLabel.frame.size.height);
+            lx += hostW + gap;
+            _statsLabel.frame = NSMakeRect(lx, hdrMidY - _statsLabel.frame.size.height * 0.5,
+                                           std::max((CGFloat)0.0, leftMaxX - lx),
+                                           _statsLabel.frame.size.height);
+        } else {
+            CGFloat hostW = std::max((CGFloat)0.0, leftMaxX - lx);
+            _hostLabel.frame = NSMakeRect(lx, hdrMidY - _hostLabel.frame.size.height * 0.5,
+                                          hostW, _hostLabel.frame.size.height);
+        }
+
+        /* Band 3: Bottom Android Control Dock (52 px, 12 px outer padding, 8 px gaps, 36 px buttons). */
         _backBtn.hidden = NO;
         _homeBtn.hidden = NO;
         _recentsBtn.hidden = NO;
-        _screenOffBtn.hidden = NO;
         _phoneMenuBtn.hidden = NO;
-        _audioBtn.hidden = NO;
-        _fullScreenBtn.hidden = NO;
-    } else {
-        _backBtn.hidden = YES;
-        _homeBtn.hidden = YES;
-        _recentsBtn.hidden = YES;
-        _screenOffBtn.hidden = YES;
-        _phoneMenuBtn.hidden = YES;
-        _shortcutBtn.hidden = NO;
-        _audioBtn.hidden = NO;
-        _fullScreenBtn.hidden = NO;
+        _screenOffBtn.hidden = NO;
+        _audioBtn.hidden = YES;
+        _fullScreenBtn.hidden = YES;
+        _shortcutBtn.hidden = YES;
+        _swapBtn.hidden = YES;
+
+        NSArray<NSButton *> *leftBtns = @[_backBtn, _homeBtn, _recentsBtn];
+        NSArray<NSButton *> *rightBtns = @[_screenOffBtn, _phoneMenuBtn];
+        auto btnWidth = [](NSButton *b) -> CGFloat {
+            [b sizeToFit];
+            return std::max((CGFloat)48.0, b.frame.size.width + 24.0);
+        };
+        CGFloat bwBack = btnWidth(_backBtn);
+        CGFloat bwHome = btnWidth(_homeBtn);
+        CGFloat bwRecents = btnWidth(_recentsBtn);
+        CGFloat bwScreenOff = btnWidth(_screenOffBtn);
+        CGFloat bwPhone = btnWidth(_phoneMenuBtn);
+
+        CGFloat innerW = std::max((CGFloat)0.0, w - padX * 2.0);
+        CGFloat allFiveW = bwBack + bwHome + bwRecents + bwScreenOff + bwPhone + gap * 4.0;
+        if (allFiveW > innerW) {
+            _screenOffBtn.hidden = YES;
+            bwScreenOff = 0.0;
+        }
+
+        CGFloat dx = padX;
+        CGFloat leftWidths[3] = {bwBack, bwHome, bwRecents};
+        for (NSUInteger i = 0; i < leftBtns.count; ++i) {
+            leftBtns[i].frame = NSMakeRect(dx, 8.0, leftWidths[i], 36.0);
+            dx += leftWidths[i] + gap;
+        }
+
+        CGFloat rx = w - padX - bwPhone;
+        _phoneMenuBtn.frame = NSMakeRect(rx, 8.0, bwPhone, 36.0);
+        if (!_screenOffBtn.hidden) {
+            rx -= gap + bwScreenOff;
+            _screenOffBtn.frame = NSMakeRect(rx, 8.0, bwScreenOff, 36.0);
+        }
+        (void)rightBtns;
+        return;
     }
 
-    NSArray<NSButton *> *btns = isAndroid
-        ? @[_backBtn, _homeBtn, _recentsBtn, _screenOffBtn, _phoneMenuBtn,
-            _streamMenuBtn, _audioBtn, _fullScreenBtn, _disconnectBtn]
-        : @[_streamMenuBtn, _audioBtn, _swapBtn, _shortcutBtn, _fullScreenBtn, _disconnectBtn];
+    if (!_toolbarPill) return;
+    _canvasView.frame = bounds;
+    CGFloat availW = std::max((CGFloat)200.0, bounds.size.width - 16.0);
+
+    _backBtn.hidden = YES;
+    _homeBtn.hidden = YES;
+    _recentsBtn.hidden = YES;
+    _screenOffBtn.hidden = YES;
+    _phoneMenuBtn.hidden = YES;
+    _shortcutBtn.hidden = NO;
+    _audioBtn.hidden = NO;
+    _fullScreenBtn.hidden = NO;
+    _disconnectBtn.hidden = NO;
+    _streamMenuBtn.hidden = NO;
+
+    NSArray<NSButton *> *btns = @[_streamMenuBtn, _audioBtn, _swapBtn, _shortcutBtn, _fullScreenBtn, _disconnectBtn];
 
     /* Pre-measure intrinsic button widths once (idempotent via sizeToFit). */
     std::vector<CGFloat> baseBtnW(btns.count, 0.0);
@@ -2854,11 +3173,11 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     BOOL showStats = YES;
     CGFloat padX = 12.0;
     CGFloat btnGap = 8.0;
-    CGFloat btnPad = 20.0;
+    CGFloat btnPad = 24.0;
 
     auto measureTotal = [&]() -> CGFloat {
         CGFloat w = padX;
-        if (!_statusDot.hidden) w += 14.0;
+        if (!_statusDot.hidden) w += 16.0;
         if (showHost) w += hostW + 12.0;
         if (showStats) w += statsW + 12.0;
         NSUInteger visibleBtns = 0;
@@ -2871,21 +3190,9 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         return w + padX;
     };
 
-    /* Progressively fold lower-priority items into Phone/Stream menus so zero controls ever clip. */
-    if (isAndroid) {
-        if (measureTotal() > availW) showStats = NO;
-        if (measureTotal() > availW) showHost = NO;
-        if (measureTotal() > availW) { padX = 8.0; btnGap = 6.0; btnPad = 12.0; }
-        if (measureTotal() > availW) _fullScreenBtn.hidden = YES;
-        if (measureTotal() > availW) _audioBtn.hidden = YES;
-        if (measureTotal() > availW) _screenOffBtn.hidden = YES;
-        if (measureTotal() > availW) { padX = 6.0; btnGap = 4.0; btnPad = 8.0; }
-        if (measureTotal() > availW) _recentsBtn.hidden = YES;
-    } else {
-        if (measureTotal() > availW) showStats = NO;
-        if (measureTotal() > availW) showHost = NO;
-        if (measureTotal() > availW) { padX = 8.0; btnGap = 6.0; btnPad = 12.0; }
-    }
+    if (measureTotal() > availW) showStats = NO;
+    if (measureTotal() > availW) showHost = NO;
+    if (measureTotal() > availW) { padX = 8.0; btnGap = 8.0; btnPad = 16.0; }
 
     _hostLabel.hidden = !showHost;
     _statsLabel.hidden = !showStats;
@@ -2895,7 +3202,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 
     if (!_statusDot.hidden) {
         _statusDot.frame = NSMakeRect(x, midY - 4.0, 8.0, 8.0);
-        x += 14.0;
+        x += 16.0;
     }
 
     if (showHost) {
@@ -3151,7 +3458,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
             _lastEnqueuedFrameId.store(0u, std::memory_order_relaxed);
             _awaitingKeyframe.store(true, std::memory_order_release);
             CFRelease(sb);
-            [self requestIdrThrottledUs:250000u];
+            [self requestIdrThrottledUs:80000u];
             return;
         }
     }
@@ -3263,24 +3570,23 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     CGFloat contentW = 0.0;
     CGFloat contentH = 0.0;
     if (portrait) {
-        contentH = std::min((CGFloat)860.0, vis.size.height * 0.88);
-        contentW = std::round(contentH * aspect);
-        if (contentW < 440.0) {
-            contentW = 440.0;
-        }
-        if (contentW > vis.size.width * 0.88) {
-            contentW = std::round(vis.size.width * 0.88);
-        }
-        _window.minSize = NSMakeSize(360, 480);
+        CGFloat maxVidH = std::min((CGFloat)780.0, vis.size.height * 0.90 - kFcAndroidChromeH);
+        CGFloat vidW = std::round(maxVidH * aspect);
+        contentW = std::max((CGFloat)392.0, std::min(vis.size.width * 0.88, vidW));
+        CGFloat vidH = std::min(maxVidH, std::round(contentW / aspect));
+        contentH = std::min(vis.size.height * 0.90, vidH + kFcAndroidChromeH);
+        _window.minSize = NSMakeSize(360, 560);
     } else {
-        contentW = std::min((CGFloat)960.0, vis.size.width * 0.84);
-        contentH = std::round(contentW / aspect);
-        if (contentH > vis.size.height * 0.85) {
-            contentH = std::round(vis.size.height * 0.85);
-            contentW = std::round(contentH * aspect);
+        CGFloat maxVidW = std::min((CGFloat)960.0, vis.size.width * 0.84);
+        CGFloat maxVidH = std::min((CGFloat)620.0, vis.size.height * 0.85 - kFcAndroidChromeH);
+        CGFloat vidW = maxVidW;
+        CGFloat vidH = std::round(vidW / aspect);
+        if (vidH > maxVidH) {
+            vidH = maxVidH;
+            vidW = std::round(vidH * aspect);
         }
-        contentW = std::max((CGFloat)480.0, contentW);
-        contentH = std::max((CGFloat)340.0, contentH);
+        contentW = std::max((CGFloat)480.0, vidW);
+        contentH = std::max((CGFloat)340.0, vidH + kFcAndroidChromeH);
         _window.minSize = NSMakeSize(480, 340);
     }
 
@@ -3329,9 +3635,14 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     BOOL isAndroid = [platform.lowercaseString isEqualToString:@"android"];
     if (isAndroid && !_isAndroidHost.exchange(true, std::memory_order_acq_rel)) {
         _swapCmdCtrl.store(true, std::memory_order_release);
+        _keepOnTop = YES;
         _cfg.target_fps = 120u;
         _hasAppliedStreamCfg = NO;
-        if (_window) _window.minSize = NSMakeSize(360, 480);
+        if (_window) {
+            _window.minSize = NSMakeSize(360, 560);
+            _window.backgroundColor = fc_rgb(10, 10, 10, 1.0);
+        }
+        [self applyChromeContainerMode];
         [self layoutToolbar];
         [self applyActiveCursor];
         uint16_t vw = _videoW.load(std::memory_order_relaxed);
@@ -3342,6 +3653,13 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
     }
 
     if ([phase isEqualToString:@"connected"]) {
+        uint16_t hMaxFps = 120u;
+        if (_session) {
+            fc_mac_viewer_session_get_host_info(_session, NULL, 0u, NULL, 0u, &hMaxFps);
+            if (hMaxFps >= 30u && hMaxFps <= 240u) {
+                _hostMaxFps.store(hMaxFps, std::memory_order_relaxed);
+            }
+        }
         _statusDot.hidden = YES;
         _centerStatusLabel.stringValue = @"Waiting For Video Frame";
         [self layoutToolbar];
@@ -3434,13 +3752,18 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
         const char *codecStr = (snap.codec == MD_CODEC_H264) ? "H.264" : "HEVC";
         double fps = (double)snap.fps_x10 / 10.0;
         double rttMs = (double)snap.rtt_us / 1000.0;
-        _statsLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS  %.1f ms  %s  %ux%u",
-                                   fps, rttMs, codecStr, (unsigned)vw, (unsigned)vh];
+        if (_isAndroidHost.load(std::memory_order_relaxed)) {
+            _statsLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS  %.1f ms", fps, rttMs];
+        } else {
+            _statsLabel.stringValue = [NSString stringWithFormat:@"%.0f FPS  %.1f ms  %s  %ux%u",
+                                       fps, rttMs, codecStr, (unsigned)vw, (unsigned)vh];
+        }
         [self layoutToolbar];
     }
 }
 
 - (void)scheduleToolbarAutoHide {
+    if (_isAndroidHost.load(std::memory_order_relaxed)) return;
     [_hideBarTimer invalidate];
     _hideBarTimer = [NSTimer scheduledTimerWithTimeInterval:2.2
                                                      target:self
@@ -3452,6 +3775,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 - (void)onAutoHideToolbar:(NSTimer *)timer {
     (void)timer;
     if (_closing.load(std::memory_order_acquire) || !_window) return;
+    if (_isAndroidHost.load(std::memory_order_relaxed)) return;
     if (!_centerStatusLabel.hidden) return;
     NSPoint mouse = [_window mouseLocationOutsideOfEventStream];
     if (NSPointInRect(mouse, _toolbarPill.frame)) {
@@ -3466,6 +3790,7 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 }
 
 - (void)revealToolbarAutoHide:(BOOL)autoHide {
+    if (_isAndroidHost.load(std::memory_order_relaxed)) return;
     [_hideBarTimer invalidate];
     _hideBarTimer = nil;
     if (!_toolbarVisible) {
@@ -3618,19 +3943,21 @@ static void style_toggle_btn(NSButton *b, NSString *title, BOOL active) {
 - (void)handlePointerPositionInView:(NSPoint)pt {
     if (!_window || !_canvasView) return;
     NSRect bounds = _canvasView.bounds;
-    BOOL nearTop = (pt.y >= bounds.size.height - 8.0);
-    BOOL overToolbar = _toolbarVisible && NSPointInRect(pt, NSInsetRect(_toolbarPill.frame, -8.0, -8.0));
-    if (nearTop) {
-        _pointerInsideVideo = NO;
-        [self revealToolbarAutoHide:YES];
-        [[NSCursor arrowCursor] set];
-        return;
-    }
-    if (overToolbar) {
-        _pointerInsideVideo = NO;
-        [self unhideCursorIfNeeded];
-        [[NSCursor arrowCursor] set];
-        return;
+    if (!_isAndroidHost.load(std::memory_order_relaxed)) {
+        BOOL nearTop = (pt.y >= bounds.size.height - 8.0);
+        BOOL overToolbar = _toolbarVisible && NSPointInRect(pt, NSInsetRect(_toolbarPill.frame, -8.0, -8.0));
+        if (nearTop) {
+            _pointerInsideVideo = NO;
+            [self revealToolbarAutoHide:YES];
+            [[NSCursor arrowCursor] set];
+            return;
+        }
+        if (overToolbar) {
+            _pointerInsideVideo = NO;
+            [self unhideCursorIfNeeded];
+            [[NSCursor arrowCursor] set];
+            return;
+        }
     }
     double rx = 0, ry = 0, rw = 0, rh = 0;
     fc_macos_viewer_compute_video_rect(bounds.size.width, bounds.size.height,
@@ -3656,7 +3983,8 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     if (!_session || _closing.load(std::memory_order_acquire)) return;
     NSPoint pt = [_canvasView convertPoint:event.locationInWindow fromView:nil];
     uint8_t btnMask = fc_mouse_btn_mask(btn);
-    if (_toolbarVisible && NSPointInRect(pt, _toolbarPill.frame)) {
+    if (!_isAndroidHost.load(std::memory_order_relaxed) &&
+        _toolbarVisible && NSPointInRect(pt, _toolbarPill.frame)) {
         if (action == MD_MOUSE_DOWN) {
             return;
         }
@@ -3710,29 +4038,83 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     }
 }
 
-- (void)handleScrollEvent:(NSEvent *)event {
-    if (!_session || _closing.load(std::memory_order_acquire)) return;
+- (void)flushPendingScroll {
+    if (_scrollFlushTimer) {
+        dispatch_source_cancel(_scrollFlushTimer);
+        _scrollFlushTimer = nil;
+    }
+    if (!_scrollHasPending || !_session || _closing.load(std::memory_order_acquire)) {
+        _scrollHasPending = NO;
+        _scrollPendingDx = 0;
+        _scrollPendingDy = 0;
+        return;
+    }
     MdScrollEvent ev;
     std::memset(&ev, 0, sizeof(ev));
-    if (event.hasPreciseScrollingDeltas) {
-        ev.dx_px = (int32_t)std::llround(event.scrollingDeltaX);
-        ev.dy_px = (int32_t)std::llround(event.scrollingDeltaY);
-    } else {
-        ev.dx_px = (int32_t)std::llround(event.scrollingDeltaX * 16.0);
-        ev.dy_px = (int32_t)std::llround(event.scrollingDeltaY * 16.0);
+    ev.dx_px = _scrollPendingDx;
+    ev.dy_px = _scrollPendingDy;
+    ev.modifiers = _scrollPendingMods;
+    ev.phase = _scrollPendingPhase;
+    _scrollHasPending = NO;
+    _scrollPendingDx = 0;
+    _scrollPendingDy = 0;
+    if (ev.dx_px == 0 && ev.dy_px == 0 && ev.phase != 1u && ev.phase != 3u) {
+        return;
     }
-    if (ev.dx_px == 0 && ev.dy_px == 0) return;
+    (void)fc_mac_viewer_session_send_scroll(_session, &ev);
+}
+
+- (void)handleScrollEvent:(NSEvent *)event {
+    if (!_session || _closing.load(std::memory_order_acquire)) return;
+    int32_t dx = 0;
+    int32_t dy = 0;
+    if (event.hasPreciseScrollingDeltas) {
+        dx = (int32_t)std::llround(event.scrollingDeltaX);
+        dy = (int32_t)std::llround(event.scrollingDeltaY);
+    } else {
+        dx = (int32_t)std::llround(event.scrollingDeltaX * 16.0);
+        dy = (int32_t)std::llround(event.scrollingDeltaY * 16.0);
+    }
+    uint8_t phase = 0u;
+    if (event.phase == NSEventPhaseBegan) phase = 1u;
+    else if (event.phase == NSEventPhaseChanged) phase = 2u;
+    else if (event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled) phase = 3u;
+
+    if (dx == 0 && dy == 0 && phase != 1u && phase != 3u) return;
 
     uint16_t unused_kc = 0u;
+    uint8_t mods = 0u;
     fc_macos_viewer_translate_key(0u, ns_modifiers_to_md(event.modifierFlags),
                                   _swapCmdCtrl.load(std::memory_order_relaxed),
-                                  &unused_kc, &ev.modifiers);
-    if (event.phase == NSEventPhaseBegan) ev.phase = 1u;
-    else if (event.phase == NSEventPhaseChanged) ev.phase = 2u;
-    else if (event.phase == NSEventPhaseEnded || event.phase == NSEventPhaseCancelled) ev.phase = 3u;
-    else ev.phase = 0u;
+                                  &unused_kc, &mods);
 
-    (void)fc_mac_viewer_session_send_scroll(_session, &ev);
+    _scrollPendingDx += dx;
+    _scrollPendingDy += dy;
+    _scrollPendingMods = mods;
+    _scrollPendingPhase = phase;
+    _scrollHasPending = YES;
+
+    /* Flush discrete mouse wheel clicks and gesture Began/Ended immediately; coalesce
+     * continuous 60-120 Hz trackpad deltas over 8 ms to prevent reliable control-channel floods. */
+    if (!event.hasPreciseScrollingDeltas || phase == 1u || phase == 3u) {
+        [self flushPendingScroll];
+        return;
+    }
+    if (!_scrollFlushTimer) {
+        __weak FcScreenViewerController *weakSelf = self;
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                         dispatch_get_main_queue());
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_MSEC)),
+                                  DISPATCH_TIME_FOREVER,
+                                  (uint64_t)(1 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(timer, ^{
+            FcScreenViewerController *strong = weakSelf;
+            if (strong) [strong flushPendingScroll];
+        });
+        _scrollFlushTimer = timer;
+        dispatch_resume(timer);
+    }
 }
 
 - (void)handleKeyEvent:(NSEvent *)event isDown:(BOOL)isDown {
@@ -4020,14 +4402,18 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     NSMenuItem *fHdr = [[NSMenuItem alloc] initWithTitle:@"Frame Rate" action:nil keyEquivalent:@""];
     fHdr.enabled = NO;
     [menu addItem:fHdr];
-    uint16_t fpsChoices[2] = {60u, 120u};
-    for (int i = 0; i < 2; ++i) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%u FPS", (unsigned)fpsChoices[i]]
+    std::vector<uint16_t> fpsChoices = {60u, 90u, 120u};
+    uint16_t hMaxFps = _hostMaxFps.load(std::memory_order_relaxed);
+    if (hMaxFps > 120u && hMaxFps <= 240u) {
+        fpsChoices.push_back(hMaxFps);
+    }
+    for (uint16_t fv : fpsChoices) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%u FPS", (unsigned)fv]
                                                     action:@selector(onPickFps:)
                                              keyEquivalent:@""];
         it.target = self;
-        it.tag = (NSInteger)fpsChoices[i];
-        it.state = (_cfg.target_fps == fpsChoices[i]) ? NSControlStateValueOn : NSControlStateValueOff;
+        it.tag = (NSInteger)fv;
+        it.state = (_cfg.target_fps == fv) ? NSControlStateValueOn : NSControlStateValueOff;
         [menu addItem:it];
     }
 
@@ -4044,15 +4430,22 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     h264.state = (_cfg.codec == MD_CODEC_H264) ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:h264];
 
-    if (_audioBtn.hidden || _fullScreenBtn.hidden) {
+    if (isAndroid || _audioBtn.hidden || _fullScreenBtn.hidden) {
         [menu addItem:[NSMenuItem separatorItem]];
-        if (_audioBtn.hidden) {
+        if (isAndroid || _audioBtn.hidden) {
             NSMenuItem *aud = [[NSMenuItem alloc] initWithTitle:@"Audio" action:@selector(onToggleAudio:) keyEquivalent:@""];
             aud.target = self;
             aud.state = _streamAudio.load(std::memory_order_relaxed) ? NSControlStateValueOn : NSControlStateValueOff;
             [menu addItem:aud];
         }
-        if (_fullScreenBtn.hidden) {
+        if (isAndroid) {
+            NSMenuItem *pin = [[NSMenuItem alloc] initWithTitle:@"Keep On Top"
+                                                         action:@selector(onToggleKeepOnTop:)
+                                                  keyEquivalent:@""];
+            pin.target = self;
+            pin.state = _keepOnTop ? NSControlStateValueOn : NSControlStateValueOff;
+            [menu addItem:pin];
+        } else if (_fullScreenBtn.hidden) {
             BOOL isFS = (_window && (_window.styleMask & NSWindowStyleMaskFullScreen) != 0);
             NSMenuItem *fs = [[NSMenuItem alloc] initWithTitle:(isFS ? @"Exit Full Screen" : @"Full Screen")
                                                         action:@selector(onToggleFullScreen:)
@@ -4163,6 +4556,15 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     notif.tag = (NSInteger)MD_ANDROID_ACTION_NOTIFICATIONS;
     [menu addItem:notif];
 
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *aud = [[NSMenuItem alloc] initWithTitle:@"Audio"
+                                                 action:@selector(onToggleAudio:)
+                                          keyEquivalent:@""];
+    aud.target = self;
+    aud.state = _streamAudio.load(std::memory_order_relaxed) ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:aud];
+
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, -4) inView:_phoneMenuBtn];
 }
 
@@ -4210,9 +4612,27 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     else [self removeEventTap];
 }
 
+- (void)onToggleKeepOnTop:(id)sender {
+    (void)sender;
+    _keepOnTop = !_keepOnTop;
+    [self applyWindowFloatingPolicy];
+}
+
+- (void)toggleFullScreenSafe {
+    if (!_window) return;
+    if (_isAndroidHost.load(std::memory_order_relaxed) &&
+        (_window.styleMask & NSWindowStyleMaskFullScreen) == 0 &&
+        _keepOnTop) {
+        /* Switch off FullScreenAuxiliary before entering Full Screen so AppKit never throws. */
+        _window.level = NSNormalWindowLevel;
+        _window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+    }
+    [_window toggleFullScreen:nil];
+}
+
 - (void)onToggleFullScreen:(id)sender {
     (void)sender;
-    [_window toggleFullScreen:nil];
+    [self toggleFullScreenSafe];
 }
 
 - (void)onDisconnect:(id)sender {
@@ -4339,6 +4759,7 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
         return;
     }
     style_toggle_btn(_fullScreenBtn, @"Full Screen", NO);
+    [self applyWindowFloatingPolicy];
     [self layoutToolbar];
 }
 
@@ -4376,6 +4797,13 @@ static inline uint8_t fc_mouse_btn_mask(MdMouseButton btn) {
     [self unhideCursorIfNeeded];
     [[NSCursor arrowCursor] set];
     [self removeEventTap];
+    if (_scrollFlushTimer) {
+        dispatch_source_cancel(_scrollFlushTimer);
+        _scrollFlushTimer = nil;
+    }
+    _scrollHasPending = NO;
+    _scrollPendingDx = 0;
+    _scrollPendingDy = 0;
     [_statsTimer invalidate]; _statsTimer = nil;
     [_hideBarTimer invalidate]; _hideBarTimer = nil;
     [_resizeTimer invalidate]; _resizeTimer = nil;
@@ -4767,6 +5195,26 @@ bool fc_mac_viewer_selftest_perf_guards(void) {
         }
         [layer.sampleBufferRenderer flush];
         if (layer.sampleBufferRenderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+            return false;
+        }
+
+        /* 4. External Android chrome geometry invariants: exact 48 px header + 52 px dock = 100 px,
+         * zero overlap with phone canvas, and clean [0, 65535] coordinate mapping over canvas. */
+        if (kFcAndroidHeaderH != 48.0 || kFcAndroidDockH != 52.0 ||
+            kFcAndroidChromeH != (kFcAndroidHeaderH + kFcAndroidDockH)) {
+            return false;
+        }
+        double rx = 0.0, ry = 0.0, rw = 0.0, rh = 0.0;
+        CGFloat testW = 392.0;
+        CGFloat testH = 870.0;
+        CGFloat canvasH = testH - kFcAndroidChromeH;
+        fc_macos_viewer_compute_video_rect(testW, canvasH, 1080u, 2400u, &rx, &ry, &rw, &rh);
+        if (rw < 300.0 || rh < 700.0 || (ry + rh) > canvasH + 0.5) {
+            return false;
+        }
+        int32_t nx = -1, ny = -1;
+        bool inside = fc_macos_viewer_map_point(rx + rw * 0.5, ry + rh * 0.5, rx, ry, rw, rh, &nx, &ny);
+        if (!inside || nx < 32000 || nx > 33500 || ny < 32000 || ny > 33500) {
             return false;
         }
         return true;

@@ -1,6 +1,7 @@
 package net.siraj.fastcontrol.host.shell
 
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
@@ -14,9 +15,15 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.system.exitProcess
 
 /**
@@ -42,6 +49,7 @@ object ShellHostMain {
     private const val AUTH_TIMEOUT_MS = 2_000
     private const val CONNECT_TIMEOUT_MS = 2_000
     private const val KEYGUARD_POLL_MS = 1_500L
+    private const val SCREEN_OFF_KEEP_AWAKE_MS = 25_000L
     private const val MAX_CONCURRENT_HANDSHAKES = 4
     private const val AUTH_FAIL_BACKOFF_MS = 150L
     // Tight 128 KiB loopback TCP buffers prevent multi-frame FIFO bufferbloat under Wi-Fi stalls.
@@ -512,7 +520,7 @@ object ShellHostMain {
         }
     }
 
-    private fun sendHelloAck(writer: ShellProtocol.FrameWriter, caps: Int) {
+    private fun sendHelloAck(writer: ShellProtocol.FrameWriter, caps: Int): ShellProtocol.DisplayInfoMsg {
         val disp = ShellDisplayControl.snapshotDisplayMsg(0)
         val ack = ShellProtocol.HelloAckMsg(
             daemonVersion = ShellProtocol.PROTOCOL_VERSION,
@@ -528,6 +536,7 @@ object ShellHostMain {
             deviceName = Build.MODEL ?: "Android",
         )
         writer.writeFrame(ShellProtocol.S2C_HELLO_ACK, ShellProtocol.encodeHelloAck(ack))
+        return disp
     }
 
     private class ClientSession(
@@ -538,6 +547,11 @@ object ShellHostMain {
         private val onShutdownRequested: () -> Unit,
     ) {
         private val closed = AtomicBoolean(false)
+        private val pendingBitrateBps = AtomicInteger(0)
+        private val pendingKeyframe = AtomicBoolean(false)
+        private val videoCtrlExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "fc-shell-vctrl").apply { isDaemon = true }
+        }
 
         private val inputController = ShellInputController(
             onClipboardChanged = { text ->
@@ -547,7 +561,7 @@ object ShellHostMain {
                 )
             },
             onDisplayStateChanged = { info ->
-                sendSafe(ShellProtocol.S2C_DISPLAY_INFO, ShellProtocol.encodeDisplayInfo(info))
+                emitDisplayInfo(info)
             },
             onError = { code, msg ->
                 sendSafe(ShellProtocol.S2C_ERROR, ShellProtocol.encodeError(code, msg))
@@ -557,7 +571,7 @@ object ShellHostMain {
         private val videoEncoder = ShellVideoEncoder(
             writer = writer,
             onDisplayInfoChanged = { info ->
-                sendSafe(ShellProtocol.S2C_DISPLAY_INFO, ShellProtocol.encodeDisplayInfo(info))
+                emitDisplayInfo(info)
             },
             onError = { code, msg ->
                 sendSafe(ShellProtocol.S2C_ERROR, ShellProtocol.encodeError(code, msg))
@@ -572,8 +586,11 @@ object ShellHostMain {
         )
 
         @Volatile
+        private var sessionDisplayListener: DisplayListenerHandle? = null
+        @Volatile
         private var stateMonitorThread: Thread? = null
-        private val stateMonitorLock = Object()
+        private val stateMonitorLock = ReentrantLock()
+        private val stateMonitorCond = stateMonitorLock.newCondition()
 
         fun start() {
             val t = Thread({ runSessionLoop() }, "fc-shell-client")
@@ -585,8 +602,13 @@ object ShellHostMain {
             if (!closed.compareAndSet(false, true)) return
             // Restore physical display power immediately before blocking stops/joins.
             ShellDisplayControl.restorePhysicalDisplayPowerIfNeeded()
-            synchronized(stateMonitorLock) { stateMonitorLock.notifyAll() }
+            val dl = sessionDisplayListener
+            sessionDisplayListener = null
+            ShellDisplayControl.unregisterDisplayListener(dl)
+            stateMonitorLock.withLock { stateMonitorCond.signalAll() }
             stateMonitorThread?.interrupt()
+            videoCtrlExecutor.shutdownNow()
+            runCatching { videoCtrlExecutor.awaitTermination(1_000L, TimeUnit.MILLISECONDS) }
             inputController.stopClipboardWatch()
             audioCapturer.stop()
             videoEncoder.stop()
@@ -595,6 +617,29 @@ object ShellHostMain {
             runCatching { socket.shutdownInput() }
             runCatching { socket.close() }
             onClosed(this)
+        }
+
+        private fun emitDisplayInfo(info: ShellProtocol.DisplayInfoMsg) {
+            inputController.updateCachedDisplaySize(info.displayWidth, info.displayHeight)
+            sendSafe(ShellProtocol.S2C_DISPLAY_INFO, ShellProtocol.encodeDisplayInfo(info))
+        }
+
+        private fun submitVideoCtrl(task: () -> Unit) {
+            if (closed.get()) return
+            try {
+                videoCtrlExecutor.execute {
+                    if (closed.get()) return@execute
+                    try {
+                        task()
+                    } catch (t: Throwable) {
+                        if (!closed.get()) {
+                            ShellLog.e("Video control task failed", t)
+                        }
+                    }
+                }
+            } catch (_: RejectedExecutionException) {
+                // Session is closing.
+            }
         }
 
         private fun sendSafe(msgType: Int, payload: ByteArray) {
@@ -608,7 +653,18 @@ object ShellHostMain {
 
         private fun runSessionLoop() {
             try {
-                sendHelloAck(writer, probeCapabilities(inputController))
+                val initialDisp = sendHelloAck(writer, probeCapabilities(inputController))
+                inputController.updateCachedDisplaySize(initialDisp.displayWidth, initialDisp.displayHeight)
+                val mainLooper = Looper.getMainLooper()
+                if (mainLooper != null) {
+                    sessionDisplayListener = ShellDisplayControl.registerDisplayListener(Handler(mainLooper)) { changedId ->
+                        if (changedId == 0 && !closed.get()) {
+                            inputController.invalidateCachedDisplaySize()
+                            val info = ShellDisplayControl.getDisplayInfo(0)
+                            inputController.updateCachedDisplaySize(info.width, info.height)
+                        }
+                    }
+                }
                 inputController.startClipboardWatch()
                 startKeyguardStateWatcher()
 
@@ -632,18 +688,21 @@ object ShellHostMain {
 
         private fun startKeyguardStateWatcher() {
             // Sleeps indefinitely via wait() while video is idle (literal 0% idle CPU),
-            // and checks lock/interactive transitions only while video is actively streaming.
+            // checks lock/interactive transitions while active, and keeps Android from
+            // auto-locking during physical screen-off (POWER_MODE_OFF) viewing.
             val t = Thread({
                 var lastLocked = ShellServices.isKeyguardLocked()
                 var lastInteractive = ShellServices.isScreenInteractive(0)
+                var lastKeepAwakeMs = 0L
                 while (!closed.get()) {
                     try {
-                        synchronized(stateMonitorLock) {
+                        stateMonitorLock.withLock {
                             while (!closed.get() && !videoEncoder.isRunning()) {
-                                stateMonitorLock.wait()
+                                lastKeepAwakeMs = 0L
+                                stateMonitorCond.await()
                             }
                             if (!closed.get()) {
-                                stateMonitorLock.wait(KEYGUARD_POLL_MS)
+                                stateMonitorCond.await(KEYGUARD_POLL_MS, TimeUnit.MILLISECONDS)
                             }
                         }
                     } catch (_: InterruptedException) {
@@ -652,13 +711,19 @@ object ShellHostMain {
                     if (closed.get() || !videoEncoder.isRunning()) continue
                     val locked = ShellServices.isKeyguardLocked()
                     val interactive = ShellServices.isScreenInteractive(0)
+                    if (ShellDisplayControl.isPhysicalScreenOff() && interactive) {
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (lastKeepAwakeMs == 0L || nowMs - lastKeepAwakeMs >= SCREEN_OFF_KEEP_AWAKE_MS) {
+                            ShellServices.userActivity(0, noChangeLights = true)
+                            lastKeepAwakeMs = nowMs
+                        }
+                    } else {
+                        lastKeepAwakeMs = 0L
+                    }
                     if (locked != lastLocked || interactive != lastInteractive) {
                         lastLocked = locked
                         lastInteractive = interactive
-                        sendSafe(
-                            ShellProtocol.S2C_DISPLAY_INFO,
-                            ShellProtocol.encodeDisplayInfo(ShellDisplayControl.snapshotDisplayMsg(0)),
-                        )
+                        emitDisplayInfo(ShellDisplayControl.snapshotDisplayMsg(0))
                     }
                 }
             }, "fc-shell-state")
@@ -676,32 +741,51 @@ object ShellHostMain {
                 }
 
                 ShellProtocol.C2S_GET_DISPLAY_INFO -> {
-                    sendSafe(
-                        ShellProtocol.S2C_DISPLAY_INFO,
-                        ShellProtocol.encodeDisplayInfo(ShellDisplayControl.snapshotDisplayMsg(0)),
-                    )
+                    emitDisplayInfo(ShellDisplayControl.snapshotDisplayMsg(0))
                 }
 
                 ShellProtocol.C2S_VIDEO_START -> {
                     val cfg = ShellProtocol.decodeVideoStart(frame.payload)
-                    videoEncoder.startOrReconfigure(cfg)
-                    synchronized(stateMonitorLock) { stateMonitorLock.notifyAll() }
+                    submitVideoCtrl {
+                        val wantScreenOffOnStart =
+                            (cfg.flags and ShellProtocol.VIDEO_START_FLAG_SCREEN_OFF_ON_START) != 0
+                        if (!wantScreenOffOnStart && !ShellServices.isScreenInteractive(0)) {
+                            ShellLog.i("Auto-waking sleeping display on C2S_VIDEO_START")
+                            inputController.wakeDevice(0)
+                        }
+                        videoEncoder.startOrReconfigure(cfg)
+                        stateMonitorLock.withLock { stateMonitorCond.signalAll() }
+                    }
                 }
 
                 ShellProtocol.C2S_VIDEO_STOP -> {
-                    videoEncoder.stop()
-                    synchronized(stateMonitorLock) { stateMonitorLock.notifyAll() }
-                    sendSafe(
-                        ShellProtocol.S2C_DISPLAY_INFO,
-                        ShellProtocol.encodeDisplayInfo(ShellDisplayControl.snapshotDisplayMsg(0)),
-                    )
+                    submitVideoCtrl {
+                        videoEncoder.stop()
+                        stateMonitorLock.withLock { stateMonitorCond.signalAll() }
+                        emitDisplayInfo(ShellDisplayControl.snapshotDisplayMsg(0))
+                    }
                 }
 
-                ShellProtocol.C2S_VIDEO_KEYFRAME -> videoEncoder.requestKeyframe()
+                ShellProtocol.C2S_VIDEO_KEYFRAME -> {
+                    if (pendingKeyframe.compareAndSet(false, true)) {
+                        submitVideoCtrl {
+                            pendingKeyframe.set(false)
+                            videoEncoder.requestKeyframe()
+                        }
+                    }
+                }
 
                 ShellProtocol.C2S_VIDEO_SET_BITRATE -> {
-                    val bps = ShellProtocol.decodeSetBitrate(frame.payload)
-                    videoEncoder.setBitrate(bps)
+                    val bps = ShellProtocol.decodeSetBitrate(frame.payload).coerceAtLeast(1)
+                    val prevPending = pendingBitrateBps.getAndSet(bps)
+                    if (prevPending == 0) {
+                        submitVideoCtrl {
+                            val latest = pendingBitrateBps.getAndSet(0)
+                            if (latest > 0) {
+                                videoEncoder.setBitrate(latest)
+                            }
+                        }
+                    }
                 }
 
                 ShellProtocol.C2S_AUDIO_START -> {

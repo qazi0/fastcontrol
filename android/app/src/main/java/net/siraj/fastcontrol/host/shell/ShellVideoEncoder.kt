@@ -13,9 +13,12 @@ import android.os.SystemClock
 import android.view.Surface
 import java.io.IOException
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -24,10 +27,10 @@ import kotlin.math.roundToInt
 
 /**
  * Zero-copy hardware `MediaCodec` Surface encoder with:
- * - Hardware `VideoCapabilities` size + frame-rate validation (prevents frame-0 Venus crashes)
+ * - Hardware `VideoCapabilities` size + frame-rate validation (unbounded up to 240 fps with QTI headroom)
  * - Qualcomm Codec2 low-latency tuning (`vendor.qti-ext-enc-low-latency.enable`, `prepend-header`)
- * - Bounded 2-slot async IPC sender dropping stale delta frames under backpressure (zero TCP bufferbloat)
- * - Bitrate update hysteresis and rate-limiting (eliminates `CCodecConfig` / `coded.init-data` storms)
+ * - Bounded 4-slot async IPC sender with drop logging and capture-to-dequeue latency diagnostics
+ * - Bitrate update hysteresis and cooldown on all upward/downward changes (eliminates `CCodecConfig` stalls)
  * - Complete teardown at idle (0% idle CPU)
  */
 internal class ShellVideoEncoder(
@@ -62,6 +65,20 @@ internal class ShellVideoEncoder(
     private var workerThread: Thread? = null
     @Volatile
     private var displayListener: DisplayListenerHandle? = null
+    @Volatile
+    private var lastMirrorTeardownMs: Long = 0L
+
+    private enum class DrainOutcome {
+        PRODUCED_FRAMES,
+        ENDED_WITHOUT_FRAMES,
+        FIRST_FRAME_STALLED,
+    }
+
+    internal enum class WatchdogAction {
+        NONE,
+        NUDGE,
+        RECOVER,
+    }
 
     fun isRunning(): Boolean = running.get()
 
@@ -148,6 +165,7 @@ internal class ShellVideoEncoder(
             if (!shouldApplyBitrateUpdate(lastAppliedBitrateBps, clamped, elapsedMs)) {
                 return
             }
+            val prevApplied = lastAppliedBitrateBps
             try {
                 val params = Bundle().apply {
                     putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
@@ -155,6 +173,7 @@ internal class ShellVideoEncoder(
                 codec.setParameters(params)
                 lastAppliedBitrateBps = clamped
                 lastBitrateUpdateMs = nowMs
+                ShellLog.i("Bitrate updated: ${prevApplied / 1000} -> ${clamped / 1000} kbps (dt=${elapsedMs}ms)")
             } catch (t: Throwable) {
                 ShellLog.w("setBitrate failed: ${t.message}")
             }
@@ -207,6 +226,8 @@ internal class ShellVideoEncoder(
         var lastAttemptEdge = 0
         var lastAttemptFps = 0
         var consecutiveErrors = 0
+        var firstFrameRecoveries = 0
+        var disableRefreshConfig = false
 
         try {
             while (running.get()) {
@@ -215,6 +236,8 @@ internal class ShellVideoEncoder(
                     maxSizeCapOverride = 0
                     maxFpsCapOverride = 0
                     consecutiveErrors = 0
+                    firstFrameRecoveries = 0
+                    disableRefreshConfig = false
                 }
                 val cfg = activeConfig.get() ?: break
                 val dispInfo = ShellDisplayControl.getDisplayInfo(0)
@@ -228,7 +251,8 @@ internal class ShellVideoEncoder(
                     ShellProtocol.CODEC_H264
                 }
                 val mime = if (codecType == ShellProtocol.CODEC_HEVC) MIME_HEVC else MIME_AVC
-                val requestedFps = (if (cfg.targetFps > 0) cfg.targetFps else dispInfo.maxRefreshHz).coerceIn(15, 120)
+                val requestedFps = (if (cfg.targetFps > 0) cfg.targetFps else dispInfo.maxRefreshHz)
+                    .coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
                 val requestedBitrate = (if (cfg.bitrateBps > 0) cfg.bitrateBps else DEFAULT_BITRATE_BPS)
                     .coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
                 val lowLatency = (cfg.flags and ShellProtocol.VIDEO_START_FLAG_LOW_LATENCY) != 0
@@ -306,19 +330,29 @@ internal class ShellVideoEncoder(
                         requestedBitrate.coerceAtMost(max(MIN_BITRATE_BPS, maxHwBps))
                     }.getOrDefault(requestedBitrate)
 
+                    val sinceTeardownMs = SystemClock.elapsedRealtime() - lastMirrorTeardownMs
+                    if (lastMirrorTeardownMs > 0L && sinceTeardownMs in 0L until MIRROR_RECREATE_MIN_GAP_MS) {
+                        SystemClock.sleep(MIRROR_RECREATE_MIN_GAP_MS - sinceTeardownMs)
+                        if (!running.get()) break
+                    }
+
                     configureEncoderWithFallbacks(codec, codecName, mime, encW, encH, bitrate, targetFps, lowLatency)
                     inputSurface = codec.createInputSurface()
+                    codec.start()
+                    started = true
+                    liveCodec.set(codec)
+
+                    val mirrorName = nextMirrorDisplayName(mirrorNameCounter.incrementAndGet())
+                    val reqRefreshHz = if (disableRefreshConfig) 0f else targetFps.toFloat()
                     mirrorHandle = ShellDisplayControl.createMirrorDisplay(
-                        name = "fastcontrol_shell",
+                        name = mirrorName,
                         targetWidth = encW,
                         targetHeight = encH,
                         displayInfo = dispInfo,
                         surface = inputSurface,
+                        requestedRefreshHz = reqRefreshHz,
                     )
 
-                    codec.start()
-                    started = true
-                    liveCodec.set(codec)
                     synchronized(bitrateLock) {
                         lastAppliedBitrateBps = bitrate
                         lastBitrateUpdateMs = SystemClock.elapsedRealtime()
@@ -327,20 +361,56 @@ internal class ShellVideoEncoder(
                     requestKeyframe()
 
                     ShellLog.i(
-                        "Video started: ${encW}x${encH} @ ${targetFps}fps ${bitrate / 1000}kbps " +
-                            "codec=$codecName dm=${mirrorHandle.usingDisplayManager} vdHz=${mirrorHandle.refreshRateHz}",
+                        "Video started: ${encW}x${encH} @ ${targetFps}fps " +
+                            "(req=${requestedFps} hwMax=${String.format(Locale.US, "%.1f", hwMaxFpsForSize)}) " +
+                            "${bitrate / 1000}kbps codec=$codecName mirror=$mirrorName dm=${mirrorHandle.usingDisplayManager} " +
+                            "vdCfg=${mirrorHandle.usedRefreshConfig} vdHz=${String.format(Locale.US, "%.1f", mirrorHandle.refreshRateHz)}",
                     )
 
                     sender = AsyncVideoSender(writer)
                     sender.start()
 
-                    val producedFrame = drainEncoder(codec, sender, encW, encH, codecType, dispInfo.rotation)
+                    val outcome = drainEncoder(codec, sender, encW, encH, codecType, dispInfo.rotation)
                     val writeErr = sender.failure
                     if (writeErr != null) {
                         throw writeErr
                     }
-                    if (producedFrame) {
-                        consecutiveErrors = 0
+                    when (outcome) {
+                        DrainOutcome.PRODUCED_FRAMES -> {
+                            consecutiveErrors = 0
+                            firstFrameRecoveries = 0
+                        }
+                        DrainOutcome.FIRST_FRAME_STALLED -> {
+                            if (running.get() && !resetPending.get()) {
+                                firstFrameRecoveries++
+                                val fallback5Arg = shouldFallbackFromRefreshConfig(
+                                    usedRefreshConfig = mirrorHandle.usedRefreshConfig,
+                                    targetFps = targetFps,
+                                    recoveryAttempt = firstFrameRecoveries,
+                                )
+                                if (fallback5Arg) {
+                                    disableRefreshConfig = true
+                                }
+                                ShellLog.w(
+                                    "First-frame watchdog triggered after ${FIRST_FRAME_WATCHDOG_MS}ms " +
+                                        "(0 frames, mirror=$mirrorName, vdCfg=${mirrorHandle.usedRefreshConfig}, " +
+                                        "attempt=$firstFrameRecoveries/$MAX_FIRST_FRAME_RECOVERIES, fallback5Arg=$fallback5Arg); " +
+                                        "bouncing encoder and mirror",
+                                )
+                                if (firstFrameRecoveries > MAX_FIRST_FRAME_RECOVERIES) {
+                                    onError(
+                                        ShellProtocol.ERR_VIDEO_FAILED,
+                                        "Video encoder emitted 0 frames after $MAX_FIRST_FRAME_RECOVERIES recoveries",
+                                    )
+                                    running.set(false)
+                                    break
+                                }
+                                SystemClock.sleep(MIRROR_RECREATE_MIN_GAP_MS)
+                            }
+                        }
+                        DrainOutcome.ENDED_WITHOUT_FRAMES -> {
+                            // Normal stop or explicit reset before frame 0.
+                        }
                     }
                 } catch (ioe: IOException) {
                     ShellLog.w("Video socket write ended: ${ioe.message}")
@@ -351,8 +421,8 @@ internal class ShellVideoEncoder(
                     consecutiveErrors++
                     ShellLog.e("Video encode error (attempt=$consecutiveErrors)", t)
                     if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS && lastAttemptFps > 60) {
-                        // Prefer dropping >60 fps to 60 fps BEFORE sacrificing native resolution.
-                        maxFpsCapOverride = 60
+                        // Step down >90 -> 90 -> 60 before sacrificing native resolution.
+                        maxFpsCapOverride = if (lastAttemptFps > 90) 90 else 60
                         SystemClock.sleep(30L)
                     } else {
                         val currentEdge = if (lastAttemptEdge > 0) lastAttemptEdge else max(dispInfo.width, dispInfo.height)
@@ -384,6 +454,9 @@ internal class ShellVideoEncoder(
                     if (inputSurface != null) {
                         runCatching { inputSurface.release() }
                     }
+                    if (mirrorHandle != null || inputSurface != null) {
+                        lastMirrorTeardownMs = SystemClock.elapsedRealtime()
+                    }
                 }
             }
         } finally {
@@ -400,10 +473,15 @@ internal class ShellVideoEncoder(
         height: Int,
         codecType: Int,
         rotation: Int,
-    ): Boolean {
+    ): DrainOutcome {
         val info = MediaCodec.BufferInfo()
+        val encodeStartMs = SystemClock.elapsedRealtime()
         var cachedConfig: ByteArray? = null
         var sentPicture = false
+        var firstFrameNudgeSent = false
+        var diagFrames = 0L
+        var diagIdrs = 0L
+        var maxCapToDeqUs = -1L
 
         while (running.get() && !resetPending.get()) {
             val writeErr = sender.failure
@@ -411,9 +489,34 @@ internal class ShellVideoEncoder(
 
             val outIdx = codec.dequeueOutputBuffer(info, DEQUEUE_TIMEOUT_US)
             if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!sentPicture) {
+                    val elapsedMs = SystemClock.elapsedRealtime() - encodeStartMs
+                    val action = evaluateFirstFrameWatchdog(
+                        elapsedMs = elapsedMs,
+                        sentPicture = false,
+                        screenInteractive = ShellServices.isScreenInteractive(0),
+                        nudgeSent = firstFrameNudgeSent,
+                    )
+                    when (action) {
+                        WatchdogAction.NUDGE -> {
+                            firstFrameNudgeSent = true
+                            ShellLog.w("First-frame nudge at ${elapsedMs}ms (0 frames emitted); requesting IDR + userActivity")
+                            requestKeyframe()
+                            ShellServices.userActivity(0, noChangeLights = true)
+                        }
+                        WatchdogAction.RECOVER -> {
+                            return DrainOutcome.FIRST_FRAME_STALLED
+                        }
+                        WatchdogAction.NONE -> Unit
+                    }
+                }
                 continue
             }
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val outFmt = runCatching { codec.outputFormat }.getOrNull()
+                if (outFmt != null) {
+                    ShellLog.i("Encoder output format: $outFmt")
+                }
                 continue
             }
             if (outIdx < 0) {
@@ -456,12 +559,20 @@ internal class ShellVideoEncoder(
                                 outFlags = outFlags or ShellProtocol.VIDEO_FLAG_CONFIG
                             }
 
-                            val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
-                            val ptsUs = if (nowUs > lastPtsUs) nowUs else lastPtsUs + 1L
+                            val monoNowUs = System.nanoTime() / 1000L
+                            val bootNowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+                            val capToDeqUs = computeCaptureToDequeueUs(info.presentationTimeUs, monoNowUs, bootNowUs)
+                            if (capToDeqUs > maxCapToDeqUs) {
+                                maxCapToDeqUs = capToDeqUs
+                            }
+
+                            val ptsUs = if (bootNowUs > lastPtsUs) bootNowUs else lastPtsUs + 1L
                             lastPtsUs = ptsUs
                             val frameId = frameCounter.incrementAndGet()
+                            diagFrames++
+                            if (isKey) diagIdrs++
 
-                            val enqueued = sender.offer(
+                            val offerRes = sender.offerDetailed(
                                 PendingVideoFrame(
                                     frameId = frameId,
                                     ptsUs = ptsUs,
@@ -476,9 +587,35 @@ internal class ShellVideoEncoder(
                                     isKey = isKey,
                                 ),
                             )
-                            if (enqueued) {
+                            val capMsStr = if (capToDeqUs >= 0L) String.format(Locale.US, "%.2f", capToDeqUs / 1000.0) else "n/a"
+                            if (offerRes.purgedCount > 0) {
+                                ShellLog.w(
+                                    "VideoFrameQueue drop: reason=superseded_by_idr purged=${offerRes.purgedCount} " +
+                                        "totalDrops=${offerRes.totalDrops} fid=$frameId bytes=${info.size} " +
+                                        "qDepth=${offerRes.queueDepth} capToDeqMs=$capMsStr",
+                                )
+                            }
+                            if (offerRes.enqueued) {
                                 sentPicture = true
+                                if (diagFrames == 1L || diagFrames % DIAG_LOG_FRAME_INTERVAL == 0L) {
+                                    val maxCapMsStr = if (maxCapToDeqUs >= 0L) {
+                                        String.format(Locale.US, "%.2f", maxCapToDeqUs / 1000.0)
+                                    } else {
+                                        "n/a"
+                                    }
+                                    ShellLog.i(
+                                        "Video diag: frames=$diagFrames idrs=$diagIdrs qDrops=${offerRes.totalDrops} " +
+                                            "qDepth=${offerRes.queueDepth} lastBytes=${info.size} " +
+                                            "capToDeqMs=$capMsStr maxCapToDeqMs=$maxCapMsStr",
+                                    )
+                                    maxCapToDeqUs = -1L
+                                }
                             } else {
+                                ShellLog.w(
+                                    "VideoFrameQueue drop: reason=${offerRes.dropReason} totalDrops=${offerRes.totalDrops} " +
+                                        "fid=$frameId key=$isKey bytes=${info.size} qDepth=${offerRes.queueDepth} " +
+                                        "capToDeqMs=$capMsStr",
+                                )
                                 // Stale delta frame was dropped under IPC backpressure; request fresh IDR (coalesced).
                                 val nowMs = SystemClock.elapsedRealtime()
                                 if (nowMs - lastAutoIdrRequestMs >= AUTO_IDR_COALESCE_MS) {
@@ -494,7 +631,7 @@ internal class ShellVideoEncoder(
                 codec.releaseOutputBuffer(outIdx, false)
             }
         }
-        return sentPicture
+        return if (sentPicture) DrainOutcome.PRODUCED_FRAMES else DrainOutcome.ENDED_WITHOUT_FRAMES
     }
 
     private fun configureEncoderWithFallbacks(
@@ -520,7 +657,7 @@ internal class ShellVideoEncoder(
             )
             codec.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (firstErr: Throwable) {
-            ShellLog.w("Encoder rejected full low-latency keys, retrying safe profile: ${firstErr.message}")
+            ShellLog.w("Encoder rejected low-latency keys, retrying safe profile: ${firstErr.message}")
             runCatching { codec.reset() }
             val safeFormat = buildFormat(
                 codecName = codecName,
@@ -553,6 +690,8 @@ internal class ShellVideoEncoder(
         fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_I_FRAME_INTERVAL_SEC)
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, REPEAT_FRAME_DELAY_US)
         fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
         fmt.setInteger(MediaFormat.KEY_LATENCY, 1)
         fmt.setFloat(KEY_MAX_FPS_TO_ENCODER, targetFps.toFloat())
@@ -588,21 +727,34 @@ internal class ShellVideoEncoder(
         val isKey: Boolean,
     )
 
+    internal data class OfferResult(
+        val enqueued: Boolean,
+        val dropReason: String?,
+        val purgedCount: Int,
+        val totalDrops: Long,
+        val queueDepth: Int,
+    )
+
     /**
-     * Bounded 2-slot queue decoupling MediaCodec output drain from blocking loopback TCP writes.
+     * Bounded 4-slot queue decoupling MediaCodec output drain from blocking loopback TCP writes.
      * - Under normal flow (no backpressure): 0 queued frames, immediate write on URGENT_DISPLAY thread.
-     * - Under backpressure: drops stale non-IDR deltas so GraphicBufferSource never fills 16 slots,
+     * - Under brief bursts: absorbs up to 4 frames without dropping P-frames or causing IDR storms.
+     * - Under sustained backpressure: drops stale non-IDR deltas with reason/counter tracking,
      *   and purges stale queued frames immediately when a fresh IDR arrives.
      */
-    internal class VideoFrameQueue(private val maxPending: Int = MAX_PENDING_VIDEO_FRAMES) {
+    internal class VideoFrameQueue(val maxPending: Int = MAX_PENDING_VIDEO_FRAMES) {
         private val queue = ArrayDeque<PendingVideoFrame>(maxPending + 1)
         private val bufferPool = ArrayDeque<ByteArray>(maxPending + 2)
         private var awaitingFreshIdr = false
         private var closed = false
-        private val lock = Object()
+        private var droppedCounter = 0L
+        private val lock = ReentrantLock()
+        private val notEmpty = lock.newCondition()
+
+        fun totalDrops(): Long = lock.withLock { droppedCounter }
 
         fun acquireBuffer(minSize: Int): ByteArray {
-            synchronized(lock) {
+            lock.withLock {
                 val iter = bufferPool.iterator()
                 while (iter.hasNext()) {
                     val b = iter.next()
@@ -618,7 +770,7 @@ internal class ShellVideoEncoder(
 
         fun recycleBuffer(buf: ByteArray) {
             if (buf.size > 2 * 1024 * 1024) return
-            synchronized(lock) {
+            lock.withLock {
                 if (bufferPool.size < maxPending + 2) {
                     bufferPool.addLast(buf)
                 }
@@ -629,39 +781,73 @@ internal class ShellVideoEncoder(
          * Returns `true` if queued for send, or `false` if dropped due to backpressure
          * (caller should request a fresh IDR).
          */
-        fun offer(frame: PendingVideoFrame): Boolean {
-            synchronized(lock) {
+        fun offer(frame: PendingVideoFrame): Boolean = offerDetailed(frame).enqueued
+
+        fun offerDetailed(frame: PendingVideoFrame): OfferResult {
+            lock.withLock {
                 if (closed) {
+                    droppedCounter++
                     recycleBufferLocked(frame.data)
-                    return false
+                    return OfferResult(
+                        enqueued = false,
+                        dropReason = "queue_closed",
+                        purgedCount = 0,
+                        totalDrops = droppedCounter,
+                        queueDepth = queue.size,
+                    )
                 }
                 if (frame.isKey) {
                     // Fresh IDR supersedes all older queued frames so the viewer jumps straight to live.
+                    var purged = 0
                     while (queue.isNotEmpty()) {
                         val dropped = queue.removeFirst()
                         recycleBufferLocked(dropped.data)
+                        purged++
+                    }
+                    if (purged > 0) {
+                        droppedCounter += purged
                     }
                     awaitingFreshIdr = false
                     queue.addLast(frame)
-                    lock.notifyAll()
-                    return true
+                    notEmpty.signalAll()
+                    return OfferResult(
+                        enqueued = true,
+                        dropReason = null,
+                        purgedCount = purged,
+                        totalDrops = droppedCounter,
+                        queueDepth = queue.size,
+                    )
                 }
                 if (awaitingFreshIdr || queue.size >= maxPending) {
+                    val reason = if (awaitingFreshIdr) "awaiting_idr" else "queue_full"
                     awaitingFreshIdr = true
+                    droppedCounter++
                     recycleBufferLocked(frame.data)
-                    return false
+                    return OfferResult(
+                        enqueued = false,
+                        dropReason = reason,
+                        purgedCount = 0,
+                        totalDrops = droppedCounter,
+                        queueDepth = queue.size,
+                    )
                 }
                 queue.addLast(frame)
-                lock.notifyAll()
-                return true
+                notEmpty.signalAll()
+                return OfferResult(
+                    enqueued = true,
+                    dropReason = null,
+                    purgedCount = 0,
+                    totalDrops = droppedCounter,
+                    queueDepth = queue.size,
+                )
             }
         }
 
         fun take(): PendingVideoFrame? {
-            synchronized(lock) {
+            lock.withLock {
                 while (!closed && queue.isEmpty()) {
                     try {
-                        lock.wait()
+                        notEmpty.await()
                     } catch (_: InterruptedException) {
                         return null
                     }
@@ -672,12 +858,12 @@ internal class ShellVideoEncoder(
         }
 
         fun close() {
-            synchronized(lock) {
+            lock.withLock {
                 closed = true
                 while (queue.isNotEmpty()) {
                     recycleBufferLocked(queue.removeFirst().data)
                 }
-                lock.notifyAll()
+                notEmpty.signalAll()
             }
         }
 
@@ -699,6 +885,7 @@ internal class ShellVideoEncoder(
         fun acquireBuffer(minSize: Int): ByteArray = queue.acquireBuffer(minSize)
         fun recycleBuffer(buf: ByteArray) = queue.recycleBuffer(buf)
         fun offer(frame: PendingVideoFrame): Boolean = queue.offer(frame)
+        fun offerDetailed(frame: PendingVideoFrame): OfferResult = queue.offerDetailed(frame)
 
         fun start() {
             val t = Thread({
@@ -749,18 +936,27 @@ internal class ShellVideoEncoder(
         const val MIME_AVC = "video/avc"
         const val MIME_HEVC = "video/hevc"
         const val MIN_BITRATE_BPS = 500_000
-        const val DEFAULT_BITRATE_BPS = 20_000_000
+        const val DEFAULT_BITRATE_BPS = 24_000_000
         const val MAX_BITRATE_BPS = 65_000_000
+        const val MIN_TARGET_FPS = 15
+        const val MAX_TARGET_FPS = 240
+        internal const val MAX_PENDING_VIDEO_FRAMES = 4
+        internal const val FIRST_FRAME_NUDGE_MS = 600L
+        internal const val FIRST_FRAME_WATCHDOG_MS = 1_200L
+        internal const val MAX_FIRST_FRAME_RECOVERIES = 2
+        private const val MIRROR_RECREATE_MIN_GAP_MS = 50L
+        private val mirrorNameCounter = AtomicInteger(0)
         private const val KEY_MAX_FPS_TO_ENCODER = "max-fps-to-encoder"
         private const val KEY_QTI_LOW_LATENCY = "vendor.qti-ext-enc-low-latency.enable"
         private const val DEFAULT_I_FRAME_INTERVAL_SEC = 10
         private const val REPEAT_FRAME_DELAY_US = 33_333L
         private const val DEQUEUE_TIMEOUT_US = 25_000L
         private const val MAX_CONSECUTIVE_ERRORS = 4
-        private const val MAX_PENDING_VIDEO_FRAMES = 2
         private const val AUTO_IDR_COALESCE_MS = 120L
         private const val BITRATE_UP_MIN_INTERVAL_MS = 1_500L
-        private const val BITRATE_DOWN_SMALL_INTERVAL_MS = 500L
+        private const val BITRATE_DOWN_MIN_INTERVAL_MS = 1_000L
+        private const val DIAG_LOG_FRAME_INTERVAL = 300L
+        private const val MAX_PLAUSIBLE_CAPTURE_LATENCY_US = 5_000_000L
         private val SIZE_FALLBACKS = intArrayOf(7680, 5120, 3840, 2560, 1920, 1600, 1280, 1024, 800)
 
         fun hasHardwareEncoder(mime: String): Boolean = findBestEncoderName(mime, requireHardware = true) != null
@@ -811,11 +1007,36 @@ internal class ShellVideoEncoder(
             }
         }
 
+        internal fun nextMirrorDisplayName(seq: Int): String = "fastcontrol_shell_$seq"
+
+        internal fun evaluateFirstFrameWatchdog(
+            elapsedMs: Long,
+            sentPicture: Boolean,
+            screenInteractive: Boolean,
+            nudgeSent: Boolean,
+        ): WatchdogAction {
+            if (sentPicture || !screenInteractive) return WatchdogAction.NONE
+            if (elapsedMs >= FIRST_FRAME_WATCHDOG_MS) return WatchdogAction.RECOVER
+            if (!nudgeSent && elapsedMs >= FIRST_FRAME_NUDGE_MS) return WatchdogAction.NUDGE
+            return WatchdogAction.NONE
+        }
+
+        internal fun shouldFallbackFromRefreshConfig(
+            usedRefreshConfig: Boolean,
+            targetFps: Int,
+            recoveryAttempt: Int,
+        ): Boolean {
+            if (!usedRefreshConfig) return false
+            if (targetFps <= 60) return true
+            return recoveryAttempt >= 2
+        }
+
         /**
          * Selects an encoder FPS guaranteed not to exceed the hardware VideoCapabilities
-         * macroblock/pixel-rate ceiling for the chosen native size. On Qualcomm `c2.qti.*`
-         * encoders where native 120 fps is unsupported (e.g. SM7325 `1080x2400`, max ~102 fps),
-         * snaps cleanly to 60 fps instead of triggering HFR 6-frame `output.delay` batching.
+         * macroblock/pixel-rate ceiling for the chosen native size. Reserves 10% silicon
+         * headroom on Qualcomm `c2.qti.*` encoders above 60 fps (snapping 90..95 -> 90 fps so
+         * SM7325 `hwMax=102` runs cleanly at 90 fps without pipeline saturation), while flagship
+         * chips (`hwMax >= 134`) run full 120-240 fps.
          */
         internal fun selectSupportedFps(
             requestedFps: Int,
@@ -823,25 +1044,32 @@ internal class ShellVideoEncoder(
             sizeAndRateSupported: Boolean,
             isQtiCodec: Boolean,
         ): Int {
-            var fps = requestedFps.coerceIn(15, 120)
+            var fps = requestedFps.coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
             if (hwMaxFps > 0.0) {
-                val maxSupported = floor(hwMaxFps).toInt().coerceAtLeast(15)
-                if (!sizeAndRateSupported || fps > maxSupported) {
-                    fps = if (isQtiCodec && maxSupported in 60 until 120) {
-                        60
-                    } else {
-                        min(fps, maxSupported)
+                val maxSupported = floor(hwMaxFps).toInt().coerceAtLeast(MIN_TARGET_FPS)
+                val effectiveMax = if (isQtiCodec && maxSupported > 60) {
+                    val safeMax = floor(maxSupported * 0.90).toInt().coerceAtLeast(60)
+                    when {
+                        safeMax in 90..95 -> 90
+                        safeMax < 90 -> 60
+                        else -> safeMax
                     }
+                } else {
+                    maxSupported
+                }
+                if (!sizeAndRateSupported || fps > effectiveMax) {
+                    fps = min(fps, effectiveMax)
                 }
             } else if (!sizeAndRateSupported && fps > 60) {
                 fps = 60
             }
-            return fps.coerceIn(15, 120)
+            return fps.coerceIn(MIN_TARGET_FPS, MAX_TARGET_FPS)
         }
 
         /**
-         * Hysteresis and rate-limit gate preventing ABR bitrate jitter from spamming
+         * Hysteresis and cooldown gate preventing ABR bitrate jitter from spamming
          * `MediaCodec.setParameters(VIDEO_BITRATE)` and triggering Qualcomm `coded.init-data` stalls.
+         * Enforces >= 15% relative change and cooldown on both downward (>= 1000 ms) and upward (>= 1500 ms) steps.
          */
         internal fun shouldApplyBitrateUpdate(
             currentBps: Int,
@@ -853,10 +1081,32 @@ internal class ShellVideoEncoder(
             val deltaRatio = abs(requestedBps - currentBps).toDouble() / currentBps.toDouble()
             if (deltaRatio < 0.15) return false
             return if (requestedBps < currentBps) {
-                deltaRatio >= 0.20 || elapsedSinceLastMs >= BITRATE_DOWN_SMALL_INTERVAL_MS
+                elapsedSinceLastMs >= BITRATE_DOWN_MIN_INTERVAL_MS
             } else {
                 elapsedSinceLastMs >= BITRATE_UP_MIN_INTERVAL_MS
             }
+        }
+
+        /**
+         * Computes capture-to-dequeue latency in microseconds by matching the codec's
+         * `BufferInfo.presentationTimeUs` against either `CLOCK_MONOTONIC` (`nanoTime`)
+         * or `CLOCK_BOOTTIME` (`elapsedRealtimeNanos`). Returns `-1` if unavailable.
+         */
+        internal fun computeCaptureToDequeueUs(
+            codecPtsUs: Long,
+            monoNowUs: Long,
+            bootNowUs: Long,
+        ): Long {
+            if (codecPtsUs <= 0L) return -1L
+            val monoDelta = monoNowUs - codecPtsUs
+            if (monoDelta in 0L..MAX_PLAUSIBLE_CAPTURE_LATENCY_US) {
+                return monoDelta
+            }
+            val bootDelta = bootNowUs - codecPtsUs
+            if (bootDelta in 0L..MAX_PLAUSIBLE_CAPTURE_LATENCY_US) {
+                return bootDelta
+            }
+            return -1L
         }
 
         /**

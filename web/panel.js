@@ -98,6 +98,9 @@ function acceptPanel(id, message) {
   if (current && Number(next.rev) < Number(current.rev)) return false;
   panelState.data.set(id, next);
   panelState.errors.delete(id);
+  if (Array.isArray(next.urls) && next.urls.length && typeof window.onRelayDiscovered === "function") {
+    window.onRelayDiscovered({ serverId: id, urls: next.urls, platform: next.platform || "" });
+  }
   return true;
 }
 window.onControlPanel = (connection, message) => { if (acceptPanel(connection.s.id, message)) refreshPanel(connection.s.id); };

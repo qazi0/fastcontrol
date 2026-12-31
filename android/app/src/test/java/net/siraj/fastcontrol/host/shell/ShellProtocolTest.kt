@@ -290,27 +290,44 @@ class ShellProtocolTest {
 
     @Test
     fun supportedFpsSelectionAndBitrateHysteresis() {
-        // SM7325 1080x2400 reports maxHwFps ~102.4 (<120): QTI snaps to 60 fps instead of crashing or HFR batching
-        assertEquals(60, ShellVideoEncoder.selectSupportedFps(120, 102.4, sizeAndRateSupported = false, isQtiCodec = true))
-        // Flagship HW supporting true 120 fps keeps 120 fps
-        assertEquals(120, ShellVideoEncoder.selectSupportedFps(120, 120.0, sizeAndRateSupported = true, isQtiCodec = true))
+        assertEquals(24_000_000, ShellVideoEncoder.DEFAULT_BITRATE_BPS)
+        // SM7325 1080x2400 reports maxHwFps ~102.4: 10% QTI headroom (91 -> snap 90) selects 90 fps cleanly
+        assertEquals(90, ShellVideoEncoder.selectSupportedFps(90, 102.4, sizeAndRateSupported = true, isQtiCodec = true))
+        assertEquals(90, ShellVideoEncoder.selectSupportedFps(120, 102.4, sizeAndRateSupported = false, isQtiCodec = true))
+        assertEquals(90, ShellVideoEncoder.selectSupportedFps(100, 102.4, sizeAndRateSupported = true, isQtiCodec = true))
+        assertEquals(60, ShellVideoEncoder.selectSupportedFps(60, 102.4, sizeAndRateSupported = true, isQtiCodec = true))
+        // Flagship QTI HW with >=10% headroom (hwMax >= 134) keeps full 120-240 fps
+        assertEquals(120, ShellVideoEncoder.selectSupportedFps(120, 134.0, sizeAndRateSupported = true, isQtiCodec = true))
+        assertEquals(144, ShellVideoEncoder.selectSupportedFps(144, 160.0, sizeAndRateSupported = true, isQtiCodec = true))
+        assertEquals(240, ShellVideoEncoder.selectSupportedFps(240, 270.0, sizeAndRateSupported = true, isQtiCodec = true))
+        // Non-QTI HW passes straight up to hwMax (up to 240 fps)
+        assertEquals(240, ShellVideoEncoder.selectSupportedFps(240, 240.0, sizeAndRateSupported = true, isQtiCodec = false))
+        assertEquals(240, ShellVideoEncoder.selectSupportedFps(300, 240.0, sizeAndRateSupported = false, isQtiCodec = false))
+        // Midrange QTI HW below 90 fps headroom snaps cleanly to 60 fps (never below 60)
+        assertEquals(60, ShellVideoEncoder.selectSupportedFps(120, 75.0, sizeAndRateSupported = false, isQtiCodec = true))
+        assertEquals(60, ShellVideoEncoder.selectSupportedFps(60, 62.0, sizeAndRateSupported = true, isQtiCodec = true))
         // Non-QTI HW supporting 90 fps caps to 90 fps
         assertEquals(90, ShellVideoEncoder.selectSupportedFps(120, 90.0, sizeAndRateSupported = false, isQtiCodec = false))
 
-        // Bitrate hysteresis: ignore <15% jitter, apply immediate >=20% drop, rate-limit upward steps >=1.5s
+        // Bitrate hysteresis: ignore <15% jitter, enforce >=1000ms cooldown on ALL downward cuts (even >=20%),
+        // and enforce >=1500ms cooldown on upward steps.
         assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(0, 20_000_000, 0L))
         assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 22_000_000, 2_000L))
         assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 25_000_000, 400L))
         assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 25_000_000, 1_500L))
-        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 15_500_000, 50L))
-        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 16_500_000, 100L))
-        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 16_500_000, 600L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 15_500_000, 50L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 15_500_000, 999L))
+        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 15_500_000, 1_000L))
+        assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 16_500_000, 600L))
+        assertTrue(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 16_500_000, 1_000L))
         assertFalse(ShellVideoEncoder.shouldApplyBitrateUpdate(20_000_000, 18_000_000, 2_000L))
     }
 
     @Test
-    fun videoFrameQueueDropsStaleDeltasAndPurgesOnFreshIdr() {
-        val q = ShellVideoEncoder.VideoFrameQueue(maxPending = 2)
+    fun videoFrameQueueCapacity4DropsWithReasonsAndPurgesOnFreshIdr() {
+        assertEquals(4, ShellVideoEncoder.MAX_PENDING_VIDEO_FRAMES)
+        val q = ShellVideoEncoder.VideoFrameQueue()
+        assertEquals(4, q.maxPending)
         fun mkFrame(id: Int, isKey: Boolean) = ShellVideoEncoder.PendingVideoFrame(
             frameId = id,
             ptsUs = id * 16_666L,
@@ -325,34 +342,127 @@ class ShellProtocolTest {
             isKey = isKey,
         )
 
-        assertTrue(q.offer(mkFrame(1, isKey = true)))
-        assertTrue(q.offer(mkFrame(2, isKey = false)))
-        // Queue full (2): delta 3 dropped, enters awaitingFreshIdr
-        assertFalse(q.offer(mkFrame(3, isKey = false)))
-        // Even after draining one slot, subsequent delta 4 stays dropped until a fresh IDR arrives
+        // Default 4-slot capacity accepts 4 queued frames without dropping
+        assertTrue(q.offerDetailed(mkFrame(1, isKey = true)).enqueued)
+        assertTrue(q.offerDetailed(mkFrame(2, isKey = false)).enqueued)
+        assertTrue(q.offerDetailed(mkFrame(3, isKey = false)).enqueued)
+        assertTrue(q.offerDetailed(mkFrame(4, isKey = false)).enqueued)
+        assertEquals(0L, q.totalDrops())
+
+        // 5th frame drops with reason "queue_full" and enters awaitingFreshIdr
+        val dropFull = q.offerDetailed(mkFrame(5, isKey = false))
+        assertFalse(dropFull.enqueued)
+        assertEquals("queue_full", dropFull.dropReason)
+        assertEquals(1L, dropFull.totalDrops)
+
+        // Even after draining one slot, subsequent delta stays dropped with "awaiting_idr" until IDR arrives
         val first = q.take()!!
         assertEquals(1, first.frameId)
         q.recycleBuffer(first.data)
-        assertFalse(q.offer(mkFrame(4, isKey = false)))
-        // Fresh IDR 5 clears awaitingFreshIdr and purges stale queued delta 2; IDR 6 supersedes IDR 5
-        assertTrue(q.offer(mkFrame(5, isKey = true)))
-        assertTrue(q.offer(mkFrame(6, isKey = true)))
-        // Subsequent delta 7 after fresh IDR 6 is accepted normally
-        assertTrue(q.offer(mkFrame(7, isKey = false)))
+        val dropAwait = q.offerDetailed(mkFrame(6, isKey = false))
+        assertFalse(dropAwait.enqueued)
+        assertEquals("awaiting_idr", dropAwait.dropReason)
+        assertEquals(2L, dropAwait.totalDrops)
+
+        // Fresh IDR 7 clears awaitingFreshIdr and purges the 3 stale queued deltas (2, 3, 4)
+        val idr7 = q.offerDetailed(mkFrame(7, isKey = true))
+        assertTrue(idr7.enqueued)
+        assertEquals(3, idr7.purgedCount)
+        assertEquals(5L, idr7.totalDrops)
+
+        // Newer IDR 8 supersedes IDR 7
+        val idr8 = q.offerDetailed(mkFrame(8, isKey = true))
+        assertTrue(idr8.enqueued)
+        assertEquals(1, idr8.purgedCount)
+        assertEquals(6L, idr8.totalDrops)
+
+        // Subsequent delta 9 after fresh IDR 8 is accepted normally
+        assertTrue(q.offer(mkFrame(9, isKey = false)))
         val a = q.take()!!
         val b = q.take()!!
-        assertEquals(6, a.frameId)
-        assertEquals(7, b.frameId)
+        assertEquals(8, a.frameId)
+        assertEquals(9, b.frameId)
         q.close()
     }
 
     @Test
-    fun inputCoordinateAndScrollMappingBounds() {
+    fun captureToDequeueLatencyMatchingAndInputScrollScaling() {
+        // Monotonic clock match
+        assertEquals(12_500L, ShellVideoEncoder.computeCaptureToDequeueUs(1_000_000L, 1_012_500L, 9_000_000L))
+        // Boottime clock fallback match
+        assertEquals(8_000L, ShellVideoEncoder.computeCaptureToDequeueUs(9_000_000L, 1_000_000L, 9_008_000L))
+        // Zero or mismatched PTS returns -1
+        assertEquals(-1L, ShellVideoEncoder.computeCaptureToDequeueUs(0L, 1_000_000L, 1_000_000L))
+        assertEquals(-1L, ShellVideoEncoder.computeCaptureToDequeueUs(50_000_000L, 1_000_000L, 2_000_000L))
+
+        // Input coordinate mapping and smooth proportional trackpad scroll scaling
         assertEquals(0f, ShellInputController.normToPixel(0, 1080), 0.001f)
         assertEquals(1079f, ShellInputController.normToPixel(65535, 1080), 0.001f)
         assertEquals(0f, ShellInputController.scaleScrollDelta(0), 0.001f)
-        assertTrue(ShellInputController.scaleScrollDelta(16) >= 0.05f)
-        assertTrue(ShellInputController.scaleScrollDelta(-16) <= -0.05f)
+        // Fine 1 px trackpad tick stays proportional (1/48 ~= 0.0208), NOT stepped up to 0.05
+        assertEquals(1f / 48f, ShellInputController.scaleScrollDelta(1), 0.0001f)
+        assertEquals(-1f / 48f, ShellInputController.scaleScrollDelta(-1), 0.0001f)
+        assertEquals(1f, ShellInputController.scaleScrollDelta(48), 0.0001f)
+        assertEquals(12f, ShellInputController.scaleScrollDelta(1000), 0.0001f)
+        assertEquals(-12f, ShellInputController.scaleScrollDelta(-1000), 0.0001f)
+    }
+
+    @Test
+    fun inputControllerDisplaySizeCacheLifecycle() {
+        val ctrl = ShellInputController(
+            onClipboardChanged = {},
+            onDisplayStateChanged = {},
+            onError = { _, _ -> },
+        )
+        assertNull(ctrl.getCachedDisplaySize())
+        ctrl.updateCachedDisplaySize(1080, 2400)
+        assertEquals(ShellInputController.DisplaySize(1080, 2400), ctrl.getCachedDisplaySize())
+        ctrl.updateCachedDisplaySize(2400, 1080)
+        assertEquals(ShellInputController.DisplaySize(2400, 1080), ctrl.getCachedDisplaySize())
+        ctrl.invalidateCachedDisplaySize()
+        assertNull(ctrl.getCachedDisplaySize())
+    }
+
+    @Test
+    fun firstFrameWatchdogAndUniqueMirrorDisplayNames() {
+        assertEquals("fastcontrol_shell_1", ShellVideoEncoder.nextMirrorDisplayName(1))
+        assertEquals("fastcontrol_shell_2", ShellVideoEncoder.nextMirrorDisplayName(2))
+        assertEquals(1_200L, ShellVideoEncoder.FIRST_FRAME_WATCHDOG_MS)
+
+        // Before nudge threshold -> NONE
+        assertEquals(
+            ShellVideoEncoder.WatchdogAction.NONE,
+            ShellVideoEncoder.evaluateFirstFrameWatchdog(599L, sentPicture = false, screenInteractive = true, nudgeSent = false),
+        )
+        // At nudge threshold -> NUDGE once, then NONE until watchdog timeout
+        assertEquals(
+            ShellVideoEncoder.WatchdogAction.NUDGE,
+            ShellVideoEncoder.evaluateFirstFrameWatchdog(600L, sentPicture = false, screenInteractive = true, nudgeSent = false),
+        )
+        assertEquals(
+            ShellVideoEncoder.WatchdogAction.NONE,
+            ShellVideoEncoder.evaluateFirstFrameWatchdog(900L, sentPicture = false, screenInteractive = true, nudgeSent = true),
+        )
+        // At 1200ms with 0 frames on awake display -> RECOVER
+        assertEquals(
+            ShellVideoEncoder.WatchdogAction.RECOVER,
+            ShellVideoEncoder.evaluateFirstFrameWatchdog(1_200L, sentPicture = false, screenInteractive = true, nudgeSent = true),
+        )
+        // Never triggers once a frame arrived or while screen is asleep
+        assertEquals(
+            ShellVideoEncoder.WatchdogAction.NONE,
+            ShellVideoEncoder.evaluateFirstFrameWatchdog(5_000L, sentPicture = true, screenInteractive = true, nudgeSent = true),
+        )
+        assertEquals(
+            ShellVideoEncoder.WatchdogAction.NONE,
+            ShellVideoEncoder.evaluateFirstFrameWatchdog(5_000L, sentPicture = false, screenInteractive = false, nudgeSent = false),
+        )
+
+        // Refresh-config fallback policy: <=60 fps falls back to 5-arg immediately; >60 fps retries 90Hz once first
+        assertTrue(ShellVideoEncoder.shouldFallbackFromRefreshConfig(usedRefreshConfig = true, targetFps = 60, recoveryAttempt = 1))
+        assertFalse(ShellVideoEncoder.shouldFallbackFromRefreshConfig(usedRefreshConfig = true, targetFps = 90, recoveryAttempt = 1))
+        assertTrue(ShellVideoEncoder.shouldFallbackFromRefreshConfig(usedRefreshConfig = true, targetFps = 90, recoveryAttempt = 2))
+        assertFalse(ShellVideoEncoder.shouldFallbackFromRefreshConfig(usedRefreshConfig = false, targetFps = 60, recoveryAttempt = 1))
     }
 
     @Test

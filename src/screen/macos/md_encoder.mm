@@ -315,8 +315,8 @@ static void apply_rate_properties(VTCompressionSessionRef session,
     if (fps < 10u) {
         fps = 10u;
     }
-    if (fps > 120u) {
-        fps = 120u;
+    if (fps > 240u) {
+        fps = 240u;
     }
 
     int32_t avg_bps = (int32_t)(bitrate_kbps * 1000u);
@@ -351,7 +351,7 @@ static void apply_rate_properties(VTCompressionSessionRef session,
         CFRelease(win_num);
     }
 
-    int32_t rate_fps_i32 = (int32_t)((fps > 60u) ? 60u : fps);
+    int32_t rate_fps_i32 = (int32_t)fps;
     CFNumberRef fps_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rate_fps_i32);
     if (fps_num) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fps_num);
@@ -404,7 +404,6 @@ static OSStatus create_and_prepare_vt_session(MdHardwareEncoder *enc,
     NSMutableDictionary *encoder_spec = [NSMutableDictionary dictionary];
     encoder_spec[(id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @YES;
     encoder_spec[(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
-    encoder_spec[(id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
 
     NSDictionary *src_attrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey : @(src_pix_fmt),
@@ -447,6 +446,11 @@ static OSStatus create_and_prepare_vt_session(MdHardwareEncoder *enc,
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     VTSessionSetProperty(enc->session, kVTCompressionPropertyKey_AllowTemporalCompression, kCFBooleanTrue);
+    if (@available(macOS 14.0, *)) {
+        VTSessionSetProperty(enc->session,
+                             kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                             kCFBooleanTrue);
+    }
 
     int32_t zero_delay = 0;
     CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &zero_delay);
@@ -520,7 +524,7 @@ MdStatus md_hw_encoder_create_ex(MdVideoCodec codec,
         enc->codec = codec;
         enc->width = align_even_dim(width, kMacEncMaxW);
         enc->height = align_even_dim(height, kMacEncMaxH);
-        enc->fps = (fps >= 10u && fps <= 120u) ? fps : 60u;
+        enc->fps = (fps >= 10u && fps <= 240u) ? fps : 60u;
         enc->bitrate_kbps = (bitrate_kbps >= 500u) ? bitrate_kbps : 65000u;
         enc->cb = cb;
         enc->cb_ctx = cb_ctx;
@@ -645,7 +649,8 @@ MdStatus md_hw_encoder_encode_pixel_buffer(MdHardwareEncoder *enc,
 
         /* Cap in-flight async frames so a slower Apple Silicon encoder never queues up
          * hundreds of milliseconds of stale frames when capture FPS exceeds encode FPS. */
-        if (!want_idr && enc->in_flight.load(std::memory_order_acquire) >= 2u) {
+        uint32_t max_in_flight = (enc->fps > 60u) ? 3u : 2u;
+        if (!want_idr && enc->in_flight.load(std::memory_order_acquire) >= max_in_flight) {
             return MD_ERR_BUSY;
         }
 
@@ -721,7 +726,7 @@ MdStatus md_hw_encoder_reconfigure(MdHardwareEncoder *enc,
         if (bitrate_kbps > 0u) {
             enc->bitrate_kbps = bitrate_kbps;
         }
-        if (fps >= 10u && fps <= 120u) {
+        if (fps >= 10u && fps <= 240u) {
             enc->fps = (uint16_t)fps;
         }
         apply_rate_properties(enc->session, enc->bitrate_kbps, enc->fps);

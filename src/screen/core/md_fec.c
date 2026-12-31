@@ -375,10 +375,26 @@ void md_video_reasm_set_rtt_us(MdVideoReassembler *r, uint32_t rtt_us) {
     r->rtt_us = rtt_us;
 }
 
+static inline uint64_t md_reasm_frame_deadline_us(const MdVideoReassembler *r) {
+    if (r->rtt_us == 0u) {
+        return MD_FEC_FRAME_DEADLINE_US;
+    }
+    uint64_t deadline = (uint64_t)r->rtt_us * 4u + 80000u;
+    if (deadline < 100000u) {
+        deadline = 100000u;
+    }
+    if (deadline > MD_FEC_FRAME_DEADLINE_US) {
+        deadline = MD_FEC_FRAME_DEADLINE_US;
+    }
+    return deadline;
+}
+
 static inline uint64_t md_reasm_nack_interval_us(const MdVideoReassembler *r) {
-    uint64_t interval = (uint64_t)r->rtt_us + 15000u;
-    if (interval < 30000u) {
-        interval = 30000u;
+    uint64_t lan_iv = (uint64_t)r->rtt_us * 2u + 6000u;
+    uint64_t wan_iv = (uint64_t)r->rtt_us + 15000u;
+    uint64_t interval = (lan_iv < wan_iv) ? lan_iv : wan_iv;
+    if (interval < 12000u) {
+        interval = 12000u;
     }
     if (interval > 150000u) {
         interval = 150000u;
@@ -387,11 +403,14 @@ static inline uint64_t md_reasm_nack_interval_us(const MdVideoReassembler *r) {
 }
 
 static inline uint64_t md_reasm_initial_tick_wait_us(const MdVideoReassembler *r) {
-    if (r->rtt_us > 25000u) {
-        uint64_t half = (uint64_t)(r->rtt_us / 2u);
-        return (half < 60000u) ? half : 60000u;
+    uint64_t wait_us = (uint64_t)r->rtt_us + 4000u;
+    if (wait_us < 6000u) {
+        wait_us = 6000u;
     }
-    return 12000u;
+    if (wait_us > 60000u) {
+        wait_us = 60000u;
+    }
+    return wait_us;
 }
 
 static inline uint8_t md_reasm_max_nack_rounds(const MdVideoReassembler *r) {
@@ -561,7 +580,6 @@ static void md_reasm_try_fec_group(MdVideoReassembler *r, MdRxFrameSlot *slot, u
     md_bit_set(slot->data_present, missing_idx);
     slot->received_data_shards += 1u;
     r->fec_recovered_total += 1u;
-    r->shards_missing_window += 1u;
 }
 
 static bool md_reasm_emit_nack_for_slot(MdRxFrameSlot *slot,
@@ -650,7 +668,9 @@ static size_t md_reasm_compact_frame(MdRxFrameSlot *slot) {
 static void md_reasm_flush_ready(MdVideoReassembler *r,
                                  uint64_t now_us,
                                  MdReasmEmitFrameFn on_frame,
-                                 void *frame_ctx) {
+                                 void *frame_ctx,
+                                 MdReasmEmitNackFn on_nack,
+                                 void *nack_ctx) {
     for (;;) {
         MdRxFrameSlot *oldest = NULL;
         for (size_t i = 0u; i < MD_FEC_RX_SLOTS; ++i) {
@@ -673,6 +693,12 @@ static void md_reasm_flush_ready(MdVideoReassembler *r,
         uint16_t done_h = oldest->height;
         uint8_t done_flags = oldest->flags;
         const uint8_t *frame_ptr = oldest->data_buf;
+        bool is_key = (done_flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
+        bool had_prev = r->has_emitted;
+        uint32_t prev_id = r->last_emitted_frame_id;
+        bool has_gap = had_prev && !is_key &&
+                       md_frame_after(done_id, prev_id) &&
+                       (uint32_t)(done_id - prev_id) > 1u;
 
         oldest->active = false;
         oldest->completed = false;
@@ -681,8 +707,25 @@ static void md_reasm_flush_ready(MdVideoReassembler *r,
         r->last_emitted_frame_id = done_id;
         r->frames_completed_total += 1u;
         r->consecutive_drops = 0u;
-        if ((done_flags & MD_VIDEO_FLAG_KEYFRAME) != 0u) {
+        if (is_key) {
             r->pending_idr_recovery = false;
+        } else if (has_gap) {
+            /* An upstream gap (frame dropped before UDP) breaks HEVC/H.264 delta references
+             * even with zero UDP packet loss; trigger immediate IDR recovery. */
+            r->pending_idr_recovery = true;
+            r->pending_idr_frame_id = prev_id + 1u;
+            if (on_nack) {
+                uint64_t idr_cooldown_us = md_reasm_idr_cooldown_us(r);
+                if (r->last_idr_nack_us == 0u || now_us >= r->last_idr_nack_us + idr_cooldown_us) {
+                    MdVideoNack idr;
+                    idr.frame_id = prev_id + 1u;
+                    idr.base_shard = 0u;
+                    idr.flags = (uint16_t)MD_NACK_FLAG_FORCE_IDR;
+                    idr.missing_mask = 0u;
+                    r->last_idr_nack_us = now_us;
+                    on_nack(nack_ctx, &idr);
+                }
+            }
         }
         md_reasm_update_loss(r, now_us);
 
@@ -714,7 +757,8 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
         return;
     }
 
-    /* Enforce deadline on active incomplete slots so stalled frames release the queue cleanly. */
+    /* Enforce adaptive deadline on active incomplete slots so stalled frames release quickly. */
+    uint64_t frame_deadline_us = md_reasm_frame_deadline_us(r);
     MdRxFrameSlot *slot = NULL;
     for (size_t i = 0u; i < MD_FEC_RX_SLOTS; ++i) {
         MdRxFrameSlot *cand = &r->slots[i];
@@ -723,11 +767,11 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
         }
         if (!cand->completed) {
             uint64_t age_us = (now_us >= cand->first_rx_us) ? (now_us - cand->first_rx_us) : 0u;
-            if (age_us >= MD_FEC_FRAME_DEADLINE_US) {
+            if (age_us >= frame_deadline_us) {
                 bool was_target = (cand->frame_id == hdr->frame_id);
                 md_reasm_discard_slot(r, cand, now_us, true, on_nack, nack_ctx);
                 if (was_target) {
-                    md_reasm_flush_ready(r, now_us, on_frame, frame_ctx);
+                    md_reasm_flush_ready(r, now_us, on_frame, frame_ctx, on_nack, nack_ctx);
                     return;
                 }
                 continue;
@@ -738,7 +782,7 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
         }
     }
     /* Drain any completed head-of-line frames unblocked by an earlier tick() or expiry above. */
-    md_reasm_flush_ready(r, now_us, on_frame, frame_ctx);
+    md_reasm_flush_ready(r, now_us, on_frame, frame_ctx, on_nack, nack_ctx);
     if (slot && !slot->active) {
         slot = NULL;
     }
@@ -776,7 +820,7 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
             }
             bool incoming_is_key = (hdr->flags & MD_VIDEO_FLAG_KEYFRAME) != 0u;
             md_reasm_discard_slot(r, oldest, now_us, !incoming_is_key, on_nack, nack_ctx);
-            md_reasm_flush_ready(r, now_us, on_frame, frame_ctx);
+            md_reasm_flush_ready(r, now_us, on_frame, frame_ctx, on_nack, nack_ctx);
             slot = oldest;
         }
 
@@ -868,7 +912,7 @@ void md_video_reasm_push_shard(MdVideoReassembler *r,
                 }
             }
         }
-        md_reasm_flush_ready(r, now_us, on_frame, frame_ctx);
+        md_reasm_flush_ready(r, now_us, on_frame, frame_ctx, on_nack, nack_ctx);
         return;
     }
 
@@ -921,6 +965,7 @@ void md_video_reasm_tick_ex(MdVideoReassembler *r,
     if (!r) {
         return;
     }
+    uint64_t frame_deadline_us = md_reasm_frame_deadline_us(r);
     uint64_t init_wait_us = md_reasm_initial_tick_wait_us(r);
     uint64_t nack_interval_us = md_reasm_nack_interval_us(r);
     uint8_t max_rounds = md_reasm_max_nack_rounds(r);
@@ -931,7 +976,7 @@ void md_video_reasm_tick_ex(MdVideoReassembler *r,
             continue;
         }
         uint64_t age_us = (now_us >= slot->first_rx_us) ? (now_us - slot->first_rx_us) : 0u;
-        if (age_us >= MD_FEC_FRAME_DEADLINE_US) {
+        if (age_us >= frame_deadline_us) {
             md_reasm_discard_slot(r, slot, now_us, true, on_nack, nack_ctx);
             discarded_any = true;
         } else if (age_us >= init_wait_us && slot->nack_rounds < max_rounds &&
@@ -940,7 +985,7 @@ void md_video_reasm_tick_ex(MdVideoReassembler *r,
         }
     }
     if (discarded_any && on_frame) {
-        md_reasm_flush_ready(r, now_us, on_frame, frame_ctx);
+        md_reasm_flush_ready(r, now_us, on_frame, frame_ctx, on_nack, nack_ctx);
     }
     if (r->pending_idr_recovery && on_nack) {
         uint64_t idr_cooldown_us = md_reasm_idr_cooldown_us(r);

@@ -181,6 +181,7 @@ echo "Configuring FastControl Android Host on $MODEL (Android $ANDROID_VER, API 
 adb_shell "appops set '$PKG' PROJECT_MEDIA allow" >/dev/null 2>&1 || echo "Warning: PROJECT_MEDIA appop could not be set"
 adb_shell "pm grant '$PKG' android.permission.WRITE_SECURE_SETTINGS" >/dev/null 2>&1 || true
 adb_shell "dumpsys deviceidle whitelist +'$PKG'" >/dev/null 2>&1 || true
+adb_shell "appops set '$PKG' RUN_ANY_IN_BACKGROUND allow" >/dev/null 2>&1 || true
 
 # 2. Safely append FastControlAccessibilityService without clobbering existing accessibility services.
 if [ "$ENABLE_A11Y" -eq 1 ]; then

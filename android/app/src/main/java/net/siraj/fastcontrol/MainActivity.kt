@@ -452,6 +452,9 @@ class MainActivity : ComponentActivity() {
                             onToggleEnabled = { enabled ->
                                 AndroidHostService.setEnabled(applicationContext, enabled)
                             },
+                            onStopTurboDaemon = {
+                                AndroidHostService.stopTurboDaemon(applicationContext)
+                            },
                             onCopyPairingLink = { uri ->
                                 getSystemService(ClipboardManager::class.java)
                                     ?.setPrimaryClip(ClipData.newPlainText("FastControl Pairing", uri))

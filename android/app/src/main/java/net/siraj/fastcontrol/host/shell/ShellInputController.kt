@@ -97,10 +97,40 @@ internal class ShellInputController(
         runCatching { cm.removePrimaryClipChangedListener(clipListener) }
     }
 
-    fun injectTouch(msg: ShellProtocol.TouchMsg, displayId: Int = 0) {
+    internal data class DisplaySize(val width: Int, val height: Int)
+
+    @Volatile
+    private var cachedDisplaySize: DisplaySize? = null
+
+    fun updateCachedDisplaySize(width: Int, height: Int) {
+        if (width > 0 && height > 0) {
+            cachedDisplaySize = DisplaySize(width, height)
+        }
+    }
+
+    fun invalidateCachedDisplaySize() {
+        cachedDisplaySize = null
+    }
+
+    internal fun getCachedDisplaySize(): DisplaySize? = cachedDisplaySize
+
+    private fun resolveDisplaySize(displayId: Int): DisplaySize {
+        if (displayId == 0) {
+            val cached = cachedDisplaySize
+            if (cached != null) return cached
+        }
         val info = ShellDisplayControl.getDisplayInfo(displayId)
-        val px = normToPixel(msg.normX, info.width)
-        val py = normToPixel(msg.normY, info.height)
+        val size = DisplaySize(info.width, info.height)
+        if (displayId == 0 && info.width > 0 && info.height > 0) {
+            cachedDisplaySize = size
+        }
+        return size
+    }
+
+    fun injectTouch(msg: ShellProtocol.TouchMsg, displayId: Int = 0) {
+        val size = resolveDisplaySize(displayId)
+        val px = normToPixel(msg.normX, size.width)
+        val py = normToPixel(msg.normY, size.height)
         val pressure = (msg.pressure.coerceIn(0, 65535) / 65535.0f)
         val now = SystemClock.uptimeMillis()
 
@@ -216,9 +246,9 @@ internal class ShellInputController(
 
     fun injectScroll(msg: ShellProtocol.ScrollMsg, displayId: Int = 0) {
         if (msg.dxPx == 0 && msg.dyPx == 0) return
-        val info = ShellDisplayControl.getDisplayInfo(displayId)
-        val px = normToPixel(msg.normX, info.width)
-        val py = normToPixel(msg.normY, info.height)
+        val size = resolveDisplaySize(displayId)
+        val px = normToPixel(msg.normX, size.width)
+        val py = normToPixel(msg.normY, size.height)
         val now = SystemClock.uptimeMillis()
 
         val hScroll = scaleScrollDelta(-msg.dxPx)
@@ -517,11 +547,7 @@ internal class ShellInputController(
 
         internal fun scaleScrollDelta(px: Int): Float {
             if (px == 0) return 0f
-            val scaled = px.toFloat() / 48.0f
-            return when {
-                scaled > 0f -> scaled.coerceIn(0.05f, 16.0f)
-                else -> scaled.coerceIn(-16.0f, -0.05f)
-            }
+            return (px.toFloat() / 48.0f).coerceIn(-12.0f, 12.0f)
         }
     }
 }

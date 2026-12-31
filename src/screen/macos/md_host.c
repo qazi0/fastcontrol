@@ -24,6 +24,19 @@
 #include <time.h>
 #include <unistd.h>
 
+typedef struct HostTxSlot {
+    uint8_t *data;
+    size_t cap;
+    size_t len;
+    uint64_t pts_us;
+    MdVideoCodec codec;
+    uint16_t width;
+    uint16_t height;
+    uint8_t flags;
+    uint32_t cropped_wid;
+    bool is_cropped;
+} HostTxSlot;
+
 struct ScreenHost {
     Hub *hub;
     uint16_t listen_port;
@@ -67,6 +80,19 @@ struct ScreenHost {
     pthread_t bg_thread;
     bool bg_thread_started;
     int bg_wake_pipe[2];
+
+    /* Bounded 2-slot async video TX ring so vt_output_callback never stalls on FEC/UDP pacing. */
+    pthread_t tx_thread;
+    bool tx_thread_started;
+    pthread_mutex_t tx_mu;
+    pthread_cond_t tx_cond;
+    bool tx_stop;
+    bool tx_awaiting_idr;
+    uint32_t tx_head;
+    uint32_t tx_count;
+    uint32_t tx_next_fid;
+    uint64_t tx_purge_gen;
+    HostTxSlot tx_slots[2];
 
     pthread_mutex_t perf_mu;
     uint64_t fps_window_start_us;
@@ -165,6 +191,97 @@ static void host_sync_effective_telemetry_meta(ScreenHost *sh,
     if (out_cropped) *out_cropped = is_cropped && (cropped_wid != 0u);
 }
 
+static void host_tx_purge_locked(ScreenHost *sh, bool free_bufs) {
+    sh->tx_head = 0u;
+    sh->tx_count = 0u;
+    sh->tx_awaiting_idr = false;
+    sh->tx_purge_gen++;
+    if (free_bufs) {
+        for (size_t i = 0u; i < 2u; ++i) {
+            free(sh->tx_slots[i].data);
+            sh->tx_slots[i].data = NULL;
+            sh->tx_slots[i].cap = 0u;
+            sh->tx_slots[i].len = 0u;
+        }
+    }
+}
+
+static void host_tx_purge(ScreenHost *sh, bool free_bufs) {
+    if (!sh) return;
+    pthread_mutex_lock(&sh->tx_mu);
+    host_tx_purge_locked(sh, free_bufs);
+    pthread_cond_signal(&sh->tx_cond);
+    pthread_mutex_unlock(&sh->tx_mu);
+}
+
+static void *host_tx_thread_main(void *arg) {
+    ScreenHost *sh = (ScreenHost *)arg;
+    uint8_t *local_buf = NULL;
+    size_t local_cap = 0u;
+    uint64_t seen_purge_gen = 0u;
+
+    for (;;) {
+        HostTxSlot item;
+        memset(&item, 0, sizeof(item));
+        uint32_t wire_fid = 0u;
+
+        pthread_mutex_lock(&sh->tx_mu);
+        while (!sh->tx_stop && sh->tx_count == 0u) {
+            if (seen_purge_gen != sh->tx_purge_gen) {
+                seen_purge_gen = sh->tx_purge_gen;
+                if (local_buf != NULL) {
+                    free(local_buf);
+                    local_buf = NULL;
+                    local_cap = 0u;
+                }
+            }
+            pthread_cond_wait(&sh->tx_cond, &sh->tx_mu);
+        }
+        if (sh->tx_stop) {
+            pthread_mutex_unlock(&sh->tx_mu);
+            break;
+        }
+
+        HostTxSlot *slot = &sh->tx_slots[sh->tx_head];
+        item = *slot;
+        /* Swap slot buffer with thread-local buffer for zero-copy handoff. */
+        slot->data = local_buf;
+        slot->cap = local_cap;
+        slot->len = 0u;
+        local_buf = item.data;
+        local_cap = item.cap;
+
+        sh->tx_head = (sh->tx_head + 1u) & 1u;
+        sh->tx_count--;
+        wire_fid = ++sh->tx_next_fid;
+        if (wire_fid == 0u) {
+            wire_fid = ++sh->tx_next_fid;
+        }
+        pthread_mutex_unlock(&sh->tx_mu);
+
+        if (local_buf && item.len > 0u && sh->transport &&
+            atomic_load_explicit(&sh->connected, memory_order_acquire)) {
+            MdStatus send_st = md_transport_host_send_video(sh->transport,
+                                                            local_buf,
+                                                            item.len,
+                                                            wire_fid,
+                                                            item.pts_us,
+                                                            item.codec,
+                                                            item.width,
+                                                            item.height,
+                                                            item.flags);
+            if (send_st == MD_OK) {
+                atomic_store_explicit(&sh->last_video_frame_us, md_now_us(), memory_order_release);
+                md_transport_host_set_video_active(sh->transport, true);
+                host_send_cursor_if_changed(sh, item.cropped_wid, item.is_cropped, false);
+            }
+        }
+    }
+
+    free(local_buf);
+    return NULL;
+}
+
 static void host_on_encoded_frame(void *ctx,
                                   const uint8_t *annexb_data,
                                   size_t len,
@@ -175,8 +292,9 @@ static void host_on_encoded_frame(void *ctx,
                                   uint16_t height,
                                   bool is_keyframe,
                                   uint32_t capture_encode_us) {
+    (void)frame_id;
     ScreenHost *sh = (ScreenHost *)ctx;
-    if (!sh || !sh->transport || !annexb_data || len == 0u) {
+    if (!sh || !sh->transport || !annexb_data || len == 0u || len > MD_MAX_VIDEO_FRAME_LEN) {
         return;
     }
     if (!atomic_load_explicit(&sh->connected, memory_order_acquire)) {
@@ -230,20 +348,66 @@ static void host_on_encoded_frame(void *ctx,
                                   focused_wid,
                                   cropped_wid);
 
-    MdStatus send_st = md_transport_host_send_video(sh->transport,
-                                                    annexb_data,
-                                                    len,
-                                                    frame_id,
-                                                    pts_us,
-                                                    codec,
-                                                    width,
-                                                    height,
-                                                    flags);
-    if (send_st == MD_OK) {
-        atomic_store_explicit(&sh->last_video_frame_us, now, memory_order_release);
-        md_transport_host_set_video_active(sh->transport, true);
-        host_send_cursor_if_changed(sh, cropped_wid, is_cropped, false);
+    bool need_idr = false;
+    pthread_mutex_lock(&sh->tx_mu);
+    if (!sh->tx_stop) {
+        if (sh->tx_awaiting_idr && !is_keyframe) {
+            pthread_mutex_unlock(&sh->tx_mu);
+            return;
+        }
+        if (is_keyframe) {
+            sh->tx_awaiting_idr = false;
+            if (sh->tx_count >= 2u) {
+                /* Fresh keyframe supersedes stale queued deltas so viewer jumps straight to live. */
+                sh->tx_head = 0u;
+                sh->tx_count = 0u;
+            }
+        } else if (sh->tx_count >= 2u) {
+            /* Queue full on P-frame: shed delta cleanly and request fresh IDR so reference chain stays intact. */
+            sh->tx_awaiting_idr = true;
+            need_idr = true;
+            pthread_mutex_unlock(&sh->tx_mu);
+            atomic_store_explicit(&sh->pending_idr, true, memory_order_release);
+            sh_wake_bg(sh);
+            return;
+        }
+
+        uint32_t idx = (sh->tx_head + sh->tx_count) & 1u;
+        HostTxSlot *slot = &sh->tx_slots[idx];
+        if (slot->cap < len) {
+            size_t next_cap = (slot->cap == 0u) ? (256u * 1024u) : slot->cap;
+            while (next_cap < len) {
+                next_cap *= 2u;
+            }
+            uint8_t *nb = (uint8_t *)realloc(slot->data, next_cap);
+            if (!nb) {
+                if (!is_keyframe) {
+                    sh->tx_awaiting_idr = true;
+                    need_idr = true;
+                }
+                pthread_mutex_unlock(&sh->tx_mu);
+                if (need_idr) {
+                    atomic_store_explicit(&sh->pending_idr, true, memory_order_release);
+                    sh_wake_bg(sh);
+                }
+                return;
+            }
+            slot->data = nb;
+            slot->cap = next_cap;
+        }
+        memcpy(slot->data, annexb_data, len);
+        slot->len = len;
+        slot->pts_us = pts_us;
+        slot->codec = codec;
+        slot->width = width;
+        slot->height = height;
+        slot->flags = flags;
+        slot->cropped_wid = cropped_wid;
+        slot->is_cropped = is_cropped;
+        sh->tx_count++;
+        pthread_cond_signal(&sh->tx_cond);
     }
+    pthread_mutex_unlock(&sh->tx_mu);
 }
 
 static void host_release_inputs_if_resumed(ScreenHost *sh) {
@@ -363,6 +527,7 @@ static void host_on_session_state(void *user_ctx,
 
         atomic_store_explicit(&sh->want_capture, false, memory_order_release);
         atomic_store_explicit(&sh->last_video_frame_us, 0u, memory_order_release);
+        host_tx_purge(sh, true);
         if (sh->transport) {
             md_transport_host_set_video_active(sh->transport, false);
         }
@@ -1172,9 +1337,17 @@ ScreenHost *screen_host_create(
 
     pthread_mutex_init(&sh->lock, NULL);
     pthread_mutex_init(&sh->perf_mu, NULL);
+    pthread_mutex_init(&sh->tx_mu, NULL);
+    pthread_cond_init(&sh->tx_cond, NULL);
+    sh->tx_stop = false;
+    sh->tx_awaiting_idr = false;
+    sh->tx_head = 0u;
+    sh->tx_count = 0u;
+    sh->tx_next_fid = 0u;
+    sh->tx_purge_gen = 0u;
     sh->stream_cfg.target_width = 0u;
     sh->stream_cfg.target_height = 0u;
-    sh->stream_cfg.target_fps = 60u;
+    sh->stream_cfg.target_fps = 120u;
     sh->stream_cfg.max_bitrate_kbps = 65000u;
     sh->stream_cfg.codec = MD_CODEC_HEVC;
     sh->stream_cfg.preset = MD_QUALITY_CRISP_TEXT;
@@ -1193,6 +1366,8 @@ ScreenHost *screen_host_create(
     tcfg.callbacks.on_session_state = host_on_session_state;
 
     if (md_transport_host_create(&tcfg, &sh->transport) != MD_OK) {
+        pthread_cond_destroy(&sh->tx_cond);
+        pthread_mutex_destroy(&sh->tx_mu);
         pthread_mutex_destroy(&sh->perf_mu);
         pthread_mutex_destroy(&sh->lock);
         md_identity_wipe(&sh->identity);
@@ -1218,8 +1393,26 @@ RelayStatus screen_host_start(ScreenHost *sh) {
     if (md_transport_host_start(sh->transport) != MD_OK) {
         return STATUS_ERR_IO;
     }
+    pthread_mutex_lock(&sh->tx_mu);
+    sh->tx_stop = false;
+    sh->tx_awaiting_idr = false;
+    sh->tx_head = 0u;
+    sh->tx_count = 0u;
+    pthread_mutex_unlock(&sh->tx_mu);
+    if (pthread_create(&sh->tx_thread, NULL, host_tx_thread_main, sh) != 0) {
+        md_transport_stop(sh->transport);
+        return STATUS_ERR_IO;
+    }
+    sh->tx_thread_started = true;
+
     atomic_store_explicit(&sh->stop_bg, false, memory_order_release);
     if (pthread_create(&sh->bg_thread, NULL, host_bg_thread_main, sh) != 0) {
+        pthread_mutex_lock(&sh->tx_mu);
+        sh->tx_stop = true;
+        pthread_cond_broadcast(&sh->tx_cond);
+        pthread_mutex_unlock(&sh->tx_mu);
+        pthread_join(sh->tx_thread, NULL);
+        sh->tx_thread_started = false;
         md_transport_stop(sh->transport);
         return STATUS_ERR_IO;
     }
@@ -1245,6 +1438,18 @@ void screen_host_stop(ScreenHost *sh) {
     }
     host_destroy_capture_locked_release(sh);
     host_set_latency_activity(sh, false);
+
+    if (sh->tx_thread_started) {
+        pthread_mutex_lock(&sh->tx_mu);
+        sh->tx_stop = true;
+        host_tx_purge_locked(sh, true);
+        pthread_cond_broadcast(&sh->tx_cond);
+        pthread_mutex_unlock(&sh->tx_mu);
+        pthread_join(sh->tx_thread, NULL);
+        sh->tx_thread_started = false;
+    } else {
+        host_tx_purge(sh, true);
+    }
 
     if (sh->transport != NULL) {
         md_transport_host_set_video_active(sh->transport, false);
@@ -1274,6 +1479,9 @@ void screen_host_destroy(ScreenHost *sh) {
     }
     if (sh->bg_wake_pipe[0] >= 0) close(sh->bg_wake_pipe[0]);
     if (sh->bg_wake_pipe[1] >= 0) close(sh->bg_wake_pipe[1]);
+    host_tx_purge(sh, true);
+    pthread_cond_destroy(&sh->tx_cond);
+    pthread_mutex_destroy(&sh->tx_mu);
     pthread_mutex_destroy(&sh->perf_mu);
     pthread_mutex_destroy(&sh->lock);
     md_identity_wipe(&sh->identity);

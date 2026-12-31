@@ -12,6 +12,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -61,6 +64,7 @@ data class AndroidHostUiState(
     val httpPort: Int = AndroidHostSettings.DEFAULT_HTTP_PORT,
     val udpPort: Int = MdConstants.DEFAULT_PORT,
     val primaryUrl: String = "",
+    val tailscaleUrl: String = "",
     val allUrls: List<String> = emptyList(),
     val pairingUri: String = "",
     val tlsPinHex: String = "",
@@ -97,14 +101,33 @@ class AndroidHostService : Service() {
             "fc-host-input",
         ).apply { isDaemon = true }
     }
+    private val inputCoalescer = HostInputCoalescer(
+        executor = inputExecutor,
+        onMouse = { action, button, x, y -> activeBackend?.injectMouse(action, button, x, y) },
+        onScroll = { dxPx, dyPx, phase -> activeBackend?.injectScroll(dxPx, dyPx, phase) },
+    )
     private val running = AtomicBoolean(false)
     private val mediaProjectionFgsActive = AtomicBoolean(false)
     private val pendingIdrRequested = AtomicBoolean(false)
     private val pendingBitrateBps = AtomicInteger(0)
+    private val lastForwardedBitrateBps = AtomicInteger(0)
     private val idleTeardownGen = AtomicLong(0L)
+    private val connectStartGen = AtomicLong(0L)
     private val streamLocksGuard = Any()
     private var wifiLock: WifiManager.WifiLock? = null
     private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var bootstrapWakeLock: PowerManager.WakeLock? = null
+    private val wakeLockRenewRunnable = object : Runnable {
+        override fun run() {
+            if (!running.get() || !peerConnected) return
+            synchronized(streamLocksGuard) {
+                cpuWakeLock?.let { wl ->
+                    runCatching { wl.acquire(CPU_WAKE_LOCK_MS) }
+                }
+            }
+            mainHandler.postDelayed(this, CPU_WAKE_LOCK_RENEW_MS)
+        }
+    }
 
     private lateinit var store: HostIdentityStore
     private lateinit var nsdAdvertiser: HostNsdAdvertiser
@@ -123,6 +146,11 @@ class AndroidHostService : Service() {
     @Volatile private var tier2Backend: Tier2MediaProjectionBackend? = null
     @Volatile private var activeBackend: HostCaptureBackend? = null
     @Volatile private var lastStreamRequest = HostStreamRequest()
+    @Volatile private var activeWifiBudget = WifiLinkBudget(
+        defaultBitrateKbps = HOST_WIFI_DEFAULT_BITRATE_KBPS,
+        maxBitrateKbps = HOST_WIFI_MAX_BITRATE_KBPS,
+        lanFloorKbps = HOST_LAN_BITRATE_FLOOR_KBPS,
+    )
     @Volatile private var peerConnected = false
     @Volatile private var peerName = ""
     @Volatile private var peerIp = ""
@@ -158,16 +186,11 @@ class AndroidHostService : Service() {
             flags: Int,
         ) {
             worker.execute {
+                val budget = refreshWifiLinkBudgetAndApplyNative()
                 val maxW = if (targetWidth > 0) targetWidth.coerceIn(256, 8192) else 0
                 val maxH = if (targetHeight > 0) targetHeight.coerceIn(256, 8192) else 0
-                val fps = if (targetFps > 0) targetFps.coerceIn(15, 120) else 120
-                // Clamp phone Wi-Fi bitrate to the proven 20-32 Mbps sweet spot (#254) for
-                // crisp 40-82 KB IDRs and 0% Wi-Fi packet loss.
-                val requestedKbps = if (maxBitrateKbps > 0) {
-                    maxBitrateKbps.coerceIn(500, HOST_WIFI_MAX_BITRATE_KBPS)
-                } else {
-                    HOST_WIFI_DEFAULT_BITRATE_KBPS
-                }
+                val fps = if (targetFps > 0) targetFps.coerceIn(15, 240) else 120
+                val requestedKbps = resolveInitialBitrateKbps(maxBitrateKbps, budget)
                 val bitrateBps = requestedKbps * 1000
                 val streamAudio = (flags and STREAM_FLAG_AUDIO) != 0
                 val req = HostStreamRequest(
@@ -183,8 +206,11 @@ class AndroidHostService : Service() {
                     streamAudio = streamAudio,
                 )
                 lastStreamRequest = req
+                // Cancel any pending initial connect debounce now that viewer config arrived.
+                connectStartGen.incrementAndGet()
                 val cur = activeBackend
                 if (cur != null && cur.isActive) {
+                    lastForwardedBitrateBps.set(bitrateBps)
                     cur.reconfigure(req)
                     val h = nativeHostHandle
                     if (h != 0L) {
@@ -199,7 +225,7 @@ class AndroidHostService : Service() {
         override fun onIdrRequested() {
             val cur = activeBackend
             if (cur != null && cur.isActive) {
-                inputExecutor.execute { activeBackend?.requestKeyframe() }
+                inputCoalescer.enqueueTask(priority = true) { activeBackend?.requestKeyframe() }
             } else {
                 // Latch initial MD_HS_FLAG_WANT_IDR while capture backend is starting up.
                 pendingIdrRequested.set(true)
@@ -207,39 +233,51 @@ class AndroidHostService : Service() {
         }
 
         override fun onBitrateTarget(targetKbps: Int, targetFps: Int) {
-            val bps = targetKbps.coerceIn(500, HOST_WIFI_MAX_BITRATE_KBPS) * 1000
+            val budget = activeWifiBudget
+            val clampedKbps = clampAbrBitrateKbps(
+                targetKbps = targetKbps,
+                lanFloorKbps = budget.lanFloorKbps,
+                maxKbps = budget.maxBitrateKbps,
+            )
+            val bps = clampedKbps * 1000
+            if (bps == lastForwardedBitrateBps.get() && pendingBitrateBps.get() == 0) {
+                return
+            }
             val hadPending = pendingBitrateBps.getAndSet(bps) != 0
             if (!hadPending) {
-                inputExecutor.execute {
+                inputCoalescer.enqueueTask(priority = true) {
                     val latest = pendingBitrateBps.getAndSet(0)
-                    if (latest > 0) {
-                        activeBackend?.setBitrate(latest)
+                    val backend = activeBackend
+                    if (latest > 0 && backend != null && backend.isActive &&
+                        latest != lastForwardedBitrateBps.getAndSet(latest)
+                    ) {
+                        backend.setBitrate(latest)
                     }
                 }
             }
         }
 
         override fun onMouseInput(action: Int, button: Int, clickCount: Int, modifiers: Int, x: Int, y: Int) {
-            inputExecutor.execute { activeBackend?.injectMouse(action, button, x, y) }
+            inputCoalescer.enqueueMouse(action, button, x, y)
         }
 
         override fun onScrollInput(dxPx: Int, dyPx: Int, modifiers: Int, phase: Int) {
-            inputExecutor.execute { activeBackend?.injectScroll(dxPx, dyPx, phase) }
+            inputCoalescer.enqueueScroll(dxPx, dyPx, phase)
         }
 
         override fun onKeyInput(macKeycode: Int, isDown: Boolean, modifiers: Int) {
-            inputExecutor.execute { activeBackend?.injectKey(macKeycode, isDown, modifiers) }
+            inputCoalescer.enqueueTask { activeBackend?.injectKey(macKeycode, isDown, modifiers) }
         }
 
         override fun onTextInput(utf8Bytes: ByteArray) {
             val text = String(utf8Bytes, Charsets.UTF_8)
             if (text.isNotEmpty()) {
-                inputExecutor.execute { activeBackend?.injectText(text) }
+                inputCoalescer.enqueueTask { activeBackend?.injectText(text) }
             }
         }
 
         override fun onMacroInput(macroKind: Int) {
-            inputExecutor.execute { handleMacro(macroKind) }
+            inputCoalescer.enqueueTask { handleMacro(macroKind) }
         }
 
         override fun onClipboardText(utf8Bytes: ByteArray) {
@@ -274,6 +312,7 @@ class AndroidHostService : Service() {
         override fun onPeerDisconnect() {
             worker.execute {
                 idleTeardownGen.incrementAndGet()
+                connectStartGen.incrementAndGet()
                 peerConnected = false
                 peerName = ""
                 peerIp = ""
@@ -466,6 +505,7 @@ class AndroidHostService : Service() {
             }
             worker.execute {
                 idleTeardownGen.incrementAndGet()
+                connectStartGen.incrementAndGet()
                 peerConnected = false
                 peerName = ""
                 peerIp = ""
@@ -519,6 +559,10 @@ class AndroidHostService : Service() {
                     .put("captureMode", currentCaptureMode().jsonValue),
             )
         }
+
+        override fun onIncomingConnection() {
+            acquireBootstrapWakeLock(INCOMING_CONN_WAKE_LOCK_MS)
+        }
     }
 
     override fun onCreate() {
@@ -567,6 +611,8 @@ class AndroidHostService : Service() {
 
     override fun onDestroy() {
         running.set(false)
+        connectStartGen.incrementAndGet()
+        idleTeardownGen.incrementAndGet()
         if (instance === this) instance = null
         networkMonitor?.stop()
         networkMonitor = null
@@ -577,6 +623,7 @@ class AndroidHostService : Service() {
         synchronized(backendLock) {
             stopCaptureBackendLocked()
         }
+        inputCoalescer.clear()
         releaseStreamingLocks()
         val h = nativeHostHandle
         nativeHostHandle = 0L
@@ -640,6 +687,7 @@ class AndroidHostService : Service() {
             if (startRc != MD_OK) {
                 throw IllegalStateException("nativeHostStart failed ($startRc)")
             }
+            refreshWifiLinkBudgetAndApplyNative()
 
             // 2. Start HTTP/HTTPS + RFC 6455 /ws server.
             val sslCtx = if (settings.useTls) {
@@ -667,6 +715,7 @@ class AndroidHostService : Service() {
                     udpPort = actualUdp,
                     useTls = settings.useTls,
                     token = bearerToken,
+                    tailscaleIp = currentTailscaleIp(),
                 ),
             )
 
@@ -725,8 +774,96 @@ class AndroidHostService : Service() {
                 }
             }
         }
-        nsdAdvertiser.refreshOnNetworkChange()
+        nsdAdvertiser.refreshOnNetworkChange(tailscaleIp = currentTailscaleIp())
+        val budget = refreshWifiLinkBudgetAndApplyNative()
+        val cur = activeBackend
+        if (cur != null && cur.isActive) {
+            val curBps = lastForwardedBitrateBps.get()
+            val maxBps = budget.maxBitrateKbps * 1000
+            if (curBps > maxBps) {
+                lastForwardedBitrateBps.set(maxBps)
+                inputCoalescer.enqueueTask(priority = true) { activeBackend?.setBitrate(maxBps) }
+            }
+        }
+        httpServer?.bumpAndBroadcastControlPanel()
     }
+
+    private fun refreshWifiLinkBudgetAndApplyNative(): WifiLinkBudget {
+        val (isWifi, freqMhz, linkMbps) = queryActiveWifiLink()
+        val budget = computeWifiLinkBudget(
+            frequencyMhz = freqMhz,
+            linkSpeedMbps = linkMbps,
+            isWifi = isWifi,
+        )
+        activeWifiBudget = budget
+        val h = nativeHostHandle
+        if (h != 0L) {
+            ScreenHostNative.nativeHostSetMaxBitrateKbps(h, budget.maxBitrateKbps)
+        }
+        Log.i(
+            TAG,
+            "Wi-Fi link budget: isWifi=$isWifi wifiFreq=${freqMhz}MHz txLink=${linkMbps}Mbps " +
+                "defaultKbps=${budget.defaultBitrateKbps} maxKbps=${budget.maxBitrateKbps} floorKbps=${budget.lanFloorKbps}",
+        )
+        return budget
+    }
+
+    private fun queryActiveWifiLink(): Triple<Boolean, Int, Int> {
+        var wifiInfo: WifiInfo? = null
+        var hasWifiTransport = false
+        runCatching {
+            val cm = applicationContext.getSystemService(ConnectivityManager::class.java)
+            if (cm != null) {
+                val activeCaps = cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+                if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                    hasWifiTransport = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        wifiInfo = activeCaps.transportInfo as? WifiInfo
+                    }
+                }
+                if (wifiInfo == null) {
+                    // When VPN (e.g. Tailscale) is activeNetwork, inspect allNetworks for underlying Wi-Fi.
+                    @Suppress("DEPRECATION")
+                    for (net in cm.allNetworks) {
+                        val caps = cm.getNetworkCapabilities(net) ?: continue
+                        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+                        hasWifiTransport = true
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val info = caps.transportInfo as? WifiInfo
+                            if (info != null) {
+                                wifiInfo = info
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (wifiInfo == null) {
+            runCatching {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                val fallback = wm?.connectionInfo
+                if (fallback != null && (fallback.frequency > 0 || fallback.linkSpeed > 0)) {
+                    wifiInfo = fallback
+                    hasWifiTransport = true
+                }
+            }
+        }
+        val info = wifiInfo ?: return Triple(hasWifiTransport, 0, 0)
+        val freq = runCatching { info.frequency }.getOrDefault(0)
+        val txMbps = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.txLinkSpeedMbps > 0) {
+                info.txLinkSpeedMbps
+            } else {
+                info.linkSpeed
+            }
+        }.getOrDefault(0)
+        return Triple(true, freq, txMbps)
+    }
+
+    private fun currentTailscaleIp(): String =
+        HostNetworkAddresses.discoverIpv4Addresses().firstOrNull { it.kind == "tailscale" }?.ip.orEmpty()
 
     private fun maybeReprobeTurbo(timeoutMs: Int = 400) {
         if (peerConnected) return
@@ -756,7 +893,7 @@ class AndroidHostService : Service() {
                 displayHeight = ack.dispH
             }
             if (ack.maxRefreshHz > 0) {
-                turboMaxFps = ack.maxRefreshHz.coerceIn(60, 120)
+                turboMaxFps = ack.maxRefreshHz.coerceIn(60, 240)
             }
             turboHevcSupported = ack.supportsHevc
             screenOff = ack.physicalScreenOff
@@ -777,23 +914,39 @@ class AndroidHostService : Service() {
                 peerIp = telemetry.peerIp
                 lastSentAndroidStatePacked = -1
                 acquireStreamingLocks()
-                synchronized(backendLock) {
+                val alreadyActive = synchronized(backendLock) {
                     val cur = activeBackend
                     if (cur != null && cur.isActive) {
+                        connectStartGen.incrementAndGet()
                         cur.reconfigure(lastStreamRequest)
                         val h = nativeHostHandle
                         if (h != 0L) {
                             ScreenHostNative.nativeHostSetActiveCodec(h, cur.activeCodec)
                             ScreenHostNative.nativeHostSetVideoActive(h, true)
                         }
-                        if (pendingIdrRequested.getAndSet(false)) {
-                            cur.requestKeyframe()
-                        } else {
-                            cur.requestKeyframe()
-                        }
+                        pendingIdrRequested.set(false)
+                        cur.requestKeyframe()
+                        true
                     } else {
-                        startCaptureBackendLocked(lastStreamRequest)
+                        false
                     }
+                }
+                if (!alreadyActive) {
+                    // Wait up to 35 ms for MD_CTRL_STREAM_CONFIG before starting capture so we
+                    // configure MediaCodec once with the viewer's exact FPS/bitrate/codec.
+                    val startGen = connectStartGen.incrementAndGet()
+                    mainHandler.postDelayed(
+                        {
+                            if (connectStartGen.get() == startGen && peerConnected && running.get()) {
+                                worker.execute {
+                                    if (connectStartGen.get() == startGen && peerConnected && running.get()) {
+                                        startCaptureBackendLocked(lastStreamRequest)
+                                    }
+                                }
+                            }
+                        },
+                        INITIAL_STREAM_CONFIG_WAIT_MS,
+                    )
                 }
                 emitAndroidStateToPeer(force = true)
                 publishUiState()
@@ -803,6 +956,7 @@ class AndroidHostService : Service() {
             MdConstants.STATE_IDLE -> {
                 // Brief 150 ms grace window so MD_STATE_IDLE -> MD_STATE_CONNECTED session replace
                 // does not tear down VirtualDisplay/MediaCodec, while genuine idle stops cleanly.
+                connectStartGen.incrementAndGet()
                 val gen = idleTeardownGen.incrementAndGet()
                 mainHandler.postDelayed(
                     {
@@ -827,6 +981,7 @@ class AndroidHostService : Service() {
             }
             MdConstants.STATE_DISCONNECTED -> {
                 idleTeardownGen.incrementAndGet()
+                connectStartGen.incrementAndGet()
                 peerConnected = false
                 peerName = ""
                 peerIp = ""
@@ -845,8 +1000,13 @@ class AndroidHostService : Service() {
 
     private fun startCaptureBackendLocked(request: HostStreamRequest) {
         synchronized(backendLock) {
+            val budget = refreshWifiLinkBudgetAndApplyNative()
+            val clampedKbps = resolveInitialBitrateKbps(request.bitrateBps / 1000, budget)
+            val effectiveRequest = request.copy(bitrateBps = clampedKbps * 1000)
+
             if (activeBackend?.isActive == true) {
-                activeBackend?.reconfigure(request)
+                lastForwardedBitrateBps.set(effectiveRequest.bitrateBps)
+                activeBackend?.reconfigure(effectiveRequest)
                 if (pendingIdrRequested.getAndSet(false)) {
                     activeBackend?.requestKeyframe()
                 }
@@ -855,21 +1015,25 @@ class AndroidHostService : Service() {
             val h = nativeHostHandle
             // Mark video active + codec BEFORE starting capture so frame 0 IDR is never dropped.
             if (h != 0L) {
-                ScreenHostNative.nativeHostSetActiveCodec(h, request.codec)
+                ScreenHostNative.nativeHostSetActiveCodec(h, effectiveRequest.codec)
                 ScreenHostNative.nativeHostSetVideoActive(h, true)
             }
 
             // Prefer Turbo Mode (127.0.0.1:47919) first.
             val turbo = turboBackend
             if (turbo != null && store.loadShellIpcSecretBytes() != null) {
-                if (turbo.start(request, backendCallbacks)) {
+                if (turbo.start(effectiveRequest, backendCallbacks)) {
                     activeBackend = turbo
                     turboAvailable = true
+                    lastForwardedBitrateBps.set(effectiveRequest.bitrateBps)
                     displayWidth = turbo.displayWidth
                     displayHeight = turbo.displayHeight
                     screenOff = turbo.isScreenOff
                     locked = turbo.isLocked
                     lastError = ""
+                    if (!turbo.isScreenOn && !turbo.isScreenOff) {
+                        wakeDisplay()
+                    }
                     if (peerConnected) acquireStreamingLocks()
                     if (h != 0L) {
                         ScreenHostNative.nativeHostSetActiveCodec(h, turbo.activeCodec)
@@ -889,13 +1053,18 @@ class AndroidHostService : Service() {
 
             // Automatic fallback to Tier 2 Pure App Mode (MediaProjection + AccessibilityService).
             val tier2 = tier2Backend
-            if (tier2 != null && tier2.start(request, backendCallbacks)) {
+            if (tier2 != null && tier2.start(effectiveRequest, backendCallbacks)) {
                 activeBackend = tier2
+                lastForwardedBitrateBps.set(effectiveRequest.bitrateBps)
                 displayWidth = tier2.displayWidth
                 displayHeight = tier2.displayHeight
                 screenOff = false
                 locked = tier2.isLocked
                 lastError = ""
+                val pm = getSystemService(PowerManager::class.java)
+                if (pm != null && !pm.isInteractive) {
+                    wakeDisplay()
+                }
                 if (peerConnected) acquireStreamingLocks()
                 if (h != 0L) {
                     ScreenHostNative.nativeHostSetActiveCodec(h, tier2.activeCodec)
@@ -922,6 +1091,8 @@ class AndroidHostService : Service() {
         synchronized(backendLock) {
             pendingIdrRequested.set(false)
             pendingBitrateBps.set(0)
+            lastForwardedBitrateBps.set(0)
+            inputCoalescer.clear()
             val cur = activeBackend
             activeBackend = null
             cur?.stop()
@@ -934,6 +1105,19 @@ class AndroidHostService : Service() {
                 setMediaProjectionFgs(false)
             }
             releaseStreamingLocks()
+        }
+    }
+
+    private fun acquireBootstrapWakeLock(timeoutMs: Long = BOOTSTRAP_WAKE_LOCK_MS) {
+        synchronized(streamLocksGuard) {
+            if (cpuWakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            val wl = bootstrapWakeLock ?: runCatching {
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fastcontrol:host_bootstrap").apply {
+                    setReferenceCounted(false)
+                }
+            }.getOrNull()?.also { bootstrapWakeLock = it } ?: return
+            runCatching { wl.acquire(timeoutMs) }
         }
     }
 
@@ -962,15 +1146,24 @@ class AndroidHostService : Service() {
                     runCatching {
                         pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fastcontrol:host_stream").apply {
                             setReferenceCounted(false)
-                            acquire(4L * 60L * 60L * 1000L)
+                            acquire(CPU_WAKE_LOCK_MS)
                         }
                     }.onSuccess { cpuWakeLock = it }
                 }
+            } else {
+                runCatching { cpuWakeLock?.acquire(CPU_WAKE_LOCK_MS) }
             }
+            bootstrapWakeLock?.let { lock ->
+                runCatching { if (lock.isHeld) lock.release() }
+            }
+            bootstrapWakeLock = null
         }
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
+        mainHandler.postDelayed(wakeLockRenewRunnable, CPU_WAKE_LOCK_RENEW_MS)
     }
 
     private fun releaseStreamingLocks() {
+        mainHandler.removeCallbacks(wakeLockRenewRunnable)
         synchronized(streamLocksGuard) {
             wifiLock?.let { lock ->
                 runCatching { if (lock.isHeld) lock.release() }
@@ -980,6 +1173,10 @@ class AndroidHostService : Service() {
                 runCatching { if (lock.isHeld) lock.release() }
             }
             cpuWakeLock = null
+            bootstrapWakeLock?.let { lock ->
+                runCatching { if (lock.isHeld) lock.release() }
+            }
+            bootstrapWakeLock = null
         }
     }
 
@@ -1002,6 +1199,7 @@ class AndroidHostService : Service() {
     }
 
     private fun handleBootstrapRequest(body: JSONObject): HostHttpActionResult {
+        acquireBootstrapWakeLock()
         val h = nativeHostHandle
         if (h == 0L) {
             return HostHttpActionResult(503, JSONObject().put("available", false).put("error", "host not running"))
@@ -1104,6 +1302,7 @@ class AndroidHostService : Service() {
             .put("rev", rev)
             .put("host", settings.hostName)
             .put("platform", "android")
+            .put("urls", JSONArray(httpDelegate.getReachableUrls()))
             .put("capabilities", HostHttpServer.androidCapabilitiesJson(includeSpeech = true))
             .put(
                 "screen",
@@ -1408,7 +1607,7 @@ class AndroidHostService : Service() {
         val subtitle = when {
             peerConnected && peerName.isNotBlank() -> "Controlled By $peerName"
             peerConnected -> "Controlled From Mac"
-            turboAvailable -> "Ready (Turbo 120 FPS)"
+            turboAvailable -> "Ready (Turbo)"
             else -> "Ready For Mac Connection"
         }
         val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -1461,7 +1660,16 @@ class AndroidHostService : Service() {
             .getOrDefault(false)
 
     private fun publishUiState(serviceRunning: Boolean = running.get()) {
-        val urls = if (serviceRunning) httpDelegate.getReachableUrls() else emptyList()
+        val addrs = if (serviceRunning) HostNetworkAddresses.discoverIpv4Addresses() else emptyList()
+        val port = httpDelegate.getHttpPort()
+        val urls = if (serviceRunning) HostNetworkAddresses.buildUrls(settings.useTls, port, addrs) else emptyList()
+        val tsIp = addrs.firstOrNull { it.kind == "tailscale" }?.ip.orEmpty()
+        val tsUrl = if (serviceRunning && tsIp.isNotEmpty()) {
+            val scheme = if (settings.useTls) "https" else "http"
+            "$scheme://$tsIp:$port"
+        } else {
+            ""
+        }
         val pin = if (serviceRunning && settings.useTls) tlsMaterial?.pinHex.orEmpty() else ""
         val uri = if (serviceRunning && urls.isNotEmpty() && bearerToken.isNotEmpty()) {
             HostNetworkAddresses.buildPairingUri(
@@ -1486,9 +1694,10 @@ class AndroidHostService : Service() {
             accessibilityEnabled = isAccessibilityEnabled(this),
             hasMediaProjectionGrant = mediaProjectionGrant != null,
             hostName = settings.hostName,
-            httpPort = httpDelegate.getHttpPort(),
+            httpPort = port,
             udpPort = httpDelegate.getUdpPort(),
             primaryUrl = urls.firstOrNull().orEmpty(),
+            tailscaleUrl = tsUrl,
             allUrls = urls,
             pairingUri = uri,
             tlsPinHex = pin,
@@ -1499,6 +1708,24 @@ class AndroidHostService : Service() {
             pairedDeviceCount = pairedCount,
             lastError = lastError,
         )
+    }
+
+    internal fun stopTurboDaemonInternal() {
+        worker.execute {
+            synchronized(backendLock) {
+                if (activeBackend?.mode == HostCaptureMode.TURBO) {
+                    stopCaptureBackendLocked()
+                }
+            }
+            val secret = store.loadShellIpcSecretBytes()
+            if (secret != null) {
+                ShellDaemonClient().shutdownDaemon(secret)
+            }
+            turboAvailable = false
+            publishUiState()
+            updateNotification()
+            httpServer?.bumpAndBroadcastControlPanel()
+        }
     }
 
     internal fun generateNewPairingCode(): HostPairingCode? {
@@ -1519,8 +1746,77 @@ class AndroidHostService : Service() {
         private const val STREAM_FLAG_AUDIO = 1 shl 3
         private const val TURBO_REPROBE_COOLDOWN_MS = 1_500L
         private const val IDLE_RECONNECT_GRACE_MS = 150L
-        private const val HOST_WIFI_DEFAULT_BITRATE_KBPS = 20_000
-        private const val HOST_WIFI_MAX_BITRATE_KBPS = 32_000
+        private const val INITIAL_STREAM_CONFIG_WAIT_MS = 35L
+        private const val INCOMING_CONN_WAKE_LOCK_MS = 3_000L
+        private const val BOOTSTRAP_WAKE_LOCK_MS = 10_000L
+        private const val CPU_WAKE_LOCK_MS = 4L * 60L * 60L * 1000L
+        private const val CPU_WAKE_LOCK_RENEW_MS = 3L * 60L * 60L * 1000L
+        internal const val HOST_WIFI_DEFAULT_BITRATE_KBPS = 24_000
+        internal const val HOST_WIFI_MAX_BITRATE_KBPS = 36_000
+        internal const val HOST_LAN_BITRATE_FLOOR_KBPS = 10_000
+        internal const val HOST_SEVERE_LOSS_BITRATE_THRESHOLD_KBPS = 4_000
+
+        internal data class WifiLinkBudget(
+            val defaultBitrateKbps: Int,
+            val maxBitrateKbps: Int,
+            val lanFloorKbps: Int,
+        )
+
+        internal fun computeWifiLinkBudget(
+            frequencyMhz: Int,
+            linkSpeedMbps: Int,
+            isWifi: Boolean = true,
+        ): WifiLinkBudget {
+            if (!isWifi || (frequencyMhz <= 0 && linkSpeedMbps <= 0)) {
+                return WifiLinkBudget(
+                    defaultBitrateKbps = HOST_WIFI_DEFAULT_BITRATE_KBPS,
+                    maxBitrateKbps = HOST_WIFI_MAX_BITRATE_KBPS,
+                    lanFloorKbps = HOST_LAN_BITRATE_FLOOR_KBPS,
+                )
+            }
+            val is24Ghz = frequencyMhz in 2400..2500
+            val isLowPhy = linkSpeedMbps in 1..90
+            val isVeryLowPhy = linkSpeedMbps in 1..45
+            val (defaultKbps, maxKbps) = when {
+                isVeryLowPhy -> 8_000 to 10_000
+                is24Ghz || isLowPhy -> 12_000 to 14_000
+                frequencyMhz >= 4900 && linkSpeedMbps in 91..250 -> 18_000 to 24_000
+                else -> HOST_WIFI_DEFAULT_BITRATE_KBPS to HOST_WIFI_MAX_BITRATE_KBPS
+            }
+            val floorKbps = minOf(HOST_LAN_BITRATE_FLOOR_KBPS, (maxKbps * 6) / 10)
+            return WifiLinkBudget(
+                defaultBitrateKbps = defaultKbps,
+                maxBitrateKbps = maxKbps,
+                lanFloorKbps = floorKbps,
+            )
+        }
+
+        internal fun resolveInitialBitrateKbps(
+            requestedKbps: Int,
+            budget: WifiLinkBudget,
+        ): Int {
+            if (requestedKbps <= 0) return budget.defaultBitrateKbps
+            // On constrained Wi-Fi links (2.4 GHz or moderate PHY), start cleanly at defaultBitrateKbps
+            // when the viewer requests higher, letting ABR probe up to maxBitrateKbps only if clean.
+            val cap = if (budget.maxBitrateKbps < HOST_WIFI_MAX_BITRATE_KBPS) {
+                budget.defaultBitrateKbps
+            } else {
+                budget.maxBitrateKbps
+            }
+            return requestedKbps.coerceIn(500, cap)
+        }
+
+        internal fun clampAbrBitrateKbps(
+            targetKbps: Int,
+            lanFloorKbps: Int = HOST_LAN_BITRATE_FLOOR_KBPS,
+            severeThresholdKbps: Int = HOST_SEVERE_LOSS_BITRATE_THRESHOLD_KBPS,
+            maxKbps: Int = HOST_WIFI_MAX_BITRATE_KBPS,
+        ): Int {
+            val raw = targetKbps.coerceIn(500, maxKbps)
+            // Keep crisp quality above the link-proportional LAN floor across transient Wi-Fi jitter;
+            // allow dropping below the LAN floor when ABR signals severe sustained loss (<= 4 Mbps).
+            return if (raw <= severeThresholdKbps) raw else maxOf(raw, lanFloorKbps)
+        }
 
         @Volatile private var instance: AndroidHostService? = null
         @Volatile private var mediaProjectionGrant: Pair<Int, Intent>? = null
@@ -1581,6 +1877,25 @@ class AndroidHostService : Service() {
             } else {
                 refreshIdleSnapshot(context.applicationContext)
             }
+        }
+
+        fun stopTurboDaemon(context: Context) {
+            val svc = instance
+            if (svc != null) {
+                svc.stopTurboDaemonInternal()
+                return
+            }
+            val app = context.applicationContext
+            Thread({
+                val secret = HostIdentityStore(app).loadShellIpcSecretBytes()
+                if (secret != null) {
+                    ShellDaemonClient().shutdownDaemon(secret)
+                }
+                _stateFlow.value = _stateFlow.value.copy(
+                    turboAvailable = false,
+                    activeMode = if (mediaProjectionGrant != null) "tier2" else "none",
+                )
+            }, "fc-host-turbo-stop").apply { isDaemon = true; start() }
         }
 
         internal fun generatePairingCode(): HostPairingCode? = instance?.generateNewPairingCode()

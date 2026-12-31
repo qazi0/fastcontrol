@@ -3472,6 +3472,359 @@ static void test_screen_perf_nack_flush_idr_and_abr_hysteresis(void) {
           "ABR learned congestion ceiling must slowly decay upward after >= 12 s of clean link");
 }
 
+/* 24. Wi-Fi ABR resilience, 0-RTT FEC zero-false-loss, upstream frame-gap IDR, adaptive LAN timing, 240 fps */
+typedef struct ZeroLossFecCtx {
+    MdVideoReassembler *reasm;
+    size_t frames_out;
+    size_t dropped_injected;
+} ZeroLossFecCtx;
+
+static void zero_loss_on_frame(void *ctx,
+                               const uint8_t *frame_data,
+                               size_t frame_len,
+                               uint32_t frame_id,
+                               uint64_t pts_us,
+                               MdVideoCodec codec,
+                               uint16_t width,
+                               uint16_t height,
+                               uint8_t flags) {
+    (void)frame_data;
+    (void)frame_len;
+    (void)frame_id;
+    (void)pts_us;
+    (void)codec;
+    (void)width;
+    (void)height;
+    (void)flags;
+    ZeroLossFecCtx *z = (ZeroLossFecCtx *)ctx;
+    z->frames_out += 1u;
+}
+
+static MdStatus zero_loss_emit_cb(void *ctx,
+                                  const MdVideoShardHeader *hdr,
+                                  const uint8_t *payload) {
+    ZeroLossFecCtx *z = (ZeroLossFecCtx *)ctx;
+    bool is_parity = (hdr->flags & MD_VIDEO_FLAG_PARITY) != 0u;
+    /* Drop 2 data shards in distinct strided FEC groups (both 0-RTT recoverable by XOR parity). */
+    if (!is_parity && (hdr->shard_idx == 0u || hdr->shard_idx == 1u)) {
+        z->dropped_injected += 1u;
+        return MD_OK;
+    }
+    md_video_reasm_push_shard(z->reasm, hdr, payload, 1000000ULL + (uint64_t)hdr->frame_id * 16000ULL,
+                              zero_loss_on_frame, z, NULL, NULL);
+    return MD_OK;
+}
+
+static void test_screen_wifi_abr_fec_gap_and_240fps(void) {
+    /* (a) 0-RTT XOR FEC recovery must NOT inflate loss_permille or cut ABR bitrate */
+    MdFecSender sender;
+    MdVideoReassembler reasm;
+    CHECK(md_fec_sender_init(&sender) == MD_OK, "md_fec_sender_init failed");
+    CHECK(md_video_reasm_init(&reasm) == MD_OK, "md_video_reasm_init failed");
+    md_fec_sender_set_network(&sender, 0u, 4000u);
+    md_video_reasm_set_rtt_us(&reasm, 4000u);
+
+    uint8_t pframe[24 * MD_MAX_VIDEO_DATA_SHARD];
+    memset(pframe, 0xA5, sizeof(pframe));
+    ZeroLossFecCtx zctx;
+    memset(&zctx, 0, sizeof(zctx));
+    zctx.reasm = &reasm;
+
+    for (uint32_t fid = 1u; fid <= 3u; ++fid) {
+        CHECK(md_fec_sender_send_frame(&sender, pframe, sizeof(pframe), fid,
+                                       1000000ULL + (uint64_t)fid * 16667ULL,
+                                       MD_CODEC_HEVC, 1080u, 2400u, 0u,
+                                       zero_loss_emit_cb, &zctx) == MD_OK,
+              "FEC send P-frame failed");
+    }
+    CHECK(zctx.frames_out == 3u && reasm.fec_recovered_total == 6u && reasm.frames_dropped_total == 0u,
+          "all 3 P-frames must recover cleanly in 0-RTT via XOR FEC");
+    CHECK(reasm.loss_permille == 0u,
+          "0-RTT FEC-recovered shards must NOT count as ABR packet loss");
+
+    MdAbrController abr;
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 36000u, 90u);
+    uint32_t out_kbps = abr.target_kbps;
+    uint32_t out_fps = abr.target_fps;
+    uint64_t t = 1000000ULL;
+    uint32_t init_kbps = abr.target_kbps;
+    /* Feed 0-RTT-recovered loss_permille (0) at 4 ms RTT: bitrate must NEVER cut */
+    CHECK(!md_abr_on_feedback(&abr, 4000u, reasm.loss_permille, t, &out_kbps, &out_fps),
+          "first clean sample after connect must anchor notify timer without immediate reconfig");
+    CHECK(abr.target_kbps >= init_kbps,
+          "0-RTT FEC recovery must not cut ABR bitrate");
+    /* Verify t+0.7 s does NOT fire a premature upward reconfig (< 1.5 s hysteresis) */
+    t += 400000ULL;
+    CHECK(!md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps),
+          "ABR must suppress premature upward reconfig at t+0.4 s");
+    t += 350000ULL;
+    CHECK(!md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps),
+          "ABR must suppress premature upward reconfig at t+0.75 s");
+
+    /* (b) Zero-loss Wi-Fi DTIM/coex jitter (65 ms) and app-limited idle traffic (200 kbps)
+     * must NOT cut ABR bitrate; active-traffic sustained severe bloat (110 ms, srtt > 75 ms)
+     * MUST cut promptly; LAN Crisp Text holds >= 10000 kbps floor under RTT bloat and only
+     * drops below on sustained >= 15% unrecovered loss. */
+    uint32_t pre_spike_kbps = abr.target_kbps;
+    /* Idle / app-limited screen (200 kbps < 25% of 24000 kbps) with repeated 65-120 ms DTIM blips */
+    md_abr_set_observed_tx_kbps(&abr, 200u);
+    for (int i = 0; i < 4; ++i) {
+        t += 200000ULL;
+        CHECK(!md_abr_on_feedback(&abr, 65000u, 0u, t, &out_kbps, &out_fps) &&
+              abr.target_kbps == pre_spike_kbps,
+              "zero-loss 65 ms Wi-Fi DTIM RTT jitter while idle must NOT cut ABR bitrate");
+    }
+    for (int i = 0; i < 4; ++i) {
+        t += 200000ULL;
+        CHECK(!md_abr_on_feedback(&abr, 120000u, 0u, t, &out_kbps, &out_fps) &&
+              abr.target_kbps == pre_spike_kbps,
+              "app-limited idle traffic with 0% loss must ignore RTT-only cuts even at 120 ms");
+    }
+    /* Return to clean 4 ms idle: app-limited screen at >= 24 Mbps must not churn upward */
+    for (int i = 0; i < 5; ++i) {
+        t += 400000ULL;
+        CHECK(!md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps) &&
+              abr.target_kbps == pre_spike_kbps,
+              "app-limited idle screen at >= 24 Mbps must not fire upward codec reconfigs");
+    }
+
+    /* Switch to active scrolling traffic (18000 kbps >= 25% of target_kbps):
+     * 65 ms zero-loss Wi-Fi DTIM/coex blips must STILL not cut (< 90 ms zero-loss threshold). */
+    md_abr_set_observed_tx_kbps(&abr, 18000u);
+    for (int i = 0; i < 4; ++i) {
+        t += 200000ULL;
+        CHECK(!md_abr_on_feedback(&abr, 65000u, 0u, t, &out_kbps, &out_fps) &&
+              abr.target_kbps >= pre_spike_kbps,
+              "zero-loss 65 ms Wi-Fi coex RTT jitter during active traffic must NOT cut ABR");
+    }
+    /* Reset srtt back to 4 ms baseline before testing single spike vs sustained 110 ms bloat */
+    for (int i = 0; i < 8; ++i) {
+        t += 200000ULL;
+        (void)md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps);
+    }
+    uint32_t pre_sustained_kbps = abr.target_kbps;
+    /* Single 110 ms spike must NOT cut */
+    t += 200000ULL;
+    CHECK(!md_abr_on_feedback(&abr, 110000u, 0u, t, &out_kbps, &out_fps) &&
+          abr.target_kbps == pre_sustained_kbps,
+          "single 110 ms active-traffic RTT spike with 0% loss must NOT cut ABR bitrate");
+    /* Normal 6 ms sample clears spike streak */
+    t += 200000ULL;
+    (void)md_abr_on_feedback(&abr, 6000u, 0u, t, &out_kbps, &out_fps);
+    CHECK(abr.rtt_spike_streak == 0u && abr.target_kbps >= pre_sustained_kbps,
+          "normal 6 ms sample must clear single-spike streak without bitrate cut");
+
+    /* Active-traffic sustained 110 ms bloat (>= 2 consecutive samples AND srtt > 75 ms) MUST cut */
+    pre_sustained_kbps = abr.target_kbps;
+    bool sustained_cut = false;
+    for (int i = 0; i < 5; ++i) {
+        t += 200000ULL;
+        if (md_abr_on_feedback(&abr, 110000u, 0u, t, &out_kbps, &out_fps) &&
+            out_kbps < pre_sustained_kbps) {
+            sustained_cut = true;
+            break;
+        }
+    }
+    CHECK(sustained_cut && abr.target_kbps < pre_sustained_kbps,
+          "active-traffic sustained 110 ms RTT bloat must cut ABR bitrate promptly");
+
+    /* Repeated active-traffic moderate RTT bloat (120 ms < 150 ms, 0% loss) must hold 10000 kbps floor */
+    for (int i = 0; i < 8; ++i) {
+        t += 800000ULL;
+        (void)md_abr_on_feedback(&abr, 120000u, 0u, t, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps == 10000u,
+          "LAN Crisp Text must hold 10000 kbps floor under moderate RTT bloat without severe bloat");
+
+    /* Sustained severe active queue bloat (srtt >= 150 ms for >= 2 congested cuts, even 0% loss)
+     * must drain cleanly below the 10000 kbps floor within <= 2 s instead of hanging. */
+    for (int i = 0; i < 6; ++i) {
+        t += 350000ULL;
+        (void)md_abr_on_feedback(&abr, 200000u, 0u, t, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps < 10000u && abr.target_kbps >= 2500u,
+          "sustained active srtt >= 150 ms severe bloat must drain cleanly below 10000 kbps floor");
+
+    /* Reset and verify sustained >= 15% unrecovered loss also allows emergency drop below 10000 kbps */
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 36000u, 90u);
+    md_abr_set_observed_tx_kbps(&abr, 18000u);
+    t = 1000000ULL;
+    for (int i = 0; i < 6; ++i) {
+        t += 400000ULL;
+        (void)md_abr_on_feedback(&abr, 90000u, 180u, t, &out_kbps, &out_fps);
+    }
+    CHECK(abr.target_kbps < 10000u && abr.target_kbps >= 2500u,
+          "sustained >= 15% unrecovered loss must allow emergency drop below 10000 kbps floor");
+
+    /* md_transport_set_host_max_kbps(12000) clamps initial/target bitrate immediately, persists
+     * across connect, and md_transport_update_host_perf low measured idle window never clobbers
+     * authoritative t_bitrate_kbps telemetry. */
+    {
+        MdIdentity hid;
+        CHECK(md_identity_generate(&hid) == MD_OK, "identity generate for host_max test failed");
+        MdDeviceStore hstore;
+        md_device_store_init(&hstore, NULL);
+        MdHostTransportConfig hcfg;
+        memset(&hcfg, 0, sizeof(hcfg));
+        hcfg.listen_port = 0u;
+        hcfg.host_identity = &hid;
+        hcfg.device_store = &hstore;
+        snprintf(hcfg.host_name, sizeof(hcfg.host_name), "MaxKbpsHost");
+        MdTransport *htr = NULL;
+        CHECK(md_transport_host_create(&hcfg, &htr) == MD_OK && htr != NULL,
+              "md_transport_host_create failed");
+        MdTelemetrySnapshot snap;
+        md_transport_get_telemetry(htr, &snap);
+        CHECK(snap.bitrate_kbps == 24000u, "initial host telemetry bitrate must start at 24000 kbps");
+
+        md_transport_set_host_max_kbps(htr, 12000u);
+        md_transport_get_telemetry(htr, &snap);
+        CHECK(snap.bitrate_kbps == 12000u,
+              "md_transport_set_host_max_kbps(12000) must clamp initial/target bitrate to 12000 kbps");
+
+        /* Quiet measured idle window (54 kbps) must NEVER overwrite authoritative t_bitrate_kbps */
+        md_transport_update_host_perf(htr, 1200u, 10u, 54u, 1080u, 2400u, 0u, 0u);
+        md_transport_get_telemetry(htr, &snap);
+        CHECK(snap.bitrate_kbps == 12000u,
+              "md_transport_update_host_perf low measured idle kbps must NOT clobber t_bitrate_kbps");
+
+        /* Verify running host io_thread also applies live mid-session downward clamp cleanly */
+        CHECK(md_transport_host_start(htr) == MD_OK, "md_transport_host_start failed");
+        md_transport_set_host_max_kbps(htr, 10000u);
+        md_transport_get_telemetry(htr, &snap);
+        CHECK(snap.bitrate_kbps == 10000u,
+              "live md_transport_set_host_max_kbps(10000) must immediately clamp t_bitrate_kbps");
+
+        md_transport_stop(htr);
+        md_transport_destroy(htr);
+    }
+
+    /* host_max_kbps caps upward probing cleanly without phantom notifications above ceiling */
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 0u, 90u);
+    md_abr_set_host_max_kbps(&abr, 36000u);
+    CHECK(abr.max_kbps == 36000u, "md_abr_set_host_max_kbps must cap LAN max_kbps");
+    t = 1000000ULL;
+    uint32_t post_cap_notifies = 0u;
+    bool reached_cap = false;
+    for (int i = 0; i < 20; ++i) {
+        t += 400000ULL;
+        bool notified = md_abr_on_feedback(&abr, 4000u, 0u, t, &out_kbps, &out_fps);
+        if (reached_cap && notified) {
+            post_cap_notifies += 1u;
+        }
+        if (notified && out_kbps == 36000u) {
+            reached_cap = true;
+        }
+    }
+    CHECK(abr.target_kbps == 36000u && reached_cap && post_cap_notifies == 0u,
+          "ABR must settle at host_max_kbps with zero phantom notifications afterward");
+
+    /* (c) Upstream frame_id gap on P-frame (5171 -> 5173, zero UDP drops) triggers FORCE_IDR */
+    md_video_reasm_reset(&reasm);
+    md_video_reasm_set_rtt_us(&reasm, 5000u);
+    PerfNackCollect nc;
+    PerfFrameCollect fc;
+    memset(&nc, 0, sizeof(nc));
+    memset(&fc, 0, sizeof(fc));
+
+    uint8_t tiny[32];
+    memset(tiny, 0x42, sizeof(tiny));
+    MdVideoShardHeader shdr;
+    memset(&shdr, 0, sizeof(shdr));
+    shdr.width = 1080u;
+    shdr.height = 2400u;
+    shdr.data_shards = 1u;
+    shdr.parity_shards = 0u;
+    shdr.shard_idx = 0u;
+    shdr.payload_len = (uint16_t)sizeof(tiny);
+    shdr.codec = (uint8_t)MD_CODEC_HEVC;
+
+    /* Frame 5170 (IDR) + Frame 5171 (consecutive P-frame): zero IDR requests */
+    shdr.frame_id = 5170u;
+    shdr.flags = MD_VIDEO_FLAG_KEYFRAME;
+    md_video_reasm_push_shard(&reasm, &shdr, tiny, 1000000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    shdr.frame_id = 5171u;
+    shdr.flags = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, tiny, 1016000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 2u && nc.idr_count == 0u && !reasm.pending_idr_recovery,
+          "consecutive frames must not trigger false IDR recovery");
+
+    /* Frame 5172 missing upstream -> Frame 5173 (P-frame) arrives intact: MUST trigger FORCE_IDR! */
+    shdr.frame_id = 5173u;
+    shdr.flags = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, tiny, 1048000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 3u && nc.idr_count == 1u && reasm.pending_idr_recovery &&
+          reasm.pending_idr_frame_id == 5172u,
+          "upstream frame_id gap on P-frame must immediately trigger FORCE_IDR and pending_idr_recovery");
+
+    /* Lost FORCE_IDR retries automatically after cooldown until a keyframe arrives */
+    md_video_reasm_tick_ex(&reasm, 1400000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.idr_count == 2u && reasm.pending_idr_recovery,
+          "pending_idr_recovery from frame_id gap must retry FORCE_IDR after cooldown");
+
+    /* Keyframe after a gap (5173 -> 5176 KEYFRAME) clears pending_idr_recovery without new IDR */
+    shdr.frame_id = 5176u;
+    shdr.flags = MD_VIDEO_FLAG_KEYFRAME;
+    md_video_reasm_push_shard(&reasm, &shdr, tiny, 1420000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 4u && nc.idr_count == 2u && !reasm.pending_idr_recovery,
+          "keyframe after gap must clear pending_idr_recovery without emitting another IDR");
+
+    /* (d) Adaptive LAN reassembler timing (5 ms RTT -> 9 ms init tick, 16 ms NACK, 100 ms deadline) */
+    md_video_reasm_reset(&reasm);
+    md_video_reasm_set_rtt_us(&reasm, 5000u);
+    memset(&nc, 0, sizeof(nc));
+    memset(&fc, 0, sizeof(fc));
+
+    shdr.frame_id = 70u;
+    shdr.data_shards = 4u;
+    shdr.flags = 0u;
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, tiny, 2000000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    shdr.frame_id = 71u;
+    shdr.data_shards = 1u;
+    shdr.flags = 0u;
+    shdr.shard_idx = 0u;
+    md_video_reasm_push_shard(&reasm, &shdr, tiny, 2004000ULL,
+                              perf_collect_frame, &fc, perf_collect_nack, &nc);
+    /* At +10 ms (>= 9 ms init wait for 5 ms RTT): NACK #1 fires */
+    md_video_reasm_tick_ex(&reasm, 2010000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.count == 1u, "5 ms LAN initial NACK must fire at +10 ms (init wait 9 ms)");
+    /* At +27 ms (+17 ms after NACK #1 >= 16 ms LAN NACK interval): NACK #2 fires */
+    md_video_reasm_tick_ex(&reasm, 2027000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(nc.count == 2u, "5 ms LAN NACK retry must fire at +17 ms (16 ms spacing)");
+    /* At +105 ms (>= 100 ms adaptive LAN deadline): frame 70 expires and flushes frame 71 */
+    md_video_reasm_tick_ex(&reasm, 2105000ULL, perf_collect_frame, &fc, perf_collect_nack, &nc);
+    CHECK(fc.count == 1u && fc.frame_ids[0] == 71u && nc.idr_count == 1u,
+          "5 ms LAN adaptive 100 ms deadline must expire stalled frame 70 and flush frame 71");
+
+    /* (e) target_fps up to 240 preserved cleanly */
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 65000u, 240u);
+    CHECK(abr.base_fps == 240u && abr.target_fps == 240u,
+          "md_abr_init must preserve target_fps up to 240");
+    MdStreamConfig fps_cfg;
+    memset(&fps_cfg, 0, sizeof(fps_cfg));
+    fps_cfg.target_fps = 165u;
+    fps_cfg.max_bitrate_kbps = 65000u;
+    fps_cfg.preset = MD_QUALITY_CRISP_TEXT;
+    md_abr_set_stream_config(&abr, &fps_cfg);
+    CHECK(abr.base_fps == 165u && abr.target_fps == 165u,
+          "md_abr_set_stream_config must preserve target_fps up to 240");
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 65000u, 90u);
+    CHECK(abr.base_fps == 90u && abr.target_fps == 90u,
+          "md_abr_init must preserve 90 fps");
+    md_abr_init(&abr, MD_PATH_LAN, MD_QUALITY_CRISP_TEXT, 65000u, 300u);
+    CHECK(abr.base_fps == 60u && abr.target_fps == 60u,
+          "md_abr_init must reject out-of-range > 240 fps back to 60");
+
+    md_video_reasm_destroy(&reasm);
+    md_fec_sender_destroy(&sender);
+}
+
 /* Real JSONL streaming parse microbenchmark for scripts/bench_vs_go.py */
 static int bench_jsonl_file(const char *path) {
     struct stat st;
@@ -3549,6 +3902,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_android_host_protocol);
     RUN_TEST(test_screen_native_res_and_high_bitrate_caps);
     RUN_TEST(test_screen_perf_nack_flush_idr_and_abr_hysteresis);
+    RUN_TEST(test_screen_wifi_abr_fec_gap_and_240fps);
 
     printf("\ntest_core summary: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
