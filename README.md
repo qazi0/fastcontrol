@@ -1,6 +1,6 @@
 # FastControl
 
-Remote control for Codex, Claude Code, Antigravity, Grok, macOS/Windows desktops (60 to 120+ FPS), and Android phones over direct LAN or Tailscale with 0% idle CPU.
+Bare-metal C17 remote desktop and mobile control across macOS, Windows, and Android (60 to 120+ FPS, native resolution, hardware video, 0% idle CPU), plus cross-machine control for Codex, Claude Code, Antigravity, and Grok. Direct LAN or Tailscale, no cloud relay.
 
 ## Install
 
@@ -43,11 +43,11 @@ Permissions, Parakeet ANE, Freefall, SSH tunnels, and remote recovery are in [do
 
 ## Features
 
-- **Coding Agents:** Browse projects, send prompts, stop runs, approve tool calls, follow subagents and swarms, attach files, and track subscription limits and costs for Codex, Claude Code, Antigravity, and Grok.
-- **Desktop Streaming:** Stream full macOS (native Retina) or Windows screens or single windows at 60 to 120+ FPS with synchronized audio, automatic host speaker muting, mouse/touch/keyboard input, and clipboard sync.
+- **Cross-Platform Desktop Streaming:** Stream full macOS (native Retina) or Windows screens or single windows at 60 to 120+ FPS from Android or Mac with hardware encoding, synchronized audio, automatic host speaker muting, mouse/touch/keyboard input, and clipboard sync.
 - **Android Control From Mac:** Floating phone window on Mac with Back, Home, Recents, and Screen Off controls, remote wake and unlock, clipboard sync, and 90 to 120 FPS Turbo Mode (or Pure App Mode without USB).
-- **Local Voice Dictation:** On-device transcription via Parakeet on Apple Neural Engine, Whisper, or Android speech.
+- **Coding Agents Across Machines:** Browse projects, send prompts, stop runs, approve tool calls, follow subagents and swarms, attach files, and track subscription limits and costs for Codex, Claude Code, Antigravity, and Grok.
 - **Desktop Automation For AI Agents:** Screenshots, accessibility trees, Apple Vision / Windows OCR, and click/type actions via `fastcontrol gui` and `fastcontrol mcp` with automatic password redaction.
+- **Local Voice Dictation:** On-device transcription via Parakeet on Apple Neural Engine, Whisper, or Android speech.
 - **Direct & Encrypted:** Automatic LAN discovery (mDNS) or Tailscale, TLS public-key pinning on TCP `8787`, and Noise IK encryption on UDP `47910`.
 
 ## MCP And CLI Automation
