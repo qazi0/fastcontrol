@@ -19,10 +19,10 @@ option(ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(STATIC_OPENSSL "Link OpenSSL statically for portable release binaries" OFF)
 set(_FC_DEFAULT_SCREEN_HOST OFF)
-if(APPLE OR WIN32)
+if(APPLE OR WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_FC_DEFAULT_SCREEN_HOST ON)
 endif()
-option(ENABLE_SCREEN_HOST "Enable native macOS/Windows screen streaming host" ${_FC_DEFAULT_SCREEN_HOST})
+option(ENABLE_SCREEN_HOST "Enable native screen streaming host" ${_FC_DEFAULT_SCREEN_HOST})
 
 if(ENABLE_ASAN AND ENABLE_TSAN)
     message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN cannot both be ON")
@@ -108,6 +108,36 @@ else()
     set(FC_SQLITE3_TARGET sqlite3)
 endif()
 
+# The Linux screen host is built only where its development packages are installed, so relay-only
+# machines need nothing new.
+set(FC_LINUX_SCREEN_HOST OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND ENABLE_SCREEN_HOST)
+    set(_FC_LINUX_SCREEN_MODULES libpipewire-0.3 libva libva-drm libdrm dbus-1)
+    set(_FC_LINUX_SCREEN_MISSING ${_FC_LINUX_SCREEN_MODULES})
+    find_package(PkgConfig QUIET)
+    if(PKG_CONFIG_FOUND)
+        set(_FC_LINUX_SCREEN_MISSING "")
+        foreach(_module IN LISTS _FC_LINUX_SCREEN_MODULES)
+            pkg_check_modules(FC_${_module} QUIET IMPORTED_TARGET ${_module})
+            if(NOT FC_${_module}_FOUND)
+                list(APPEND _FC_LINUX_SCREEN_MISSING ${_module})
+            endif()
+        endforeach()
+    endif()
+    if(_FC_LINUX_SCREEN_MISSING)
+        string(REPLACE ";" ", " _FC_LINUX_SCREEN_MISSING "${_FC_LINUX_SCREEN_MISSING}")
+        message(STATUS "FastControl screen host: OFF, not found with pkg-config: ${_FC_LINUX_SCREEN_MISSING} (see docs/LINUX.md)")
+    else()
+        set(FC_LINUX_SCREEN_HOST ON)
+        message(STATUS "FastControl screen host: PipeWire and VAAPI")
+    endif()
+endif()
+
+set(FC_SCREEN_HOST OFF)
+if(FC_LINUX_SCREEN_HOST OR ((APPLE OR WIN32) AND ENABLE_SCREEN_HOST))
+    set(FC_SCREEN_HOST ON)
+endif()
+
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 if(WIN32)
@@ -140,7 +170,9 @@ if(WIN32)
 else()
     set(STRICT_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Werror -fstack-protector-strong)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
-        list(APPEND STRICT_WARNINGS -Wno-format-truncation)
+        # GCC 15 reports a false -Wrestrict overlap between two fields of one snapshot slot in
+        # src/gui/fc_gui_core.c when it inlines snprintf at -O3.
+        list(APPEND STRICT_WARNINGS -Wno-format-truncation -Wno-restrict)
     endif()
     set(FC_THIRD_PARTY_NOWARN -w)
 endif()
@@ -244,8 +276,11 @@ set(RELAY_LIB_SOURCES
     "${WEBFS_DATA_C}"
 )
 
-if(NOT ((APPLE OR WIN32) AND ENABLE_SCREEN_HOST))
+if(NOT FC_SCREEN_HOST)
     list(APPEND RELAY_LIB_SOURCES src/screen/fc_screen_stub.c)
+endif()
+if(FC_LINUX_SCREEN_HOST OR NOT FC_SCREEN_HOST)
+    list(APPEND RELAY_LIB_SOURCES src/screen/fc_gui_stub.c)
 endif()
 
 add_library(relay_lib STATIC ${RELAY_LIB_SOURCES})
@@ -266,7 +301,7 @@ elseif(WIN32)
 else()
     target_compile_definitions(relay_lib PUBLIC _GNU_SOURCE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
 endif()
-if((APPLE OR WIN32) AND ENABLE_SCREEN_HOST)
+if(FC_SCREEN_HOST)
     target_compile_definitions(relay_lib PUBLIC FC_ENABLE_SCREEN_HOST=1)
 endif()
 target_compile_options(relay_lib PRIVATE ${STRICT_WARNINGS} ${SANITIZER_FLAGS})
@@ -441,6 +476,41 @@ if(WIN32 AND ENABLE_SCREEN_HOST)
     target_link_libraries(relay_lib PUBLIC screen_windows)
 endif()
 
+if(FC_LINUX_SCREEN_HOST)
+    add_library(screen_linux STATIC
+        src/screen/linux/md_host_linux.c
+        src/screen/linux/md_capture_linux.c
+        src/screen/linux/md_encoder_linux.c
+        src/screen/linux/md_session_linux.c
+        src/screen/linux/md_input_linux.c
+    )
+    target_include_directories(screen_linux PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    )
+    target_include_directories(screen_linux PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/linux"
+    )
+    target_compile_definitions(screen_linux PUBLIC _GNU_SOURCE)
+    target_compile_options(screen_linux PRIVATE ${STRICT_WARNINGS} ${SANITIZER_FLAGS})
+    target_link_libraries(screen_linux PUBLIC
+        third_party
+        screen_core
+        Threads::Threads
+        PkgConfig::FC_libpipewire-0.3
+        PkgConfig::FC_libva
+        PkgConfig::FC_libva-drm
+        PkgConfig::FC_libdrm
+        PkgConfig::FC_dbus-1
+    )
+    # The host calls back into the hub, so the two libraries need each other.
+    target_link_libraries(screen_linux PRIVATE relay_lib)
+    if(SANITIZER_FLAGS)
+        target_link_options(screen_linux PUBLIC ${SANITIZER_FLAGS})
+    endif()
+    target_link_libraries(relay_lib PUBLIC screen_linux)
+endif()
+
 set(FASTCONTROL_SOURCES src/main.c)
 if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contrib/fastcontrol.rc")
     list(APPEND FASTCONTROL_SOURCES contrib/fastcontrol.rc)
@@ -515,6 +585,17 @@ if(WIN32 AND ENABLE_SCREEN_HOST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/te
     target_compile_options(test_win_viewer PRIVATE ${STRICT_CXX_WARNINGS})
     target_link_libraries(test_win_viewer PRIVATE relay_lib)
     add_test(NAME test_win_viewer COMMAND test_win_viewer)
+endif()
+
+if(FC_LINUX_SCREEN_HOST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_screen_linux.c")
+    add_executable(test_screen_linux tests/test_screen_linux.c)
+    target_include_directories(test_screen_linux PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/screen/linux")
+    target_compile_options(test_screen_linux PRIVATE ${STRICT_WARNINGS} ${SANITIZER_FLAGS})
+    target_link_libraries(test_screen_linux PRIVATE relay_lib)
+    if(SANITIZER_FLAGS)
+        target_link_options(test_screen_linux PRIVATE ${SANITIZER_FLAGS})
+    endif()
+    add_test(NAME test_screen_linux COMMAND test_screen_linux)
 endif()
 
 if(NOT WIN32)

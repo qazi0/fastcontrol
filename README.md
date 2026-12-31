@@ -79,4 +79,4 @@ make test && make
 ./fastcontrol -no-qr
 ```
 
-Windows build and Android signing instructions are in [docs/INSTALL.md](docs/INSTALL.md). Third-party licenses live in `licenses/`.
+Windows build and Android signing instructions are in [docs/INSTALL.md](docs/INSTALL.md). Sharing a Linux desktop needs a few extra packages, listed in [docs/LINUX.md](docs/LINUX.md#screen-sharing). Third-party licenses live in `licenses/`.

@@ -156,8 +156,6 @@ cat > "${APP_PATH}/Contents/Info.plist" <<PLIST
     </array>
     <key>NSAppTransportSecurity</key>
     <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
     </dict>

@@ -253,6 +253,9 @@ char *control_panel_build_json(Hub *hub, size_t *out_len) {
     bool clip_avail = false;
 #if defined(__APPLE__) || defined(_WIN32)
     clip_avail = true;
+#elif defined(FC_ENABLE_SCREEN_HOST)
+    /* Wayland hands the clipboard only to the screen sharing session. */
+    clip_avail = sm.available;
 #endif
 
     yyjson_mut_obj_add_str(doc, root, "t", "controlPanel");
@@ -630,6 +633,9 @@ void handle_screen_bootstrap_post(Hub *hub, const HttpRequest *req, HttpResponse
     bool clip_avail = false;
 #if defined(__APPLE__) || defined(_WIN32)
     clip_avail = true;
+#elif defined(FC_ENABLE_SCREEN_HOST)
+    /* Wayland hands the clipboard only to the screen sharing session. */
+    clip_avail = sm.available;
 #endif
 
     NetHostEndpoint eps[16];

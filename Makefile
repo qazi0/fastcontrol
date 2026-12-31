@@ -5,7 +5,7 @@ JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 
 all: fastcontrol
 
-fastcontrol: $(wildcard include/*.h) $(wildcard include/screen/*.h) $(wildcard src/*.[ch]) $(wildcard src/screen/core/*.[ch]) $(wildcard src/screen/macos/*.[cm]*) $(wildcard web/*) CMakeLists.txt
+fastcontrol: $(wildcard include/*.h) $(wildcard include/screen/*.h) $(wildcard src/*.[ch]) $(wildcard src/screen/core/*.[ch]) $(wildcard src/screen/macos/*.[cm]*) $(wildcard src/screen/linux/*.[ch]) $(wildcard web/*) CMakeLists.txt
 	cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
 	cmake --build $(BUILD_DIR) --target fastcontrol -j $(JOBS)
 	cp $(BUILD_DIR)/fastcontrol fastcontrol
