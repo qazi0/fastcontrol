@@ -924,6 +924,8 @@ static void add_packed(MdLinuxEncoder *enc, PictureBuffers *pb, uint32_t type, c
     add_buffer(enc, pb, VAEncPackedHeaderDataBufferType, data, (bits + 7u) / 8u);
 }
 
+/* On a keyframe this has to follow the sequence parameters: Mesa resets the frame rate to 30 when it
+ * reads those, and would then spend twice the bitrate at 60 fps. */
 static void add_rate_control(MdLinuxEncoder *enc, PictureBuffers *pb) {
     uint32_t bps = enc->bitrate_kbps * 1000u;
     VAEncMiscParameterRateControl rc;
@@ -978,6 +980,7 @@ static void add_h264_picture(MdLinuxEncoder *enc, PictureBuffers *pb, bool idr) 
         }
         add_buffer(enc, pb, VAEncSequenceParameterBufferType, &seq, sizeof(seq));
     }
+    if (idr || enc->rate_dirty) add_rate_control(enc, pb);
 
     VAEncPictureParameterBufferH264 pic;
     memset(&pic, 0, sizeof(pic));
@@ -1055,6 +1058,7 @@ static void add_hevc_picture(MdLinuxEncoder *enc, PictureBuffers *pb, bool idr) 
             (uint8_t)b->bits.max_max_transform_hierarchy_depth_intra;
         add_buffer(enc, pb, VAEncSequenceParameterBufferType, &seq, sizeof(seq));
     }
+    if (idr || enc->rate_dirty) add_rate_control(enc, pb);
 
     VAEncPictureParameterBufferHEVC pic;
     memset(&pic, 0, sizeof(pic));
@@ -1135,7 +1139,6 @@ MdStatus md_linux_encoder_encode(MdLinuxEncoder *enc, bool force_keyframe, const
 
     size_t len = 0u;
     PictureBuffers pb = {.count = 0, .ok = true};
-    if (idr || enc->rate_dirty) add_rate_control(enc, &pb);
     if (idr) {
         uint8_t sets[HEADER_CAP * 3u];
         size_t sets_len = enc->codec == MD_CODEC_H264 ? write_h264_sets(enc, sets, sizeof(sets))

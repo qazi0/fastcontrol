@@ -180,8 +180,18 @@ static void drop_encoder(Capture *c) {
     c->loaded = false;
 }
 
+/* The rate frames can really arrive at. The encoder shares the bitrate out between the frames it is
+ * told to expect, so a viewer that asks for 120 fps of a 60 Hz screen would get half of it. */
+static uint16_t expected_fps(const Capture *c) {
+    const struct spa_fraction *max = &c->format.max_framerate;
+    if (max->num == 0u || max->denom == 0u) return c->settings.fps;
+    uint32_t refresh = (max->num + max->denom - 1u) / max->denom;
+    return refresh < c->settings.fps ? (uint16_t)refresh : c->settings.fps;
+}
+
 /* Create, retune or replace the encoder so it matches the stream and the settings. */
 static MdStatus ensure_encoder(Capture *c) {
+    uint16_t fps = expected_fps(c);
     uint16_t w = 0u;
     uint16_t h = 0u;
     fit_size(&c->settings, c->format.size.width, c->format.size.height, &w, &h);
@@ -190,7 +200,7 @@ static MdStatus ensure_encoder(Capture *c) {
         drop_encoder(c);
     }
     if (c->enc == NULL) {
-        MdStatus st = md_linux_encoder_create(c->settings.codec, w, h, c->settings.fps,
+        MdStatus st = md_linux_encoder_create(c->settings.codec, w, h, fps,
                                               c->settings.bitrate_kbps, &c->enc);
         if (st != MD_OK) {
             fprintf(stderr, "screen: no hardware encoder for %ux%u\n", (unsigned)w, (unsigned)h);
@@ -199,10 +209,10 @@ static MdStatus ensure_encoder(Capture *c) {
         c->enc_requested_codec = c->settings.codec;
         c->enc_w = w;
         c->enc_h = h;
-    } else if (c->settings.fps != c->enc_fps || c->settings.bitrate_kbps != c->enc_kbps) {
-        md_linux_encoder_set_rate(c->enc, c->settings.bitrate_kbps, c->settings.fps);
+    } else if (fps != c->enc_fps || c->settings.bitrate_kbps != c->enc_kbps) {
+        md_linux_encoder_set_rate(c->enc, c->settings.bitrate_kbps, fps);
     }
-    c->enc_fps = c->settings.fps;
+    c->enc_fps = fps;
     c->enc_kbps = c->settings.bitrate_kbps;
     return MD_OK;
 }
